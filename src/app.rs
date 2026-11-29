@@ -122,8 +122,14 @@ impl App {
         let child_path_opt = {
             let active = &self.columns[self.active_col];
             if let Some(line) = active.current_line() {
-                if line.is_dir() && !line.clean_name().is_empty() {
-                    Some(active.current_dir.join(line.clean_name()))
+                let name = line.clean_name();
+                if !name.is_empty() && (line.is_dir() || line.is_symlink()) {
+                    let raw = active.current_dir.join(name);
+                    if raw.is_dir() {
+                        raw.canonicalize().ok().or(Some(raw))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -366,12 +372,8 @@ impl App {
 
             // Move to child column (right) or open file in $EDITOR
             KeyCode::Char('l') => {
-                if let Some((is_dir, target_path)) = self
-                    .columns
-                    .get(self.active_col)
-                    .and_then(|c| c.current_line().map(|l| (l.is_dir(), c.current_dir.join(l.clean_name()))))
-                {
-                    if is_dir {
+                if let Some(target_path) = self.resolve_selected_target() {
+                    if target_path.is_dir() {
                         self.enter_child_dir(&target_path);
                     } else {
                         self.open_in_editor(&target_path, terminal)?;
@@ -381,15 +383,11 @@ impl App {
 
             // Move to child column (right) or open file with xdg-open
             KeyCode::Enter => {
-                if let Some((is_dir, target_path)) = self
-                    .columns
-                    .get(self.active_col)
-                    .and_then(|c| c.current_line().map(|l| (l.is_dir(), c.current_dir.join(l.clean_name()))))
-                {
-                    if is_dir {
+                if let Some(target_path) = self.resolve_selected_target() {
+                    if target_path.is_dir() {
                         self.enter_child_dir(&target_path);
                     } else {
-                        self.open_with_system_opener()?;
+                        self.open_path_with_system_opener(&target_path);
                     }
                 }
             }
@@ -1139,18 +1137,34 @@ impl App {
     /// Focus or load the child directory column on the right.
     fn enter_child_dir(&mut self, target_path: &Path) {
         let next_col = self.active_col + 1;
-        if next_col < self.columns.len() {
+        if next_col < self.columns.len() && self.columns[next_col].current_dir == target_path {
             self.active_col += 1;
             self.ensure_child_preview();
-        } else if let Ok(buf) = DirectoryBuffer::load(
-            target_path,
-            self.config.show_hidden,
-            self.config.natural_sort,
-        ) {
-            self.columns.push(buf);
-            self.active_col += 1;
-            self.ensure_child_preview();
-        };
+        } else {
+            match DirectoryBuffer::load(
+                target_path,
+                self.config.show_hidden,
+                self.config.natural_sort,
+            ) {
+                Ok(buf) => {
+                    if next_col < self.columns.len() {
+                        self.columns[next_col] = buf;
+                        self.columns.truncate(next_col + 1);
+                    } else {
+                        self.columns.push(buf);
+                    }
+                    self.active_col += 1;
+                    self.ensure_child_preview();
+                }
+                Err(e) => {
+                    self.set_status(format!(
+                        "Error: cannot open directory '{}': {}",
+                        target_path.display(),
+                        e
+                    ));
+                }
+            }
+        }
     }
 
     /// Save current global state (all columns, focus, viewport, clipboard) onto the global undo timeline.
@@ -1407,6 +1421,53 @@ impl App {
         self.ensure_child_preview();
     }
 
+    /// Resolve the currently selected entry to its real filesystem path.
+    /// Symbolic links are resolved to their original target; broken or missing
+    /// targets record an error status and return `None`.
+    fn resolve_selected_target(&mut self) -> Option<PathBuf> {
+        let (raw_path, clean_name) = self.columns.get(self.active_col).and_then(|c| {
+            c.current_line()
+                .map(|l| (c.current_dir.join(l.clean_name()), l.clean_name().to_string()))
+        })?;
+
+        if clean_name.is_empty() {
+            return None;
+        }
+
+        match std::fs::symlink_metadata(&raw_path) {
+            Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                match std::fs::canonicalize(&raw_path) {
+                    Ok(resolved) => Some(resolved),
+                    Err(e) => {
+                        let detail = match std::fs::read_link(&raw_path) {
+                            Ok(target) => format!(
+                                "Error: cannot open link '{}' -> '{}': {}",
+                                clean_name,
+                                target.display(),
+                                e
+                            ),
+                            Err(_) => format!("Error: cannot open link '{}': {}", clean_name, e),
+                        };
+                        self.set_status(detail);
+                        None
+                    }
+                }
+            }
+            Ok(_) => Some(raw_path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.set_status(format!(
+                    "Error: cannot open '{}' (does not exist on disk)",
+                    clean_name
+                ));
+                None
+            }
+            Err(e) => {
+                self.set_status(format!("Error: cannot open '{}': {}", clean_name, e));
+                None
+            }
+        }
+    }
+
     /// Open a file in the user's terminal $EDITOR, falling back to `xdg-open` if none is configured.
     fn open_in_editor(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
         let parts: Vec<String> = self
@@ -1417,38 +1478,35 @@ impl App {
             .collect();
 
         let Some((bin, args)) = parts.split_first() else {
-            return self.open_with_system_opener();
+            self.open_path_with_system_opener(path);
+            return Ok(());
         };
 
         if !self.launch_terminal_program(bin, args, path, terminal, true)? {
-            self.open_with_system_opener()?;
+            self.open_path_with_system_opener(path);
         }
         Ok(())
     }
 
     /// Open item with system opener (e.g. xdg-open for Enter / 'gx'), reporting errors on failure.
     fn open_with_system_opener(&mut self) -> Result<()> {
+        if let Some(target) = self.resolve_selected_target() {
+            self.open_path_with_system_opener(&target);
+        }
+        Ok(())
+    }
+
+    /// Open an already-resolved filesystem path with the configured system opener.
+    fn open_path_with_system_opener(&mut self, target: &Path) {
         let opener_cmd = self.config.opener.clone();
-        self.launch_detached_from_cmd(&opener_cmd, "xdg-open")
+        self.launch_detached_from_cmd(&opener_cmd, "xdg-open", target);
     }
 
     /// Open the selected item using a user-specified program command (`go`).
     fn open_in_program(&mut self, program_cmd: &str, terminal: &mut Terminal) -> Result<()> {
-        let Some((target, clean_name)) = self
-            .columns
-            .get(self.active_col)
-            .and_then(|c| c.current_line().map(|l| (c.current_dir.join(l.clean_name()), l.clean_name().to_string())))
-        else {
+        let Some(target) = self.resolve_selected_target() else {
             return Ok(());
         };
-
-        if !target.exists() {
-            self.set_status(format!(
-                "Error: cannot open '{}' (does not exist on disk)",
-                clean_name
-            ));
-            return Ok(());
-        }
 
         let parts: Vec<String> = program_cmd.split_whitespace().map(String::from).collect();
         let Some((bin, args)) = parts.split_first() else {
@@ -1545,32 +1603,15 @@ impl App {
         Ok(true)
     }
 
-    /// Parse a command string and launch the selected item detached in background.
-    fn launch_detached_from_cmd(&mut self, cmd_str: &str, default_bin: &str) -> Result<()> {
-        let Some((target, clean_name)) = self
-            .columns
-            .get(self.active_col)
-            .and_then(|c| c.current_line().map(|l| (c.current_dir.join(l.clean_name()), l.clean_name().to_string())))
-        else {
-            return Ok(());
-        };
-
-        if !target.exists() {
-            self.set_status(format!(
-                "Error: cannot open '{}' (does not exist on disk)",
-                clean_name
-            ));
-            return Ok(());
-        }
-
+    /// Parse a command string and launch the target item detached in background.
+    fn launch_detached_from_cmd(&mut self, cmd_str: &str, default_bin: &str, target: &Path) {
         let parts: Vec<String> = cmd_str.split_whitespace().map(String::from).collect();
         let (bin, args) = match parts.split_first() {
             Some((b, a)) => (b.as_str(), a),
             None => (default_bin, &[][..]),
         };
 
-        self.spawn_detached_program(bin, args, &target);
-        Ok(())
+        self.spawn_detached_program(bin, args, target);
     }
 
     /// Spawn a program detached in background and report stderr/non-zero failures asynchronously.
@@ -1850,8 +1891,10 @@ mod tests {
         fs::create_dir_all(temp_dir.join("folder1")).unwrap();
         fs::write(temp_dir.join("a_file.txt"), "hello").unwrap();
 
-        let mut config = Config::default();
-        config.trash_deletes = false;
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
         let mut app = App::new(&temp_dir, config).unwrap();
 
         // 1. Delete 'a_file.txt' in buffer (dd)
@@ -2131,6 +2174,92 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("Expected error message from failing program");
         assert!(err.starts_with("Error:"), "Expected Error message, got: {}", err);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_resolves_to_original_and_reports_broken_link_error() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = std::env::temp_dir().join(format!("euler_symlink_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("target_dir")).unwrap();
+        let original_file = temp_dir.join("original.md");
+        fs::write(&original_file, "hello world").unwrap();
+        fs::write(temp_dir.join("target_dir/inside.txt"), "inside").unwrap();
+
+        // Relative file symlink, chained symlink, directory symlink, and broken symlink
+        symlink("./original.md", temp_dir.join("rel_link.md")).unwrap();
+        symlink("rel_link.md", temp_dir.join("chained_link.md")).unwrap();
+        symlink("target_dir", temp_dir.join("dir_link")).unwrap();
+        symlink("missing_target.md", temp_dir.join("broken_link.md")).unwrap();
+
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        let canonical_original = original_file.canonicalize().unwrap();
+        let canonical_dir = temp_dir.join("target_dir").canonicalize().unwrap();
+
+        // 1. Relative symlink resolves to original file
+        let rel_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "rel_link.md")
+            .unwrap();
+        app.columns[0].cursor_row = rel_pos;
+        assert_eq!(app.resolve_selected_target(), Some(canonical_original.clone()));
+
+        // 2. Chained symlink resolves to original file
+        let chain_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "chained_link.md")
+            .unwrap();
+        app.columns[0].cursor_row = chain_pos;
+        assert_eq!(app.resolve_selected_target(), Some(canonical_original));
+
+        // 3. Symlink to directory previews target directory and enters it cleanly
+        let dir_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dir_link")
+            .unwrap();
+        app.columns[0].cursor_row = dir_pos;
+        app.ensure_child_preview();
+        assert_eq!(app.columns.len(), 2);
+        assert_eq!(app.columns[1].current_dir, canonical_dir);
+        let resolved_dir = app.resolve_selected_target().unwrap();
+        assert!(resolved_dir.is_dir());
+        app.enter_child_dir(&resolved_dir);
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.active_buffer().current_dir, canonical_dir);
+        app.active_col = 0;
+
+        // 4. Broken symlink fails resolution and reports a clear error status
+        let broken_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "broken_link.md")
+            .unwrap();
+        app.columns[0].cursor_row = broken_pos;
+        assert_eq!(app.resolve_selected_target(), None);
+        let msg = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(
+            msg.starts_with("Error: cannot open link 'broken_link.md' -> 'missing_target.md'"),
+            "Expected broken link error message, got: {}",
+            msg
+        );
+
+        // 5. Deleting a broken symlink via diff + apply_plan succeeds cleanly
+        let _ = app.active_buffer_mut().delete_line();
+        let plan = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan).unwrap();
+        assert!(fs::symlink_metadata(temp_dir.join("broken_link.md")).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

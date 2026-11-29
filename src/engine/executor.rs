@@ -60,7 +60,7 @@ pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction
             }
 
             FsAction::Delete { path, is_dir } => {
-                if !path.exists() {
+                if fs::symlink_metadata(path).is_err() {
                     continue;
                 }
 

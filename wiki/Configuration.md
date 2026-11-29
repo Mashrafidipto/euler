@@ -1,0 +1,74 @@
+# Configuration
+
+Euler loads configuration from:
+1. `$XDG_CONFIG_HOME/euler/config.yaml` (if `XDG_CONFIG_HOME` is set), or
+2. `$HOME/.config/euler/config.yaml`
+
+If the file does not exist or fails to parse, `Config::default()` ([src/config.rs](../src/config.rs)) is used.
+
+---
+
+## `config.yaml` Options
+
+```yaml
+# Show dotfiles (entries starting with '.') on launch (toggleable with g.)
+show_hidden: true
+
+# Prompt with ConfirmModal on :w / :wq when deletions are present
+confirm_diff: true
+
+# Move deleted items to XDG Trash (true) or unlink permanently (false)
+trash_deletes: true
+
+# Use natural version ordering for filenames (e.g. "2.txt" before "10.txt")
+natural_sort: true
+
+# Terminal editor command for `l` on files.
+# Default reads $EDITOR, then $VISUAL; if empty, falls back to `opener` (xdg-open).
+default_editor: "nvim"
+
+# Detached system opener used by <Enter>, `gx`, and empty `default_editor` fallback
+opener: "xdg-open"
+
+# Ignore Up/Down/Left/Right arrow keys across all modes
+disable_arrow_keys: true
+
+# Highlight the active cursor line (toggleable at runtime with :set [no]cursorline)
+cursorline: true
+```
+
+---
+
+## Default Editor Resolution
+
+When `config.yaml` omits `default_editor` (or uses `Config::default()`):
+1. Checks `$EDITOR` (ignoring empty/whitespace-only values).
+2. Falls back to `$VISUAL` (ignoring empty/whitespace-only values).
+3. Defaults to `""` (empty string) — **not** a hardcoded editor.
+
+When opening a file with `l`:
+- If `default_editor` is empty, or if spawning its binary fails with `NotFound`, Euler automatically falls back to `config.opener` (`xdg-open`).
+
+---
+
+## Runtime Toggles
+
+| Trigger | Effect |
+| :--- | :--- |
+| `g.` (Normal mode) | Toggles `show_hidden` and reloads all clean columns |
+| `:set cursorline` / `:set cul` | Enables active cursor line highlighting |
+| `:set nocursorline` / `:set nocul` | Disables active cursor line highlighting |
+
+---
+
+## UI Colors (`Theme`)
+
+Defined in [src/ui/theme.rs](../src/ui/theme.rs):
+- Directories (`📁 `): `Cyan`
+- Files (`📄 `): `White`
+- Symlinks (`🔗 `): `Magenta`
+- Dotfiles: `DarkGrey`
+- Active cursor character: `Black` on `Yellow` (bold)
+- Cursorline background: `AnsiValue(240)`
+- Inactive column breadcrumb row: `AnsiValue(236)`
+- Diff modal badges: `Green` (create), `Yellow` (rename), `Cyan` (move), `Red` (delete)

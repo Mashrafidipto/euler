@@ -1,0 +1,56 @@
+# Diff, Execution, and Undo
+
+## Buffer Tracking (`EntryId` & `source_path`)
+
+Each `DirectoryBuffer` ([src/buffer/dir_buffer.rs](../src/buffer/dir_buffer.rs)) stores:
+- `current_dir: PathBuf` — Canonicalized directory path.
+- `baseline: BTreeMap<EntryId, (String, ItemMeta)>` — Immutable snapshot taken at load/reload.
+- `lines: Vec<BufferLine>` — Editable lines in the UI.
+
+Each `BufferLine` ([src/buffer/line.rs](../src/buffer/line.rs)) carries:
+- `entry_id: Option<EntryId>` — `Some(id)` if loaded from disk in this buffer; `None` if newly typed or pasted from another directory.
+- `text: String` — Editable filename (a trailing `/` on a new line marks it as a directory).
+- `source_path: Option<PathBuf>` — Original absolute path on disk; preserved across `dd` (cut) + `p` (paste) so moving across columns produces `FsAction::Move` instead of `Delete + Create`.
+
+---
+
+## Multi-Column Diff & Reconciliation
+
+When `:w` or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/app.rs)):
+1. Runs `engine::compute_diff` ([src/engine/diff.rs](../src/engine/diff.rs)) on every dirty column (`col.is_dirty()`).
+2. Reconciles cross-column moves: if a path appears as a `Move { from, .. }` or `Rename { from, .. }`, any matching `Delete { path, .. }` from the source column is removed so files move cleanly without deletion.
+
+### `compute_diff` Rules & Ordering
+1. **Deletions:** Baseline `EntryId`s missing from active `entry_id`s whose original path is not in active `source_path`s become `FsAction::Delete`.
+2. **Renames & Moves:**
+   - Entries with `source_path` differing from `current_dir.join(clean_name)` become `Rename` (same parent) or `Move` (different parent).
+   - Entries with `entry_id` and modified text become `Move` if `text.contains('/')`, otherwise `Rename`.
+3. **Creations:** Lines with `entry_id: None` and no `source_path` become `CreateDir` (if `text.ends_with('/')`) or `CreateFile`.
+4. **Collision Checks:** Fails with an error if any destination path already exists on disk and is not being vacated by a `Delete`, `Rename`, or `Move` in the same plan.
+5. **Rename Cycle Resolution (`resolve_rename_cycles`):** Detects cycles such as `A -> B` and `B -> A` and stages the swap via a temporary path (`<from>.__euler_swap_tmp__`) so no data is overwritten.
+6. **Execution Order:** `Delete` actions (excluding any canceled by cross-column `Move`/`Rename` reconciliation), followed by `CreateDir`, staged/ordered `Rename`s, `Move`s, and `CreateFile`s.
+
+---
+
+## Filesystem Executor & XDG Trash
+
+`engine::execute_plan` ([src/engine/executor.rs](../src/engine/executor.rs)):
+- **Creates:** Uses `fs::create_dir_all` for directories and parent directories before `fs::File::create`.
+- **Renames / Moves:** Uses `fs::rename`, with an `EXDEV` (OS error `18`) cross-device fallback that copies files or directory trees recursively and removes the source.
+- **Deletes:**
+  - Uses `fs::symlink_metadata(path)` so broken symlinks are not skipped.
+  - When `config.trash_deletes` is `true` (default), moves items to `$XDG_DATA_HOME/Trash` (or `~/.local/share/Trash`) with collision-avoidance suffixes (`.1`, `.2`, ...) and writes an XDG `.trashinfo` file under `info/`.
+  - When `config.trash_deletes` is `false`, permanently deletes via `fs::remove_dir_all` / `fs::remove_file`.
+
+---
+
+## Global Undo / Redo (`u` / `Ctrl-r`)
+
+Euler maintains a **single global chronological timeline** across all columns and disk commits (`App::undo_history` and `App::redo_history` of `GlobalUndoEntry`):
+
+- **`GlobalUndoEntry::BufferEdit`:** Captures a snapshot of `(columns, active_col, view_offset, clipboard)` before in-buffer mutations (`i`, `a`, `I`, `A`, `o`, `O`, `x`, `r`, `cw`, `cc`, `C`, `dd`, `D`, `p`, `P`, visual `d`/`x`).
+  - Pressing `u` restores the previous buffer state across all columns (even switching `active_col` back if the edit occurred in another column).
+- **`GlobalUndoEntry::FsCommit`:** Recorded when `apply_plan` commits to disk (clearing prior uncommitted `BufferEdit` entries because they are now materialized on disk).
+  - Pressing `u` reverts each `UndoAction` (`CreatedFile`, `CreatedDir`, `Renamed`, `Trashed`) in reverse order and reloads all open columns (`reload_columns_after_fs_change`).
+  - Pressing `Ctrl-r` calls `UndoAction::reapply()` in forward order and reloads columns.
+  - *Note:* Permanent deletions (`trash_deletes: false`) do not emit a `Trashed` undo entry and cannot be restored from trash.

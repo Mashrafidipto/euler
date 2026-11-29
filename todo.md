@@ -17,3 +17,6 @@
 1. - [x] Show an Error if xdg-open fails.
 1. - [x] When I undo works per column . That is not the expected behavious. Undo and redo should work on everything. 
 1. - [x] Open a file in a user-specified program with `go`.
+2. - [x] Link to files doesn't open properly (?) Not sure. Only tried with symbolic link. opening a link should open the original file. If can't open show an error message. 
+3. - [ ] There should be a way to create link. Options should be discussed.
+
