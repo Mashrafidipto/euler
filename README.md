@@ -8,7 +8,9 @@ It is a play on the word *oil* and a tribute to [Leonhard Euler](https://en.wiki
 
 ---
 
-Euler is a modal, buffer-centric terminal file manager written in Rust: **edit your filesystem like a normal text buffer** across up to 4 side-by-side directory columns.
+Euler is a **Linux-only**, modal, buffer-centric terminal file manager written in Rust: **edit your filesystem like a normal text buffer** across up to 4 side-by-side directory columns.
+
+> **Platform Support:** Linux only (uses `xdg-open`, XDG Trash `~/.local/share/Trash`, and Unix filesystem/symlink semantics).
 
 ## Highlights
 

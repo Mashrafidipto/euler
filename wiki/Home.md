@@ -1,6 +1,8 @@
 # Euler Wiki
 
-Welcome to the documentation wiki for **Euler** (`v0.5.0`), a modal, buffer-centric terminal file manager written in Rust.
+Welcome to the documentation wiki for **Euler** (`v0.5.1`), a **Linux-only**, modal, buffer-centric terminal file manager written in Rust.
+
+> **Platform Support:** Euler targets **Linux only** (relies on `xdg-open`, the XDG Trash specification at `$XDG_DATA_HOME/Trash` / `~/.local/share/Trash`, and Unix permissions/symlink handling).
 
 Euler combines two core ideas:
 1. **Buffer-as-Filesystem (`oil.nvim` style):** Every open directory is an editable text buffer. Renaming, creating, copying, moving, and deleting entries are done with Vim motions and committed safely with `:w`.
