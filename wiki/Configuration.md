@@ -1,10 +1,11 @@
 # Configuration
 
 Euler loads configuration from:
-1. `$XDG_CONFIG_HOME/euler/config.yaml` (if `XDG_CONFIG_HOME` is set), or
+1. `$XDG_CONFIG_HOME/euler/config.yaml` (if `XDG_CONFIG_HOME` is set and non-empty), or
 2. `$HOME/.config/euler/config.yaml`
+*(Falls back to `config.yml` in the same directory if `config.yaml` does not exist.)*
 
-If the file does not exist or fails to parse, `Config::default()` ([src/config.rs](../src/config.rs)) is used.
+Partial configuration files, empty files, and comment-only files are supported: any omitted key falls back to `Config::default()` ([src/config.rs](../src/config.rs)). If the file exists but cannot be read or contains invalid YAML/types, Euler uses `Config::default()` and displays the error in the status bar on startup.
 
 ---
 

@@ -62,9 +62,12 @@ pub fn run() -> Result<()> {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
 
-    let config = Config::load_or_default();
+    let (config, config_warning) = Config::load_with_warning();
     let mut terminal = Terminal::init()?;
     let mut app = App::new(&target_dir, config)?;
+    if let Some(warn) = config_warning {
+        app.set_status(warn);
+    }
 
     if let Err(e) = app.run(&mut terminal) {
         let _ = terminal.restore();

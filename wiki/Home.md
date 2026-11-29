@@ -1,6 +1,6 @@
 # Euler Wiki
 
-Welcome to the documentation wiki for **Euler** (`v0.4.0`), a modal, buffer-centric terminal file manager written in Rust.
+Welcome to the documentation wiki for **Euler** (`v0.5.0`), a modal, buffer-centric terminal file manager written in Rust.
 
 Euler combines two core ideas:
 1. **Buffer-as-Filesystem (`oil.nvim` style):** Every open directory is an editable text buffer. Renaming, creating, copying, moving, and deleting entries are done with Vim motions and committed safely with `:w`.
