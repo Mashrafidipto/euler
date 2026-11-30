@@ -15,7 +15,9 @@ Euler is a **Linux-only**, modal, buffer-centric terminal file manager written i
 ## Highlights
 
 - **Multi-column browsing (`mini.files` style):** Up to 4 directories open side-by-side with free navigation (`h` / `l` / `Ctrl-h` / `Ctrl-l`) and preserved in-memory edits.
-- **Buffer-as-filesystem (`oil.nvim` style):** Create (`o`, `O`, trailing `/` for dirs), rename, move (`dd` + `p`), copy (`yy` + `p`), and delete using Vim motions.
+- **Buffer-as-filesystem (`oil.nvim` style):** Create (`o`, `O`, trailing `/` for dirs), rename, move (`dd` + `p`), real file/folder copy (`yy` + `p`), and delete using Vim motions.
+- **Archives & compression:** Extract archives (`.zip`, `.tar.*`, `.7z`, `.rar`, `.gz`/`.xz`/`.zst`) by stripping their extension or adding `/`; compress folders/files by adding an archive extension (e.g. `folder` → `folder.zip`). Works via rename, cut, or `yy`+`p` copy, and prompts interactively for encrypted archives.
+- **Terminal integration:** Run `:!<cmd>` in the active directory or open an interactive `$SHELL` with `:!`, `:sh`, or `gt`.
 - **Safe commit & global undo:** `:w` reconciles cross-column diffs, stages cyclic renames, confirms deletions (`confirm_diff`), moves deleted items to XDG Trash, and supports global `u` / `Ctrl-r` undo/redo.
 - **Smart openers & symlinks:** `l` opens files in `$EDITOR` (falling back to `xdg-open`), `<Enter>` / `gx` open with `xdg-open`, `go` prompts for a program, and symlinks resolve to their original target (reporting errors if broken).
 - **Strict Vim controls:** Dotfiles visible by default (`g.` to toggle), arrow keys disabled by default, hyphen (`-`) inert.
@@ -46,8 +48,8 @@ euler --help
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
 | `dd` / `yy` / `p` / `V` | Cut, yank, paste, or Visual Line select |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
-| `g.` / `gx` / `go` | Toggle dotfiles / open with `xdg-open` / open with program |
-| `:w` / `:q` / `:q!` / `:h` | Save changes / quit / force quit / help modal |
+| `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
+| `:w` / `:q` / `:q!` / `:!<cmd>` | Save changes / quit / force quit / run shell command |
 
 ## Configuration
 

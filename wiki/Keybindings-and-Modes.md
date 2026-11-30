@@ -49,6 +49,7 @@ Euler implements 8 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 | `g.` | Toggle hidden dotfiles (`config.show_hidden`) and reload clean columns |
 | `gx` | Open selected item (resolving symlinks) with `config.opener` (`xdg-open`) |
 | `go` | Prompt `Open with: ` and open selected item (resolving symlinks) in that program |
+| `gt` | Suspend Euler and open an interactive `$SHELL` in the active directory |
 | `:` | Enter Command mode |
 
 ---
@@ -87,6 +88,8 @@ Euler implements 8 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 | `:q!` | Force quit immediately, discarding uncommitted edits |
 | `:wq` / `:x` | Save all dirty columns (prompting only on deletions if `confirm_diff: true`) and quit |
 | `:e` / `:edit` | Reload active directory column from disk, discarding its uncommitted edits |
+| `:!<cmd>` | Run `<cmd>` via `$SHELL -c` in the active directory and pause for `<Enter>` |
+| `:!` / `:sh` / `:shell` | Open an interactive `$SHELL` in the active directory |
 | `:h` / `:help` | Open the keybinding cheatsheet modal |
 | `:set cursorline` / `:set cul` | Enable full cursor-line highlighting |
 | `:set nocursorline` / `:set nocul` | Disable full cursor-line highlighting |

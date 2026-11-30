@@ -30,8 +30,9 @@ src/
 │   └── dir_buffer.rs     # DirectoryBuffer: disk loading, baseline snapshot, dirty check, line edits
 ├── engine/
 │   ├── mod.rs
+│   ├── archive.rs        # Archive format detection, extraction (with encrypted TTY prompt), compression
 │   ├── diff.rs           # compute_diff, FsAction, FsPlan, collision & rename cycle resolution
-│   ├── executor.rs       # execute_plan, EXDEV cross-device fallback, XDG Trash
+│   ├── executor.rs       # execute_plan_with_terminal, EXDEV fallback, XDG Trash
 │   └── undo.rs           # UndoAction (revert / reapply)
 ├── input/
 │   ├── mod.rs
