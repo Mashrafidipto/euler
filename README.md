@@ -71,12 +71,14 @@ cursorline: true
 
 ## Wiki & Full Documentation
 
+- **[Developer & Architecture Guide](guide.md)** — Walkthrough of how Euler works internally
 - **[Wiki Home](wiki/Home.md)** — Overview and quick start
 - **[Architecture](wiki/Architecture.md)** — Modules, event loop, and rendering pipeline
 - **[Navigation and Columns](wiki/Navigation-and-Columns.md)** — 4-column sliding viewport, symlinks, and openers
 - **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 11 modes and `:commands`
 - **[Diff, Execution, and Undo](wiki/Diff-Execution-and-Undo.md)** — `EntryId` diffing, cycle swaps, XDG Trash, and global undo/redo
 - **[Configuration](wiki/Configuration.md)** — Full `config.yaml` options, defaults, and theme
+- **[Planned Features](wiki/Planned-Features.md)** — Roadmap and design history
 
 ## License
 

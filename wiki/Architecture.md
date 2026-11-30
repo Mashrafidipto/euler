@@ -1,6 +1,8 @@
 # Architecture
 
-Euler uses a decoupled **State–Action–View** design built directly on `crossterm` (without a separate widget framework) and buffered ANSI output.
+Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](https://github.com/stevearc/oil.nvim) (**edit your filesystem like a normal text buffer**) and **mini.files** (multi-column side-by-side browsing). Instead of a separate TUI widget crate, it renders directly on `crossterm` with a 64 KiB buffered ANSI writer.
+
+> **Design Note:** Early planning (`plan.md`) envisioned `ratatui`, `walkdir`, `trash`, and `config.toml`. The production codebase replaced those with direct `crossterm` rendering, `std::fs` directory loading, a built-in XDG Trash implementation, and YAML configuration (`config.yaml`). See [Planned Features](./Planned-Features.md) for the historical roadmap.
 
 ---
 
@@ -31,9 +33,9 @@ src/
 ├── engine/
 │   ├── mod.rs
 │   ├── archive.rs        # Archive format detection, extraction (with encrypted TTY prompt), compression
-│   ├── diff.rs           # compute_diff, FsAction, FsPlan, collision & rename cycle resolution
+│   ├── diff.rs           # compute_diff, FsAction, FsPlan, cycle staging & topological ordering
 │   ├── executor.rs       # execute_plan_with_terminal, EXDEV fallback, XDG Trash
-│   └── undo.rs           # UndoAction (revert / reapply)
+│   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Trashed)
 ├── input/
 │   ├── mod.rs
 │   ├── mode.rs           # Mode enum (11 interactive modes) and FlashMatch
@@ -64,7 +66,7 @@ src/
           │                                                                      │
           ▼                                                                      │
   engine::execute_plan                                                           │
-          │  ├─ applies CreateDir -> staged Renames -> Moves -> CreateFile -> Delete
+          │  ├─ executes topologically ordered plan (staging cycles, subtrees, post-deletes)
           │  └─ returns Vec<UndoAction> pushed to App::undo_history              │
           ▼                                                                      ▼
   Terminal::render (header, up to 4 DirectoryBuffers, status bar, command/error bar, modals)

@@ -32,14 +32,15 @@ When `:w` or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/app.rs)):
 2. Reconciles cross-column moves: if a path appears as a `Move { from, .. }` or `Rename { from, .. }`, any matching `Delete { path, .. }` from the source column is removed so files move cleanly without deletion.
 
 ### `compute_diff` Rules & Ordering
-1. **Deletions:** Baseline `EntryId`s missing from active `entry_id`s whose original path is not in active `source_path`s become `FsAction::Delete`.
+1. **Deletions:** Baseline `EntryId`s missing from non-empty live lines whose original path is not in non-empty active `source_path`s become `FsAction::Delete` (clearing an existing line's text with `cc` + `Esc` or `D` also deletes that entry, matching `DirectoryBuffer::is_dirty()`).
 2. **Renames & Moves:**
    - Entries with `source_path` differing from `current_dir.join(clean_name)` become `Rename` (same parent) or `Move` (different parent).
-   - Entries with `entry_id` and modified text become `Move` if `text.contains('/')`, otherwise `Rename`.
+   - Entries with `entry_id` and modified `clean_name()` become `Move` if `clean_name()` contains `/`, otherwise `Rename`. (Adding only a trailing `/` to an existing non-archive entry leaves `clean_name()` unchanged and produces no diff.)
 3. **Creations:** Lines with `entry_id: None` and no `source_path` become `CreateDir` (if `text.ends_with('/')`) or `CreateFile`.
-4. **Collision Checks:** Fails with an error if any destination path already exists on disk and is not being vacated by a `Delete`, `Rename`, or `Move` in the same plan.
-5. **Rename Cycle Resolution (`resolve_rename_cycles`):** Detects cycles such as `A -> B` and `B -> A` and stages the swap via a temporary path (`<from>.__euler_swap_tmp__`) so no data is overwritten.
-6. **Execution Order:** `Delete` actions (excluding any canceled by cross-column `Move`/`Rename` reconciliation), followed by `CreateDir`, staged/ordered `Rename`s, `Move`s, and `CreateFile`s.
+4. **Collision Checks:** Fails with an error if any destination path already exists on disk (checked via `symlink_metadata`, so broken symlinks are caught) and is not being vacated by a `Delete`, `Rename`, `Move`, or source-removing archive action in the same plan.
+5. **Cycle Resolution & Topological Ordering (`finalize_plan_actions`):**
+   - Groups both `Rename` and `Move` actions (including cross-column moves and `ArchiveMismatch` choices resolved to plain renames) into execution units, staging pure cycles (such as `A <-> B` or `dir_a/x <-> dir_b/x`) through a verified-unused temporary path (`<from>.__euler_swap_tmp__`).
+   - Topologically sorts all units so: (a) non-vacating readers (like `Copy`) run before another action vacates their source; (b) `vacate -> write` dependencies run in reverse chain order; (c) operations strictly inside a renamed/moved source directory execute before that directory moves; (d) `Read`/`Move` operations inside a deleted directory execute before its `Delete` (`post_deletes`), while fresh creations inside a deleted path run afterward; and (e) `CreateDir` runs before nested writes inside it.
 
 ---
 
@@ -62,6 +63,6 @@ Euler maintains a **single global chronological timeline** across all columns an
 - **`GlobalUndoEntry::BufferEdit`:** Captures a snapshot of `(columns, active_col, view_offset, clipboard)` before in-buffer mutations (`i`, `a`, `I`, `A`, `o`, `O`, `x`, `r`, `cw`, `cc`, `C`, `dd`, `D`, `p`, `P`, visual `d`/`x`).
   - Pressing `u` restores the previous buffer state across all columns (even switching `active_col` back if the edit occurred in another column).
 - **`GlobalUndoEntry::FsCommit`:** Recorded when `apply_plan` commits to disk (clearing prior uncommitted `BufferEdit` entries because they are now materialized on disk).
-  - Pressing `u` reverts each `UndoAction` (`CreatedFile`, `CreatedDir`, `Renamed`, `Trashed`) in reverse order and reloads all open columns (`reload_columns_after_fs_change`).
-  - Pressing `Ctrl-r` calls `UndoAction::reapply()` in forward order and reloads columns.
+  - Pressing `u` reverts each `UndoAction` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Trashed`) in reverse order and reloads all open columns (`reload_columns_after_fs_change`).
+  - Pressing `Ctrl-r` calls `UndoAction::reapply()` in forward order (re-copying `Copied` files/dirs/symlinks cleanly) and reloads columns.
   - *Note:* Permanent deletions (`trash_deletes: false`) do not emit a `Trashed` undo entry and cannot be restored from trash.

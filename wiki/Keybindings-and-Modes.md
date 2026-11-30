@@ -6,6 +6,7 @@ Euler implements 11 interactive modes defined in `Mode` ([src/input/mode.rs](../
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
 > - **Hyphen (`-`)** is explicitly a no-op in Normal mode.
+> - **`<C-s>` and `<C-c><C-c>`** are not mapped for saving; saving and diff preview are triggered via `:w`, `:w!`, `:wq`, and `:d`.
 
 ---
 
@@ -114,4 +115,4 @@ Type characters to incrementally filter all visible columns; continuation charac
 - **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
-- **Help Modal (`HelpModal`):** `Esc`, `q`, or `<Enter>` closes the modal.
+- **Help Modal (`HelpModal`):** Scroll with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `Esc`, `q`, or `<Enter>` to close the modal.

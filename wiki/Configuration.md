@@ -5,7 +5,7 @@ Euler loads configuration from:
 2. `$HOME/.config/euler/config.yaml`
 *(Falls back to `config.yml` in the same directory if `config.yaml` does not exist.)*
 
-Partial configuration files, empty files, and comment-only files are supported: any omitted key falls back to `Config::default()` ([src/config.rs](../src/config.rs)). If the file exists but cannot be read or contains invalid YAML/types, Euler uses `Config::default()` and displays the error in the status bar on startup.
+Partial configuration files, empty files, and comment-only files are supported: any omitted key falls back to `Config::default()` ([src/config.rs](../src/config.rs)). If the file exists but cannot be read or contains invalid YAML/types, Euler uses `Config::default()` and displays the error in the status bar on startup. Unknown keys (such as planned fields listed in [Planned Features](./Planned-Features.md)) are safely ignored.
 
 ---
 

@@ -13,7 +13,7 @@
 ### Child Preview Behavior (`ensure_child_preview`)
 - Moving the cursor onto a **directory** (or a **symbolic link pointing to a directory**) loads its contents into `columns[active_col + 1]`, replacing any stale non-dirty preview and truncating clean grandchild columns.
 - Moving the cursor onto a **regular file** (or a **file symlink**) leaves already-open right-hand columns visible side-by-side so you can keep viewing adjacent folders.
-- Navigating between columns **never forces a save**; dirty `DirectoryBuffer`s remain in memory across all columns until `:w`, `:e`, or `:q!`.
+- Navigating between columns **never forces a save**; dirty `DirectoryBuffer`s remain in memory across all columns until `:w`, `:e`, or `:q!`. If you try to enter (`l` / `<Enter>`) a *different* child directory while an open sub-column on the right has unsaved edits, Euler warns instead of discarding those edits (you can still re-enter the already-open dirty child column).
 
 ### Moving Up to Parent (`h`)
 - If `active_col > 0`, `h` focuses `active_col - 1`.
