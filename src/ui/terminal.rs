@@ -684,6 +684,8 @@ impl Terminal {
                 crate::engine::FsAction::CreateDir { .. } => (self.theme.create_color, action.description()),
                 crate::engine::FsAction::Rename { .. } => (self.theme.rename_color, action.description()),
                 crate::engine::FsAction::Move { .. } => (self.theme.move_color, action.description()),
+                crate::engine::FsAction::Copy { .. } => (self.theme.create_color, action.description()),
+                crate::engine::FsAction::Extract { .. } => (self.theme.move_color, action.description()),
                 crate::engine::FsAction::Delete { .. } => (self.theme.delete_color, action.description()),
             };
 

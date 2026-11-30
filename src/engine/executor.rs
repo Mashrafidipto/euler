@@ -1,14 +1,25 @@
 //! Filesystem Action Executor: applies FsPlan changes atomically to disk.
 
+use super::archive::extract_archive;
 use super::diff::{FsAction, FsPlan};
 use super::undo::UndoAction;
+use crate::ui::Terminal;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Execute all actions in the given plan.
-/// Returns a list of UndoActions for rolling back changes.
+/// Execute all actions in the given plan without an interactive terminal.
 pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction>> {
+    execute_plan_with_terminal(plan, trash_deletes, None)
+}
+
+/// Execute all actions in the given plan, optionally suspending `terminal` for interactive
+/// password prompts (e.g. encrypted archives).
+pub fn execute_plan_with_terminal(
+    plan: &FsPlan,
+    trash_deletes: bool,
+    mut terminal: Option<&mut Terminal>,
+) -> Result<Vec<UndoAction>> {
     let mut undo_log = Vec::new();
 
     for action in &plan.actions {
@@ -38,6 +49,39 @@ pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction
                     from: from.clone(),
                     to: to.clone(),
                 });
+            }
+
+            FsAction::Copy { from, to, is_dir } => {
+                copy_path_safe(from, to, *is_dir)
+                    .with_context(|| format!("Failed to copy {:?} to {:?}", from, to))?;
+                if *is_dir {
+                    undo_log.push(UndoAction::CreatedDir(to.clone()));
+                } else {
+                    undo_log.push(UndoAction::CreatedFile(to.clone()));
+                }
+            }
+
+            FsAction::Extract {
+                archive,
+                dest_dir,
+                format,
+                remove_source,
+            } => {
+                extract_archive(archive, dest_dir, *format, terminal.as_deref_mut())?;
+                undo_log.push(UndoAction::CreatedDir(dest_dir.clone()));
+
+                if *remove_source && fs::symlink_metadata(archive).is_ok() {
+                    if trash_deletes {
+                        let trash_dest = move_to_trash(archive)?;
+                        undo_log.push(UndoAction::Trashed {
+                            original_path: archive.clone(),
+                            trash_path: trash_dest,
+                        });
+                    } else {
+                        fs::remove_file(archive)
+                            .with_context(|| format!("Failed to remove archive: {:?}", archive))?;
+                    }
+                }
             }
 
             FsAction::Delete { path, is_dir } => {
@@ -118,6 +162,23 @@ fn get_trash_dir() -> Result<PathBuf> {
         return Ok(PathBuf::from(home).join(".local/share/Trash"));
     }
     Ok(PathBuf::from("/tmp/Trash"))
+}
+
+/// Copy a file, symlink, or directory tree to `to`.
+fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let sym_meta = fs::symlink_metadata(from)?;
+    if sym_meta.file_type().is_symlink() {
+        let target = fs::read_link(from)?;
+        std::os::unix::fs::symlink(&target, to)?;
+    } else if is_dir || sym_meta.is_dir() {
+        copy_dir_recursive(from, to)?;
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
 }
 
 /// Move a file, symlink, or directory across paths, falling back to copy+remove on EXDEV (errno 18).

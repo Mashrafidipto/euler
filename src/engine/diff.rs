@@ -1,5 +1,6 @@
 //! Reconciliation and Diff Engine: detects creations, renames, moves, and deletions.
 
+use super::archive::{is_extract_transition, ArchiveFormat};
 use crate::buffer::{BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,6 +13,13 @@ pub enum FsAction {
     CreateDir { path: PathBuf },
     Rename { from: PathBuf, to: PathBuf },
     Move { from: PathBuf, to: PathBuf },
+    Copy { from: PathBuf, to: PathBuf, is_dir: bool },
+    Extract {
+        archive: PathBuf,
+        dest_dir: PathBuf,
+        format: ArchiveFormat,
+        remove_source: bool,
+    },
     Delete { path: PathBuf, is_dir: bool },
 }
 
@@ -31,6 +39,30 @@ impl FsAction {
             }
             FsAction::Move { from, to } => {
                 format!("→ MOVE         {} -> {}", from.display(), to.display())
+            }
+            FsAction::Copy { from, to, is_dir } => {
+                let suffix = if *is_dir { "/" } else { "" };
+                format!(
+                    "+ COPY         {}{} -> {}{}",
+                    from.display(),
+                    suffix,
+                    to.display(),
+                    suffix
+                )
+            }
+            FsAction::Extract {
+                archive,
+                dest_dir,
+                remove_source,
+                ..
+            } => {
+                let note = if *remove_source { " (remove archive)" } else { "" };
+                format!(
+                    "⤓ EXTRACT      {} -> {}/{}",
+                    archive.display(),
+                    dest_dir.display(),
+                    note
+                )
             }
             FsAction::Delete { path, is_dir } => {
                 let suffix = if *is_dir { "/" } else { "" };
@@ -84,9 +116,11 @@ pub fn compute_diff(
         }
     }
 
-    // 2. Detect Creates, Renames, and Moves from active lines
+    // 2. Detect Creates, Renames, Moves, Copies, and Archive Extractions from active lines
     let mut renames = Vec::new();
     let mut moves = Vec::new();
+    let mut copies = Vec::new();
+    let mut extracts = Vec::new();
     let mut creates = Vec::new();
 
     for line in lines {
@@ -97,10 +131,32 @@ pub fn compute_diff(
 
         let target_path = current_dir.join(text);
 
-        if let Some(ref from) = line.source_path {
-            // Line originated from an existing file or directory on disk
+        if let Some(ref copy_from) = line.copy_source {
+            if let Some(fmt) = is_extract_transition(copy_from, &target_path, &line.text) {
+                extracts.push(FsAction::Extract {
+                    archive: copy_from.clone(),
+                    dest_dir: target_path,
+                    format: fmt,
+                    remove_source: false,
+                });
+            } else {
+                copies.push(FsAction::Copy {
+                    from: copy_from.clone(),
+                    to: target_path,
+                    is_dir: copy_from.is_dir(),
+                });
+            }
+        } else if let Some(ref from) = line.source_path {
+            // Line originated from an existing file or directory on disk (or cut via dd)
             if from != &target_path {
-                if from.parent() == target_path.parent() {
+                if let Some(fmt) = is_extract_transition(from, &target_path, &line.text) {
+                    extracts.push(FsAction::Extract {
+                        archive: from.clone(),
+                        dest_dir: target_path,
+                        format: fmt,
+                        remove_source: true,
+                    });
+                } else if from.parent() == target_path.parent() {
                     renames.push(FsAction::Rename {
                         from: from.clone(),
                         to: target_path,
@@ -114,17 +170,24 @@ pub fn compute_diff(
             }
         } else if let Some(id) = line.entry_id {
             if let Some((original_name, _)) = baseline.get(&id)
-                && text != original_name {
-                    let from = current_dir.join(original_name);
-                    let to = current_dir.join(text);
+                && text != original_name
+            {
+                let from = current_dir.join(original_name);
+                let to = current_dir.join(text);
 
-                    // If text contains a directory separator, it's a move across directories
-                    if text.contains('/') {
-                        moves.push(FsAction::Move { from, to });
-                    } else {
-                        renames.push(FsAction::Rename { from, to });
-                    }
+                if let Some(fmt) = is_extract_transition(&from, &to, &line.text) {
+                    extracts.push(FsAction::Extract {
+                        archive: from,
+                        dest_dir: to,
+                        format: fmt,
+                        remove_source: true,
+                    });
+                } else if text.contains('/') {
+                    moves.push(FsAction::Move { from, to });
+                } else {
+                    renames.push(FsAction::Rename { from, to });
                 }
+            }
         } else {
             // New line added by user without source -> Create
             if line.is_dir() {
@@ -151,12 +214,29 @@ pub fn compute_diff(
             FsAction::Move { from, .. } => Some(from.clone()),
             _ => None,
         }))
+        .chain(extracts.iter().filter_map(|a| match a {
+            FsAction::Extract {
+                archive,
+                remove_source: true,
+                ..
+            } => Some(archive.clone()),
+            _ => None,
+        }))
         .collect();
 
-    for action in creates.iter().chain(renames.iter()).chain(moves.iter()) {
+    for action in creates
+        .iter()
+        .chain(renames.iter())
+        .chain(moves.iter())
+        .chain(copies.iter())
+        .chain(extracts.iter())
+    {
         let target = match action {
             FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
-            FsAction::Rename { to, .. } | FsAction::Move { to, .. } => to,
+            FsAction::Rename { to, .. }
+            | FsAction::Move { to, .. }
+            | FsAction::Copy { to, .. } => to,
+            FsAction::Extract { dest_dir, .. } => dest_dir,
             _ => continue,
         };
 
@@ -183,6 +263,8 @@ pub fn compute_diff(
     combined.extend(creates);
     combined.extend(ordered_renames);
     combined.extend(moves);
+    combined.extend(copies);
+    combined.extend(extracts);
 
     finalize_plan_actions(combined)
 }
@@ -194,6 +276,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     let mut create_dirs = Vec::new();
     let mut renames = Vec::new();
     let mut moves = Vec::new();
+    let mut copies = Vec::new();
+    let mut extracts = Vec::new();
     let mut create_files = Vec::new();
 
     for action in actions {
@@ -202,6 +286,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
             FsAction::CreateDir { .. } => create_dirs.push(action),
             FsAction::Rename { .. } => renames.push(action),
             FsAction::Move { .. } => moves.push(action),
+            FsAction::Copy { .. } => copies.push(action),
+            FsAction::Extract { .. } => extracts.push(action),
             FsAction::CreateFile { .. } => create_files.push(action),
         }
     }
@@ -211,11 +297,16 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .iter()
         .chain(renames.iter())
         .chain(moves.iter())
+        .chain(copies.iter())
+        .chain(extracts.iter())
         .chain(create_files.iter())
     {
         let target = match action {
             FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
-            FsAction::Rename { to, .. } | FsAction::Move { to, .. } => to,
+            FsAction::Rename { to, .. }
+            | FsAction::Move { to, .. }
+            | FsAction::Copy { to, .. } => to,
+            FsAction::Extract { dest_dir, .. } => dest_dir,
             _ => continue,
         };
 
@@ -227,18 +318,27 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         }
     }
 
-    // Any Delete that is an ancestor of a Move/Rename `from` path must execute AFTER
-    // the move/rename vacates it; all other Deletes execute first to vacate targets.
-    let mut move_sources: Vec<PathBuf> = Vec::new();
-    for action in renames.iter().chain(moves.iter()) {
-        if let FsAction::Rename { from, .. } | FsAction::Move { from, .. } = action {
-            move_sources.push(from.clone());
+    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract source must execute AFTER
+    // those operations read/vacate it; all other Deletes execute first to vacate targets.
+    let mut read_or_move_sources: Vec<PathBuf> = Vec::new();
+    for action in renames
+        .iter()
+        .chain(moves.iter())
+        .chain(copies.iter())
+        .chain(extracts.iter())
+    {
+        match action {
+            FsAction::Rename { from, .. }
+            | FsAction::Move { from, .. }
+            | FsAction::Copy { from, .. } => read_or_move_sources.push(from.clone()),
+            FsAction::Extract { archive, .. } => read_or_move_sources.push(archive.clone()),
+            _ => {}
         }
     }
 
     let (post_deletes, pre_deletes): (Vec<_>, Vec<_>) = deletes.into_iter().partition(|a| {
         if let FsAction::Delete { path, .. } = a {
-            move_sources.iter().any(|src| src.starts_with(path))
+            read_or_move_sources.iter().any(|src| src.starts_with(path))
         } else {
             false
         }
@@ -266,6 +366,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     ordered.extend(immediate_dirs);
     ordered.extend(renames);
     ordered.extend(moves);
+    ordered.extend(copies);
+    ordered.extend(extracts);
     ordered.extend(post_deletes);
     ordered.extend(deferred_dirs);
     ordered.extend(create_files);

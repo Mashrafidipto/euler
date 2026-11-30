@@ -37,8 +37,11 @@ pub struct BufferLine {
     /// Original filesystem metadata (if loaded from disk).
     pub meta: Option<ItemMeta>,
 
-    /// Original absolute filesystem path if this entry originated from disk.
+    /// Original absolute filesystem path if this entry originated from disk (or was cut).
     pub source_path: Option<PathBuf>,
+
+    /// Original absolute filesystem path if this line was yanked/copied (`yy` + `p`).
+    pub copy_source: Option<PathBuf>,
 }
 
 impl BufferLine {
@@ -49,6 +52,7 @@ impl BufferLine {
             text: name,
             meta: Some(meta),
             source_path: Some(source_path),
+            copy_source: None,
         }
     }
 
@@ -59,6 +63,7 @@ impl BufferLine {
             text: String::new(),
             meta: None,
             source_path: None,
+            copy_source: None,
         }
     }
 

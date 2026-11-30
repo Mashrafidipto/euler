@@ -2,7 +2,9 @@
 
 use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
-use crate::engine::{compute_diff, execute_plan, finalize_plan_actions, FsAction, FsPlan, UndoAction};
+use crate::engine::{
+    compute_diff, execute_plan_with_terminal, finalize_plan_actions, FsAction, FsPlan, UndoAction,
+};
 use crate::input::Mode;
 use crate::ui::Terminal;
 use anyhow::Result;
@@ -296,7 +298,7 @@ impl App {
             }
             Mode::ConfirmModal { scroll } => {
                 let s = *scroll;
-                self.handle_confirm_modal(key, s)?;
+                self.handle_confirm_modal(key, s, terminal)?;
             }
             Mode::HelpModal { scroll } => {
                 let s = *scroll;
@@ -857,12 +859,17 @@ impl App {
             }
         }
 
-        // Reconcile: If a file or directory is being Moved or Renamed, cancel any Delete
-        // action for that same source path so it moves rather than being deleted!
+        // Reconcile: If a file, archive, or directory is being Moved, Renamed, or Extracted
+        // with source removal, cancel any Delete action for that same source path.
         let moved_from: HashSet<PathBuf> = combined_actions
             .iter()
             .filter_map(|a| match a {
                 FsAction::Move { from, .. } | FsAction::Rename { from, .. } => Some(from.clone()),
+                FsAction::Extract {
+                    archive,
+                    remove_source: true,
+                    ..
+                } => Some(archive.clone()),
                 _ => None,
             })
             .collect();
@@ -904,7 +911,7 @@ impl App {
                     self.mode = Mode::ConfirmModal { scroll: 0 };
                 } else {
                     // Directly save creates, renames, and moves
-                    self.apply_plan(plan)?;
+                    self.apply_plan_with_terminal(plan, Some(terminal))?;
                     self.mode = Mode::Normal;
                 }
             }
@@ -915,7 +922,7 @@ impl App {
                 if plan.is_empty() {
                     self.set_status("No changes to save");
                 } else {
-                    self.apply_plan(plan)?;
+                    self.apply_plan_with_terminal(plan, Some(terminal))?;
                 }
                 self.mode = Mode::Normal;
             }
@@ -949,7 +956,7 @@ impl App {
                     self.quit_after_confirm = true;
                     self.mode = Mode::ConfirmModal { scroll: 0 };
                 } else {
-                    self.apply_plan(plan)?;
+                    self.apply_plan_with_terminal(plan, Some(terminal))?;
                     self.should_quit = true;
                 }
             }
@@ -1107,11 +1114,16 @@ impl App {
     }
 
     /// Diff Confirmation Modal event dispatching.
-    fn handle_confirm_modal(&mut self, key: KeyEvent, mut scroll: usize) -> Result<()> {
+    fn handle_confirm_modal(
+        &mut self,
+        key: KeyEvent,
+        mut scroll: usize,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 if let Some(plan) = self.pending_plan.take() {
-                    self.apply_plan(plan)?;
+                    self.apply_plan_with_terminal(plan, Some(terminal))?;
                 }
                 if self.quit_after_confirm {
                     self.should_quit = true;
@@ -1288,9 +1300,19 @@ impl App {
     }
 
     /// Commit the given plan to disk and reload all columns safely.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_plan(&mut self, plan: FsPlan) -> Result<()> {
+        self.apply_plan_with_terminal(plan, None)
+    }
+
+    /// Commit the given plan to disk (with optional terminal for interactive prompts) and reload columns.
+    fn apply_plan_with_terminal(
+        &mut self,
+        plan: FsPlan,
+        terminal: Option<&mut Terminal>,
+    ) -> Result<()> {
         let count = plan.len();
-        let undo_batch = execute_plan(&plan, self.config.trash_deletes)?;
+        let undo_batch = execute_plan_with_terminal(&plan, self.config.trash_deletes, terminal)?;
         if !undo_batch.is_empty() {
             // Materialized uncommitted buffer edits are now represented by this FsCommit
             self.undo_history
@@ -1345,15 +1367,21 @@ impl App {
         }
         self.adjust_viewport_for_active_col();
 
-        // Refresh clipboard cut state so already-committed or reloaded items
+        // Refresh clipboard cut/copy state so already-committed or reloaded items
         // don't carry stale EntryIds or nonexistent source paths.
         for item in &mut self.clipboard {
             item.line.entry_id = None;
             if let Some(ref src) = item.line.source_path
-                && src.symlink_metadata().is_err() {
-                    item.is_cut = false;
-                    item.line.source_path = None;
-                }
+                && src.symlink_metadata().is_err()
+            {
+                item.is_cut = false;
+                item.line.source_path = None;
+            }
+            if let Some(ref src) = item.line.copy_source
+                && src.symlink_metadata().is_err()
+            {
+                item.line.copy_source = None;
+            }
         }
 
         self.ensure_child_preview();
@@ -1436,7 +1464,10 @@ impl App {
                 }
             } else {
                 pasted_line.entry_id = None;
-                pasted_line.source_path = None;
+                pasted_line.copy_source = pasted_line
+                    .source_path
+                    .take()
+                    .or(pasted_line.copy_source);
             }
 
             self.active_buffer_mut().lines.insert(insert_idx, pasted_line);
@@ -1446,8 +1477,11 @@ impl App {
                 before_insert_idx = insert_idx + 1;
             }
 
-            // Consume cut flag so pasting a second time doesn't issue duplicate moves
-            if let Some(orig) = self.clipboard.get_mut(idx) {
+            // Consume cut flag so pasting a second time doesn't issue duplicate moves;
+            // yanked (`yy`) items retain their `source_path` for repeated pastes.
+            if let Some(orig) = self.clipboard.get_mut(idx)
+                && orig.is_cut
+            {
                 orig.is_cut = false;
                 orig.line.entry_id = None;
                 orig.line.source_path = None;
@@ -2489,6 +2523,164 @@ mod tests {
         app.execute_colon_command("!false", &mut term).unwrap();
         let msg = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
         assert!(msg.starts_with("Error:"), "Expected Error status, got: {}", msg);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_copy_yank_paste_copies_file_and_dir_contents() {
+        let temp_dir = std::env::temp_dir().join(format!("euler_copy_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let src_dir = temp_dir.join("src_dir");
+        let dst_dir = temp_dir.join("dst_dir");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("nested/hello.txt"), "copied content").unwrap();
+
+        let config = Config::default();
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        // Yank 'src_dir' (col 0)
+        let src_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "src_dir")
+            .unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: app.columns[0].lines[src_pos].clone(),
+            is_cut: false,
+        }];
+
+        // Open dst_dir and paste
+        let dst_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dst_dir")
+            .unwrap();
+        app.columns[0].cursor_row = dst_pos;
+        app.ensure_child_preview();
+        app.active_col = 1;
+        app.paste_clipboard(true);
+
+        let plan = app.collect_all_diffs().unwrap();
+        assert_eq!(plan.actions.len(), 1);
+        assert!(matches!(plan.actions[0], FsAction::Copy { is_dir: true, .. }));
+        app.apply_plan(plan).unwrap();
+
+        // Both original and copy exist with full nested contents
+        assert_eq!(
+            fs::read_to_string(src_dir.join("nested/hello.txt")).unwrap(),
+            "copied content"
+        );
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("src_dir/nested/hello.txt")).unwrap(),
+            "copied content"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_extract_archive_by_rename_and_by_copy_across_dirs() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_extract_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let src_dir = temp_dir.join("src");
+        let dst_dir = temp_dir.join("dst");
+        let payload = temp_dir.join("payload");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("readme.txt"), "hello archive").unwrap();
+
+        // Create bundle.tar.gz and bundle.zip using tar & zip
+        let tar_path = src_dir.join("bundle.tar.gz");
+        let zip_path = src_dir.join("bundle.zip");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                &tar_path.to_string_lossy(),
+                "-C",
+                &payload.to_string_lossy(),
+                "readme.txt",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("zip")
+            .args(["-j", "-q", &zip_path.to_string_lossy(), &payload.join("readme.txt").to_string_lossy()])
+            .status()
+            .unwrap()
+            .success());
+
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        // Enter src dir
+        let src_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "src")
+            .unwrap();
+        app.columns[0].cursor_row = src_pos;
+        app.ensure_child_preview();
+
+        // 1. Copy (yy+p) bundle.zip into dst and strip extension -> extracts & keeps original zip
+        let zip_pos = app.columns[1]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "bundle.zip")
+            .unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: app.columns[1].lines[zip_pos].clone(),
+            is_cut: false,
+        }];
+        let dst_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dst")
+            .unwrap();
+        app.columns[0].cursor_row = dst_pos;
+        app.ensure_child_preview();
+        app.active_col = 1;
+        app.paste_clipboard(true);
+        app.active_buffer_mut().lines[0].text = "bundle".to_string();
+
+        let plan1 = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan1).unwrap();
+        assert!(zip_path.exists(), "Original zip must remain after copy+extract");
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("bundle/readme.txt")).unwrap(),
+            "hello archive"
+        );
+
+        // 2. Rename bundle.tar.gz -> bundle in src -> extracts & removes original archive
+        app.active_col = 0;
+        app.columns[0].cursor_row = src_pos;
+        app.ensure_child_preview();
+        app.active_col = 1;
+        let tar_pos = app.active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "bundle.tar.gz")
+            .unwrap();
+        app.active_buffer_mut().lines[tar_pos].text = "bundle".to_string();
+
+        let plan2 = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan2).unwrap();
+        assert!(!tar_path.exists(), "Renamed archive should be removed after extract");
+        assert_eq!(
+            fs::read_to_string(src_dir.join("bundle/readme.txt")).unwrap(),
+            "hello archive"
+        );
+
+        // 3. Undo restores removed tar? Wait: when trash_deletes=false it's permanently unlinked;
+        // CreatedDir undo removes extracted dir cleanly.
+        assert!(app.undo().unwrap());
+        assert!(!src_dir.join("bundle").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
