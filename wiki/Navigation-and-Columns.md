@@ -45,3 +45,13 @@ When opening an item via `l`, `<Enter>`, `gx`, or `go`:
 
 ### Terminal vs. GUI Detection in `go`
 `App::is_terminal_program` suspends the TUI for interactive terminal programs (matching the configured `default_editor` binary or `vi`, `vim`, `nvim`, `nano`, `micro`, `hx`, `helix`, `kak`, `pico`, `joe`, `ed`, `less`, `more`, `view`, `man`) and spawns all other programs detached with asynchronous error reporting over `opener_tx`/`opener_rx`.
+
+---
+
+## Terminal Subshell & Nesting Guard (`EULER_LEVEL`)
+
+- **`gt`, `:sh`, `:!`** suspend the TUI and launch an interactive `$SHELL` (falling back to `sh`) in the active column's directory.
+- **`:!<cmd>`** runs `<cmd>` via `$SHELL -c` in the active directory, waits for `<Enter>` so you can inspect output, and reloads clean columns on return.
+- **Nesting guard:** Every subshell spawned from Euler receives `EULER_LEVEL` (incremented from `0` to `1`, `2`, etc.). Running `euler` or `el` inside that subshell refuses to nest and prints:
+  `Already inside Euler (level 1). Press Ctrl-D or type 'exit' to resume (or pass --new to nest).`
+- Exiting the subshell (`Ctrl-D` or `exit`) immediately resumes the sleeping Euler instance and refreshes clean columns. Passing **`--new`** (`el --new [PATH]`) overrides the guard if you intentionally want a nested session.

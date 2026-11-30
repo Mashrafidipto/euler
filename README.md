@@ -17,7 +17,7 @@ Euler is a **Linux-only**, modal, buffer-centric terminal file manager written i
 - **Multi-column browsing (`mini.files` style):** Up to 4 directories open side-by-side with free navigation (`h` / `l` / `Ctrl-h` / `Ctrl-l`) and preserved in-memory edits.
 - **Buffer-as-filesystem (`oil.nvim` style):** Create (`o`, `O`, trailing `/` for dirs), rename, move (`dd` + `p`), real file/folder copy (`yy` + `p`), and delete using Vim motions.
 - **Archives & compression:** Extract archives (`.zip`, `.tar.*`, `.7z`, `.rar`, `.gz`/`.xz`/`.zst`) by stripping their extension or adding `/`; compress folders/files by adding an archive extension (e.g. `folder` → `folder.zip`). Works via rename, cut, or `yy`+`p` copy, and prompts interactively for encrypted archives.
-- **Terminal integration:** Run `:!<cmd>` in the active directory or open an interactive `$SHELL` with `:!`, `:sh`, or `gt`.
+- **Terminal integration:** Run `:!<cmd>` in the active directory or open an interactive `$SHELL` with `:!`, `:sh`, or `gt` (exports `EULER_LEVEL` to prevent accidental nested `el` launches; use `--new` to override).
 - **Safe commit & global undo:** `:w` reconciles cross-column diffs, stages cyclic renames, confirms deletions (`confirm_diff`), moves deleted items to XDG Trash, and supports global `u` / `Ctrl-r` undo/redo.
 - **Smart openers & symlinks:** `l` opens files in `$EDITOR` (falling back to `xdg-open`), `<Enter>` / `gx` open with `xdg-open`, `go` prompts for a program, and symlinks resolve to their original target (reporting errors if broken).
 - **Strict Vim controls:** Dotfiles visible by default (`g.` to toggle), arrow keys disabled by default, hyphen (`-`) inert.
@@ -33,7 +33,8 @@ cargo build --release
 Builds `target/release/euler` and the short alias `target/release/el`:
 
 ```bash
-euler [PATH]   # or: el [PATH]
+euler [PATH]        # or: el [PATH]
+euler --new [PATH]  # allow nesting inside an Euler subshell
 euler --help
 ```
 
