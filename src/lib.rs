@@ -26,8 +26,12 @@ Keybindings (Normal Mode):
     l                   Enter directory / open file in $EDITOR
     <Enter>             Enter directory / open file in xdg-open
     j, k                Move cursor down / up (Arrow keys disabled)
-    w, b                Jump word forward / backward
+    w, e, b             Jump word forward / end of word / backward
     0, $                Jump to start / end of filename
+    f/F/t/T<c>, ;/,     Find / till character on line and repeat
+    /, n, N             Search across visible columns (next / prev)
+    zk                  Flash jump mode across visible columns
+    v, V                Char-wise Visual mode / Visual Line mode
     i, a                Insert before / after cursor
     o, O                Insert line below / above (trailing / creates dir)
     dd                  Delete line (marks for deletion/trash)

@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 9 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `VisualLine`, `Command`, `Search`, `OpenWith`, `ConfirmModal`, `ArchiveChoiceModal`, and `HelpModal`.
+Euler implements 10 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `Visual` (char-wise `v` & line-wise `V`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ArchiveChoiceModal`, and `HelpModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -19,8 +19,10 @@ Euler implements 9 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 | `<Enter>` | Enter directory (or dir symlink) / open file (or file symlink target) with `opener` (`xdg-open`) |
 | `Ctrl-h` / `Ctrl-l` | Switch focus between visible columns without shifting `view_offset` |
 | `j` / `k` | Move cursor down / up (updates child directory preview) |
-| `w` / `b` | Jump forward / backward by whitespace-delimited word within filename |
+| `w` / `e` / `b` | Jump word forward / to end of word / backward within filename |
 | `0` / `$` | Jump to start / end of filename |
+| `f<c>` / `F<c>` / `t<c>` / `T<c>` | Jump forward / backward onto or till `<c>` on the active line |
+| `;` / `,` | Repeat last `f`/`F`/`t`/`T` search in same / opposite direction |
 | `gg` / `G` | Jump to first / last entry in buffer |
 | `Ctrl-d` / `Ctrl-u` | Move cursor down / up 10 lines |
 
@@ -37,15 +39,16 @@ Euler implements 9 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 | `dd` | Cut current line into internal clipboard (marks entry for move or deletion on `:w`) |
 | `D` | Delete from cursor to end of line |
 | `yy` | Yank (copy) current line into internal clipboard |
-| `p` / `P` | Paste clipboard item(s) below / above cursor |
-| `V` | Enter Visual Line mode |
+| `p` / `P` | Paste line(s) below / above cursor, or paste inline text from char-wise Visual yank/delete after / before cursor |
+| `v` / `V` | Enter char-wise Visual mode (`v`) or Visual Line mode (`V`) |
 | `u` / `Ctrl-r` | Global Undo / Redo across all columns and committed disk batches |
 
-### Search, Openers & Utilities
+### Search, Flash, Openers & Utilities
 | Key | Action |
 | :--- | :--- |
-| `/` | Enter Search mode (`/pattern`) |
-| `n` / `N` | Jump to next / previous case-insensitive filename match |
+| `/` | Enter screen-wide Search mode (`/pattern`) across all visible columns |
+| `n` / `N` | Jump to next / previous case-insensitive match across all visible columns |
+| `zk` | Enter Flash mode (`flash.nvim`-style incremental screen-wide search with jump labels) |
 | `g.` | Toggle hidden dotfiles (`config.show_hidden`) and reload clean columns |
 | `gx` | Open selected item (resolving symlinks) with `config.opener` (`xdg-open`) |
 | `go` | Prompt `Open with: ` and open selected item (resolving symlinks) in that program |
@@ -67,14 +70,23 @@ Euler implements 9 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 
 ---
 
-## Visual Line Mode (`V`)
+## Visual Mode (`v` / `V`) & Flash Mode (`zk`)
 
+### Visual Mode (`v` char-wise, `V` line-wise)
 | Key | Action |
 | :--- | :--- |
-| `j` / `k` | Extend line selection down / up |
-| `d` / `x` | Cut selected lines to clipboard (marks entries for move or delete) |
-| `y` | Yank selected lines to clipboard |
+| `h` / `l` | Move selection end left / right (in char-wise `v` mode) |
+| `w` / `e` / `b` / `0` / `$` / `f`/`F`/`t`/`T`/`;`/`,` | Extend selection using inline motions |
+| `j` / `k` / `gg` / `G` / `Ctrl-d` / `Ctrl-u` | Extend selection vertically across lines (auto-highlights whole lines across multiple rows) |
+| `v` / `V` | Exit char-wise/line-wise Visual mode or switch between `v` and `V` |
+| `o` | Swap anchor and cursor ends of the selection |
+| `d` / `x` | Cut selected text (single line) or selected lines (multi-line / `V`) |
+| `c` / `s` | Cut selection and enter Insert mode (replaces selected characters on a single line) |
+| `y` | Yank selected text (single line) or selected lines (multi-line / `V`) |
 | `Esc` | Return to Normal mode |
+
+### Flash Mode (`zk`)
+Type characters to incrementally filter all visible columns; continuation characters of existing matches are excluded from labels so typing can keep narrowing matches while any highlighted label key jumps directly to that match (or press `<Enter>` for the first match / `Esc` to cancel).
 
 ---
 

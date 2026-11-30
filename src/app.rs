@@ -6,7 +6,10 @@ use crate::engine::{
     compute_diff, execute_plan_with_terminal, finalize_plan_actions, ArchiveResolutionChoice,
     FsAction, FsPlan, UndoAction,
 };
-use crate::input::Mode;
+use crate::input::{
+    find_char_on_line, move_word_backward, move_word_end, move_word_forward,
+    visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FlashMatch, Mode,
+};
 use crate::ui::Terminal;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -33,6 +36,7 @@ pub enum GlobalUndoEntry {
         active_col: usize,
         view_offset: usize,
         clipboard: Vec<ClipboardItem>,
+        text_clipboard: Option<String>,
     },
     FsCommit {
         actions: Vec<UndoAction>,
@@ -55,6 +59,8 @@ pub struct App {
     pub undo_history: Vec<GlobalUndoEntry>,
     pub redo_history: Vec<GlobalUndoEntry>,
     pub clipboard: Vec<ClipboardItem>,
+    pub text_clipboard: Option<String>,
+    pub last_char_find: Option<CharFind>,
     pub search_query: Option<String>,
     pub status_msg: Option<(String, Instant)>,
     pub opener_tx: Sender<String>,
@@ -78,6 +84,8 @@ impl App {
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             clipboard: Vec::new(),
+            text_clipboard: None,
+            last_char_find: None,
             search_query: None,
             status_msg: None,
             opener_tx,
@@ -281,9 +289,13 @@ impl App {
         match &self.mode {
             Mode::Normal => self.handle_normal_mode(key, terminal)?,
             Mode::Insert => self.handle_insert_mode(key)?,
-            Mode::VisualLine { start_row } => {
-                let start = *start_row;
-                self.handle_visual_mode(key, start)?;
+            Mode::Visual {
+                start_row,
+                start_col,
+                line_wise,
+            } => {
+                let (sr, sc, lw) = (*start_row, *start_col, *line_wise);
+                self.handle_visual_mode(key, sr, sc, lw)?;
             }
             Mode::Command { input } => {
                 let input_str = input.clone();
@@ -292,6 +304,10 @@ impl App {
             Mode::Search { input } => {
                 let input_str = input.clone();
                 self.handle_search_mode(key, input_str)?;
+            }
+            Mode::Flash { input, matches } => {
+                let (input_str, m) = (input.clone(), matches.clone());
+                self.handle_flash_mode(key, input_str, m)?;
             }
             Mode::OpenWith { input } => {
                 let input_str = input.clone();
@@ -379,24 +395,12 @@ impl App {
 
             // Move to child column (right) or open file in $EDITOR
             KeyCode::Char('l') => {
-                if let Some(target_path) = self.resolve_selected_target() {
-                    if target_path.is_dir() {
-                        self.enter_child_dir(&target_path);
-                    } else {
-                        self.open_in_editor(&target_path, terminal)?;
-                    }
-                }
+                self.open_selected_or_enter(true, terminal)?;
             }
 
             // Move to child column (right) or open file with xdg-open
             KeyCode::Enter => {
-                if let Some(target_path) = self.resolve_selected_target() {
-                    if target_path.is_dir() {
-                        self.enter_child_dir(&target_path);
-                    } else {
-                        self.open_path_with_system_opener(&target_path);
-                    }
-                }
+                self.open_selected_or_enter(false, terminal)?;
             }
 
             // Hyphen is disabled by specification
@@ -413,28 +417,17 @@ impl App {
                 if let Some(next) = Self::read_next_key_press() {
                         match next.code {
                             KeyCode::Char('g') => {
-                                self.active_buffer_mut().cursor_row = 0;
-                                self.active_buffer_mut().clamp_cursor_normal();
-                                self.ensure_child_preview();
+                                self.move_cursor_row(0);
                             }
                             KeyCode::Char('.') => {
                                 self.config.show_hidden = !self.config.show_hidden;
-                                // Reload clean columns with new hidden setting
-                                for col in &mut self.columns {
-                                    if !col.is_dirty() {
-                                        let _ = col.reload(
-                                            self.config.show_hidden,
-                                            self.config.natural_sort,
-                                        );
-                                    }
-                                }
+                                self.reload_clean_columns();
                                 let state = if self.config.show_hidden {
                                     "visible"
                                 } else {
                                     "hidden"
                                 };
                                 self.set_status(format!("Dotfiles are now {}", state));
-                                self.ensure_child_preview();
                             }
                             KeyCode::Char('x') => {
                                 self.open_with_system_opener()?;
@@ -456,73 +449,50 @@ impl App {
                     }
             }
 
-            // Vertical Motions: 'j' and 'k'
+            // 'z' prefix chords: 'zk' activates Flash jump mode
+            KeyCode::Char('z') => {
+                if let Some(next) = Self::read_next_key_press()
+                    && next.code == KeyCode::Char('k')
+                {
+                    self.mode = Mode::Flash {
+                        input: String::new(),
+                        matches: Vec::new(),
+                    };
+                }
+            }
+
+            // Vertical Motions: 'j', 'k', 'G', Ctrl-d, Ctrl-u
             KeyCode::Char('j') => {
                 let total = self.active_buffer().lines.len();
                 if total > 0 {
-                    self.active_buffer_mut().cursor_row =
-                        (self.active_buffer().cursor_row + 1).min(total - 1);
-                    self.active_buffer_mut().clamp_cursor_normal();
-                    self.ensure_child_preview();
+                    let next = (self.active_buffer().cursor_row + 1).min(total - 1);
+                    self.move_cursor_row(next);
                 }
             }
             KeyCode::Char('k') => {
-                self.active_buffer_mut().cursor_row =
-                    self.active_buffer().cursor_row.saturating_sub(1);
-                self.active_buffer_mut().clamp_cursor_normal();
-                self.ensure_child_preview();
+                let prev = self.active_buffer().cursor_row.saturating_sub(1);
+                self.move_cursor_row(prev);
             }
 
-            // Horizontal Motions: 'w', 'b', '0', '$'
-            KeyCode::Char('w') => {
-                let col = self.active_buffer().cursor_col;
-                if let Some(line) = self.active_buffer().current_line() {
-                    let chars: Vec<char> = line.text.chars().collect();
-                    let mut new_col = col;
-                    while new_col < chars.len() && !chars[new_col].is_whitespace() {
-                        new_col += 1;
-                    }
-                    while new_col < chars.len() && chars[new_col].is_whitespace() {
-                        new_col += 1;
-                    }
-                    self.active_buffer_mut().cursor_col = new_col;
-                    self.active_buffer_mut().clamp_cursor_normal();
-                }
+            // Horizontal Motions: 'w', 'b', 'e', '0', '$', 'f', 'F', 't', 'T', ';', ','
+            code @ (KeyCode::Char('w')
+            | KeyCode::Char('b')
+            | KeyCode::Char('e')
+            | KeyCode::Char('0')
+            | KeyCode::Char('$')
+            | KeyCode::Char('f')
+            | KeyCode::Char('F')
+            | KeyCode::Char('t')
+            | KeyCode::Char('T')
+            | KeyCode::Char(';')
+            | KeyCode::Char(',')) => {
+                self.apply_horizontal_motion(code);
             }
-            KeyCode::Char('b') => {
-                let col = self.active_buffer().cursor_col;
-                if let Some(line) = self.active_buffer().current_line() {
-                    let chars: Vec<char> = line.text.chars().collect();
-                    if !chars.is_empty() {
-                        let mut new_col = col.min(chars.len());
-                        if new_col > 0 {
-                            new_col -= 1;
-                            while new_col > 0 && chars[new_col].is_whitespace() {
-                                new_col -= 1;
-                            }
-                            while new_col > 0 && !chars[new_col - 1].is_whitespace() {
-                                new_col -= 1;
-                            }
-                        }
-                        self.active_buffer_mut().cursor_col = new_col;
-                    }
-                }
-            }
-            KeyCode::Char('0') => {
-                self.active_buffer_mut().cursor_col = 0;
-            }
-            KeyCode::Char('$') => {
-                if let Some(line) = self.active_buffer().current_line() {
-                    let len = line.text.chars().count();
-                    self.active_buffer_mut().cursor_col = len.saturating_sub(1);
-                }
-            }
+
             KeyCode::Char('G') => {
                 let total = self.active_buffer().lines.len();
                 if total > 0 {
-                    self.active_buffer_mut().cursor_row = total - 1;
-                    self.active_buffer_mut().clamp_cursor_normal();
-                    self.ensure_child_preview();
+                    self.move_cursor_row(total - 1);
                 }
             }
 
@@ -530,17 +500,13 @@ impl App {
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let total = self.active_buffer().lines.len();
                 if total > 0 {
-                    self.active_buffer_mut().cursor_row =
-                        (self.active_buffer().cursor_row + 10).min(total - 1);
-                    self.active_buffer_mut().clamp_cursor_normal();
-                    self.ensure_child_preview();
+                    let next = (self.active_buffer().cursor_row + 10).min(total - 1);
+                    self.move_cursor_row(next);
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.active_buffer_mut().cursor_row =
-                    self.active_buffer().cursor_row.saturating_sub(10);
-                self.active_buffer_mut().clamp_cursor_normal();
-                self.ensure_child_preview();
+                let prev = self.active_buffer().cursor_row.saturating_sub(10);
+                self.move_cursor_row(prev);
             }
 
             // Entering Insert Mode
@@ -590,10 +556,7 @@ impl App {
                                 if let Some(line) = self.active_buffer_mut().current_line_mut() {
                                     let chars: Vec<char> = line.text.chars().collect();
                                     let start = cursor_col.min(chars.len());
-                                    let mut end = start;
-                                    while end < chars.len() && !chars[end].is_whitespace() {
-                                        end += 1;
-                                    }
+                                    let end = word_change_end(&line.text, start);
                                     let mut new_chars = chars[..start].to_vec();
                                     new_chars.extend_from_slice(&chars[end..]);
                                     line.text = new_chars.into_iter().collect();
@@ -629,6 +592,7 @@ impl App {
                                 line: deleted,
                                 is_cut: true,
                             }];
+                            self.text_clipboard = None;
                             self.ensure_child_preview();
                         }
                     }
@@ -647,6 +611,7 @@ impl App {
                                 line: line.clone(),
                                 is_cut: false,
                             }];
+                            self.text_clipboard = None;
                             self.set_status("Line yanked");
                         }
             }
@@ -657,10 +622,21 @@ impl App {
                 self.paste_clipboard(false);
             }
 
-            // Visual Line Mode: 'V'
+            // Visual Mode: 'v' (char-wise) and 'V' (line-wise)
+            KeyCode::Char('v') => {
+                let buf = self.active_buffer();
+                self.mode = Mode::Visual {
+                    start_row: buf.cursor_row,
+                    start_col: buf.cursor_col,
+                    line_wise: false,
+                };
+            }
             KeyCode::Char('V') => {
-                self.mode = Mode::VisualLine {
-                    start_row: self.active_buffer().cursor_row,
+                let buf = self.active_buffer();
+                self.mode = Mode::Visual {
+                    start_row: buf.cursor_row,
+                    start_col: buf.cursor_col,
+                    line_wise: true,
                 };
             }
 
@@ -696,14 +672,14 @@ impl App {
             }
             KeyCode::Char('n') => {
                 if let Some(query) = self.search_query.clone() {
-                    self.jump_to_next_match(&query);
+                    self.jump_to_match(&query, true);
                 } else {
                     self.set_status("No previous search query");
                 }
             }
             KeyCode::Char('N') => {
                 if let Some(query) = self.search_query.clone() {
-                    self.jump_to_prev_match(&query);
+                    self.jump_to_match(&query, false);
                 } else {
                     self.set_status("No previous search query");
                 }
@@ -746,80 +722,239 @@ impl App {
         Ok(())
     }
 
-    /// Visual Line Mode event dispatching.
-    fn handle_visual_mode(&mut self, key: KeyEvent, start_row: usize) -> Result<()> {
+    /// Visual Mode (`v` char-wise and `V` line-wise) event dispatching.
+    fn handle_visual_mode(
+        &mut self,
+        key: KeyEvent,
+        mut start_row: usize,
+        mut start_col: usize,
+        line_wise: bool,
+    ) -> Result<()> {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
             }
+            KeyCode::Char('v') => {
+                if !line_wise {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.mode = Mode::Visual {
+                        start_row,
+                        start_col,
+                        line_wise: false,
+                    };
+                }
+            }
+            KeyCode::Char('V') => {
+                if line_wise {
+                    self.mode = Mode::Normal;
+                } else {
+                    self.mode = Mode::Visual {
+                        start_row,
+                        start_col,
+                        line_wise: true,
+                    };
+                }
+            }
+            KeyCode::Char('o') => {
+                std::mem::swap(&mut start_row, &mut self.active_buffer_mut().cursor_row);
+                std::mem::swap(&mut start_col, &mut self.active_buffer_mut().cursor_col);
+                self.active_buffer_mut().clamp_cursor_normal();
+                self.mode = Mode::Visual {
+                    start_row,
+                    start_col,
+                    line_wise,
+                };
+            }
+            KeyCode::Char('h') if !line_wise => {
+                let col = self.active_buffer().cursor_col;
+                self.active_buffer_mut().cursor_col = col.saturating_sub(1);
+            }
+            KeyCode::Char('l') if !line_wise => {
+                if let Some(line) = self.active_buffer().current_line() {
+                    let max_c = line.text.chars().count().saturating_sub(1);
+                    let next = (self.active_buffer().cursor_col + 1).min(max_c);
+                    self.active_buffer_mut().cursor_col = next;
+                }
+            }
             KeyCode::Char('j') => {
                 let total = self.active_buffer().lines.len();
                 if total > 0 {
-                    self.active_buffer_mut().cursor_row =
-                        (self.active_buffer().cursor_row + 1).min(total - 1);
+                    let next = (self.active_buffer().cursor_row + 1).min(total - 1);
+                    self.active_buffer_mut().cursor_row = next;
+                    self.active_buffer_mut().clamp_cursor_normal();
                 }
             }
             KeyCode::Char('k') => {
                 self.active_buffer_mut().cursor_row =
                     self.active_buffer().cursor_row.saturating_sub(1);
-            }
-            KeyCode::Char('d') | KeyCode::Char('x') => {
-                if self.active_buffer().lines.is_empty() {
-                    self.mode = Mode::Normal;
-                    return Ok(());
-                }
-                self.push_undo_snapshot();
-                let max_row = self.active_buffer().lines.len() - 1;
-                let cur_row = self.active_buffer().cursor_row.min(max_row);
-                let s_row = start_row.min(max_row);
-                let (low, high) = if s_row <= cur_row {
-                    (s_row, cur_row)
-                } else {
-                    (cur_row, s_row)
-                };
-
-                let mut deleted_items = Vec::new();
-                for _ in low..=high {
-                    if low < self.active_buffer().lines.len() {
-                        let removed = self.active_buffer_mut().lines.remove(low);
-                        deleted_items.push(ClipboardItem {
-                            line: removed,
-                            is_cut: true,
-                        });
-                    }
-                }
-                self.clipboard = deleted_items;
-                self.active_buffer_mut().cursor_row =
-                    low.min(self.active_buffer().lines.len().saturating_sub(1));
                 self.active_buffer_mut().clamp_cursor_normal();
-                self.mode = Mode::Normal;
-                self.ensure_child_preview();
             }
-            KeyCode::Char('y') => {
-                if !self.active_buffer().lines.is_empty() {
-                    let max_row = self.active_buffer().lines.len() - 1;
-                    let cur_row = self.active_buffer().cursor_row.min(max_row);
-                    let s_row = start_row.min(max_row);
-                    let (low, high) = if s_row <= cur_row {
-                        (s_row, cur_row)
-                    } else {
-                        (cur_row, s_row)
-                    };
-
-                    self.clipboard = self.active_buffer().lines[low..=high]
-                        .iter()
-                        .map(|l| ClipboardItem {
-                            line: l.clone(),
-                            is_cut: false,
-                        })
-                        .collect();
-                    self.set_status(format!("{} lines yanked", self.clipboard.len()));
+            KeyCode::Char('g') => {
+                if let Some(next) = Self::read_next_key_press()
+                    && next.code == KeyCode::Char('g')
+                {
+                    self.active_buffer_mut().cursor_row = 0;
+                    self.active_buffer_mut().clamp_cursor_normal();
                 }
-                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('G') => {
+                let total = self.active_buffer().lines.len();
+                if total > 0 {
+                    self.active_buffer_mut().cursor_row = total - 1;
+                    self.active_buffer_mut().clamp_cursor_normal();
+                }
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let total = self.active_buffer().lines.len();
+                if total > 0 {
+                    self.active_buffer_mut().cursor_row =
+                        (self.active_buffer().cursor_row + 10).min(total - 1);
+                    self.active_buffer_mut().clamp_cursor_normal();
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.active_buffer_mut().cursor_row =
+                    self.active_buffer().cursor_row.saturating_sub(10);
+                self.active_buffer_mut().clamp_cursor_normal();
+            }
+            code @ (KeyCode::Char('w')
+            | KeyCode::Char('b')
+            | KeyCode::Char('e')
+            | KeyCode::Char('0')
+            | KeyCode::Char('$')
+            | KeyCode::Char('f')
+            | KeyCode::Char('F')
+            | KeyCode::Char('t')
+            | KeyCode::Char('T')
+            | KeyCode::Char(';')
+            | KeyCode::Char(',')) => {
+                self.apply_horizontal_motion(code);
+            }
+            op @ (KeyCode::Char('d')
+            | KeyCode::Char('x')
+            | KeyCode::Char('c')
+            | KeyCode::Char('s')
+            | KeyCode::Char('y')) => {
+                self.apply_visual_operator(op, start_row, start_col, line_wise);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Execute `d`/`x`/`c`/`s`/`y` on the current Visual selection (char-wise or line-wise).
+    fn apply_visual_operator(
+        &mut self,
+        op: KeyCode,
+        start_row: usize,
+        start_col: usize,
+        line_wise: bool,
+    ) {
+        if self.active_buffer().lines.is_empty() {
+            self.mode = Mode::Normal;
+            return;
+        }
+
+        let max_row = self.active_buffer().lines.len() - 1;
+        let cur_row = self.active_buffer().cursor_row.min(max_row);
+        let cur_col = self.active_buffer().cursor_col;
+        let s_row = start_row.min(max_row);
+        let (low_row, high_row) = if s_row <= cur_row {
+            (s_row, cur_row)
+        } else {
+            (cur_row, s_row)
+        };
+
+        let is_yank = op == KeyCode::Char('y');
+        let is_change = matches!(op, KeyCode::Char('c') | KeyCode::Char('s'));
+
+        // Single-line character-wise Visual mode edits/yanks the selected characters
+        if !line_wise && low_row == high_row {
+            let line_len = self.active_buffer().lines[low_row].text.chars().count();
+            let range = visual_char_range_for_row(
+                start_row,
+                start_col,
+                cur_row,
+                cur_col,
+                false,
+                low_row,
+                line_len,
+            )
+            .unwrap_or(0..0);
+
+            if is_yank {
+                let chars: Vec<char> = self.active_buffer().lines[low_row].text.chars().collect();
+                let yanked: String = chars[range.clone()].iter().collect();
+                let char_len = yanked.chars().count();
+                self.text_clipboard = Some(yanked);
+                self.active_buffer_mut().cursor_col = range.start;
+                self.active_buffer_mut().clamp_cursor_normal();
+                self.set_status(format!("Yanked {} chars", char_len));
+                self.mode = Mode::Normal;
+            } else {
+                self.push_undo_snapshot();
+                let chars: Vec<char> = self.active_buffer().lines[low_row].text.chars().collect();
+                let removed: String = chars[range.clone()].iter().collect();
+                let mut new_chars = chars[..range.start].to_vec();
+                new_chars.extend_from_slice(&chars[range.end..]);
+                self.text_clipboard = Some(removed);
+                self.active_buffer_mut().lines[low_row].text = new_chars.into_iter().collect();
+                self.active_buffer_mut().cursor_col = range.start;
+                if is_change {
+                    self.mode = Mode::Insert;
+                } else {
+                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.mode = Mode::Normal;
+                }
+            }
+            return;
+        }
+
+        // Line-wise or multi-line Visual mode operates on whole directory entries
+        if is_yank {
+            self.clipboard = self.active_buffer().lines[low_row..=high_row]
+                .iter()
+                .map(|l| ClipboardItem {
+                    line: l.clone(),
+                    is_cut: false,
+                })
+                .collect();
+            self.text_clipboard = None;
+            self.active_buffer_mut().cursor_row = low_row;
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.set_status(format!("{} lines yanked", self.clipboard.len()));
+            self.mode = Mode::Normal;
+        } else {
+            self.push_undo_snapshot();
+            let mut deleted_items = Vec::new();
+            for _ in low_row..=high_row {
+                if low_row < self.active_buffer().lines.len() {
+                    let removed = self.active_buffer_mut().lines.remove(low_row);
+                    deleted_items.push(ClipboardItem {
+                        line: removed,
+                        is_cut: true,
+                    });
+                }
+            }
+            self.clipboard = deleted_items;
+            self.text_clipboard = None;
+
+            if is_change {
+                self.active_buffer_mut()
+                    .lines
+                    .insert(low_row, BufferLine::new_empty());
+                self.active_buffer_mut().cursor_row = low_row;
+                self.active_buffer_mut().cursor_col = 0;
+                self.mode = Mode::Insert;
+            } else {
+                self.active_buffer_mut().cursor_row =
+                    low_row.min(self.active_buffer().lines.len().saturating_sub(1));
+                self.active_buffer_mut().clamp_cursor_normal();
+                self.mode = Mode::Normal;
+                self.ensure_child_preview();
+            }
+        }
     }
 
     /// Command Mode (:w, :q, :e, :!cmd, :sh, etc.).
@@ -997,7 +1132,7 @@ impl App {
         Ok(())
     }
 
-    /// Search Mode (/pattern).
+    /// Search Mode (/pattern) across all visible columns.
     fn handle_search_mode(&mut self, key: KeyEvent, mut input: String) -> Result<()> {
         match key.code {
             KeyCode::Esc => {
@@ -1014,9 +1149,52 @@ impl App {
             KeyCode::Enter => {
                 if !input.is_empty() {
                     self.search_query = Some(input.clone());
-                    self.jump_to_next_match(&input);
+                    self.jump_to_match(&input, true);
                 }
                 self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Flash Mode (`zk`): incremental screen-wide jump labels like flash.nvim.
+    fn handle_flash_mode(
+        &mut self,
+        key: KeyEvent,
+        mut input: String,
+        matches: Vec<FlashMatch>,
+    ) -> Result<()> {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                let next_matches = self.build_flash_matches(&input);
+                self.mode = Mode::Flash {
+                    input,
+                    matches: next_matches,
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(first) = matches.first() {
+                    self.jump_to_flash_match(first);
+                }
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char(c) => {
+                if let Some(target) = matches.iter().find(|m| m.label == Some(c)) {
+                    self.jump_to_flash_match(target);
+                    self.mode = Mode::Normal;
+                } else {
+                    input.push(c);
+                    let next_matches = self.build_flash_matches(&input);
+                    self.mode = Mode::Flash {
+                        input,
+                        matches: next_matches,
+                    };
+                }
             }
             _ => {}
         }
@@ -1054,56 +1232,138 @@ impl App {
         Ok(())
     }
 
-    /// Jump to next filename matching search query in active buffer.
-    fn jump_to_next_match(&mut self, query: &str) {
-        let query_lower = query.to_lowercase();
-        let total = self.active_buffer().lines.len();
-        if total == 0 {
-            return;
-        }
-
-        let start = (self.active_buffer().cursor_row + 1) % total;
-        for i in 0..total {
-            let idx = (start + i) % total;
-            if self.active_buffer().lines[idx]
-                .text
-                .to_lowercase()
-                .contains(&query_lower)
-            {
-                self.active_buffer_mut().cursor_row = idx;
-                self.active_buffer_mut().clamp_cursor_normal();
-                self.set_status(format!("Match: {}", self.active_buffer().lines[idx].text));
-                self.ensure_child_preview();
-                return;
-            }
-        }
-        self.set_status(format!("Pattern not found: {}", query));
+    /// Range of column indices currently visible in the 4-column viewport.
+    pub fn visible_col_range(&self) -> std::ops::Range<usize> {
+        let max_visible = MAX_COLUMNS.min(self.columns.len());
+        let max_start = self.columns.len().saturating_sub(max_visible);
+        let start = self.view_offset.min(max_start);
+        let end = (start + max_visible).min(self.columns.len());
+        start..end
     }
 
-    /// Jump to previous filename matching search query in active buffer.
-    fn jump_to_prev_match(&mut self, query: &str) {
-        let query_lower = query.to_lowercase();
-        let total = self.active_buffer().lines.len();
-        if total == 0 {
+    /// Collect all case-insensitive substring positions `(col_idx, row_idx, char_col)` across visible columns.
+    fn find_visible_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
+        let query_lower: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+        if query_lower.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results = Vec::new();
+        for col_idx in self.visible_col_range() {
+            for (row_idx, line) in self.columns[col_idx].lines.iter().enumerate() {
+                let chars: Vec<char> = line.text.chars().collect();
+                if chars.len() < query_lower.len() {
+                    continue;
+                }
+                let mut c = 0;
+                while c + query_lower.len() <= chars.len() {
+                    let matched = chars[c..c + query_lower.len()]
+                        .iter()
+                        .zip(&query_lower)
+                        .all(|(a, b)| a.to_lowercase().next() == Some(*b));
+                    if matched {
+                        results.push((col_idx, row_idx, c));
+                        c += query_lower.len();
+                    } else {
+                        c += 1;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    /// Build `FlashMatch` targets with jump labels that do not collide with any match's next character.
+    fn build_flash_matches(&self, query: &str) -> Vec<FlashMatch> {
+        const FLASH_LABELS: &str = "asdfjkl;ghqwertyuiopzxcvbnmASDFJKLGHQWERTYUIOPZXCVBNM";
+        let match_len = query.chars().count();
+        if match_len == 0 {
+            return Vec::new();
+        }
+
+        let raw_matches = self.find_visible_matches(query);
+        let mut forbidden: HashSet<char> = HashSet::new();
+
+        for &(col_idx, row_idx, char_col) in &raw_matches {
+            if let Some(next_ch) = self.columns[col_idx].lines[row_idx]
+                .text
+                .chars()
+                .nth(char_col + match_len)
+            {
+                for lc in next_ch.to_lowercase() {
+                    forbidden.insert(lc);
+                }
+                for uc in next_ch.to_uppercase() {
+                    forbidden.insert(uc);
+                }
+            }
+        }
+
+        let mut label_iter = FLASH_LABELS.chars().filter(|c| !forbidden.contains(c));
+        raw_matches
+            .into_iter()
+            .map(|(col_idx, row_idx, char_col)| FlashMatch {
+                col_idx,
+                row_idx,
+                char_col,
+                match_len,
+                label: label_iter.next(),
+            })
+            .collect()
+    }
+
+    fn jump_to_flash_match(&mut self, m: &FlashMatch) {
+        self.active_col = m.col_idx;
+        self.active_buffer_mut().cursor_row = m.row_idx;
+        self.active_buffer_mut().cursor_col = m.char_col;
+        self.active_buffer_mut().clamp_cursor_normal();
+        self.set_status(format!(
+            "⚡ Jumped to {}",
+            self.active_buffer().lines[m.row_idx].text
+        ));
+        self.ensure_child_preview();
+    }
+
+    /// Jump to the next (`forward = true`) or previous (`forward = false`) match across all visible columns.
+    fn jump_to_match(&mut self, query: &str, forward: bool) {
+        let raw = self.find_visible_matches(query);
+        if raw.is_empty() {
+            self.set_status(format!("Pattern not found: {}", query));
             return;
         }
 
-        let current = self.active_buffer().cursor_row;
-        for i in 1..=total {
-            let idx = (current + total - (i % total)) % total;
-            if self.active_buffer().lines[idx]
-                .text
-                .to_lowercase()
-                .contains(&query_lower)
+        // Deduplicate to at most one entry per `(col_idx, row_idx)` keeping first char offset
+        let mut line_matches: Vec<(usize, usize, usize)> = Vec::new();
+        for (c, r, ch) in raw {
+            if line_matches
+                .last()
+                .is_none_or(|&(lc, lr, _)| (lc, lr) != (c, r))
             {
-                self.active_buffer_mut().cursor_row = idx;
-                self.active_buffer_mut().clamp_cursor_normal();
-                self.set_status(format!("Match: {}", self.active_buffer().lines[idx].text));
-                self.ensure_child_preview();
-                return;
+                line_matches.push((c, r, ch));
             }
         }
-        self.set_status(format!("Pattern not found: {}", query));
+
+        let cur = (self.active_col, self.active_buffer().cursor_row);
+        let chosen = if forward {
+            line_matches
+                .iter()
+                .find(|&&(c, r, _)| (c, r) > cur)
+                .copied()
+                .unwrap_or(line_matches[0])
+        } else {
+            line_matches
+                .iter()
+                .rfind(|&&(c, r, _)| (c, r) < cur)
+                .copied()
+                .unwrap_or(*line_matches.last().unwrap())
+        };
+
+        self.active_col = chosen.0;
+        self.active_buffer_mut().cursor_row = chosen.1;
+        self.active_buffer_mut().cursor_col = chosen.2;
+        self.active_buffer_mut().clamp_cursor_normal();
+        self.set_status(format!("Match: {}", self.active_buffer().lines[chosen.1].text));
+        self.ensure_child_preview();
     }
 
     /// Route a pending `FsPlan` through archive mismatch prompts, deletion confirmation, or direct execution.
@@ -1260,6 +1520,105 @@ impl App {
         }
     }
 
+    /// Move cursor vertically to `new_row`, clamp column, and update child directory preview.
+    fn move_cursor_row(&mut self, new_row: usize) {
+        self.active_buffer_mut().cursor_row = new_row;
+        self.active_buffer_mut().clamp_cursor_normal();
+        self.ensure_child_preview();
+    }
+
+    /// Execute a `CharFind` motion on the active line and record it for `;`/`,` repeats.
+    fn apply_char_find(&mut self, find: CharFind) {
+        self.last_char_find = Some(find);
+        let col = self.active_buffer().cursor_col;
+        let found = self
+            .active_buffer()
+            .current_line()
+            .and_then(|l| find_char_on_line(&l.text, col, find));
+        if let Some(c) = found {
+            self.active_buffer_mut().cursor_col = c;
+            self.active_buffer_mut().clamp_cursor_normal();
+        }
+    }
+
+    /// Apply horizontal line motions (`w`, `b`, `e`, `0`, `$`, `f`/`F`/`t`/`T`, `;`/`,`).
+    fn apply_horizontal_motion(&mut self, code: KeyCode) {
+        let col = self.active_buffer().cursor_col;
+        let Some(text) = self.active_buffer().current_line().map(|l| l.text.clone()) else {
+            return;
+        };
+
+        let new_col = match code {
+            KeyCode::Char('w') => Some(move_word_forward(&text, col)),
+            KeyCode::Char('b') => Some(move_word_backward(&text, col)),
+            KeyCode::Char('e') => Some(move_word_end(&text, col)),
+            KeyCode::Char('0') => Some(0),
+            KeyCode::Char('$') => Some(text.chars().count().saturating_sub(1)),
+            KeyCode::Char(k @ ('f' | 'F' | 't' | 'T')) => {
+                let Some(next) = Self::read_next_key_press() else {
+                    return;
+                };
+                let KeyCode::Char(target_ch) = next.code else {
+                    return;
+                };
+                let kind = match k {
+                    'f' => CharFindKind::Forward,
+                    'F' => CharFindKind::Backward,
+                    't' => CharFindKind::TillForward,
+                    'T' => CharFindKind::TillBackward,
+                    _ => unreachable!(),
+                };
+                self.apply_char_find(CharFind {
+                    kind,
+                    ch: target_ch,
+                });
+                return;
+            }
+            KeyCode::Char(';') => self
+                .last_char_find
+                .and_then(|find| find_char_on_line(&text, col, find)),
+            KeyCode::Char(',') => self.last_char_find.and_then(|find| {
+                let rev = CharFind {
+                    kind: find.kind.reversed(),
+                    ch: find.ch,
+                };
+                find_char_on_line(&text, col, rev)
+            }),
+            _ => None,
+        };
+
+        if let Some(c) = new_col {
+            self.active_buffer_mut().cursor_col = c;
+            self.active_buffer_mut().clamp_cursor_normal();
+        }
+    }
+
+    /// Open directory on the right or open file with `$EDITOR` (`l`) or `xdg-open` (`Enter`).
+    fn open_selected_or_enter(&mut self, use_editor: bool, terminal: &mut Terminal) -> Result<()> {
+        if let Some(target_path) = self.resolve_selected_target() {
+            if target_path.is_dir() {
+                self.enter_child_dir(&target_path);
+            } else if use_editor {
+                self.open_in_editor(&target_path, terminal)?;
+            } else {
+                self.open_path_with_system_opener(&target_path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reload all unmodified columns from disk and refresh the child preview.
+    fn reload_clean_columns(&mut self) {
+        let show_hidden = self.config.show_hidden;
+        let natural_sort = self.config.natural_sort;
+        for col in &mut self.columns {
+            if !col.is_dirty() {
+                let _ = col.reload(show_hidden, natural_sort);
+            }
+        }
+        self.ensure_child_preview();
+    }
+
     /// Focus or load the child directory column on the right.
     fn enter_child_dir(&mut self, target_path: &Path) {
         let next_col = self.active_col + 1;
@@ -1295,35 +1654,46 @@ impl App {
 
     /// Save current global state (all columns, focus, viewport, clipboard) onto the global undo timeline.
     fn push_undo_snapshot(&mut self) {
-        self.undo_history.push(GlobalUndoEntry::BufferEdit {
+        self.undo_history.push(self.capture_buffer_snapshot());
+        self.redo_history.clear();
+    }
+
+    fn capture_buffer_snapshot(&self) -> GlobalUndoEntry {
+        GlobalUndoEntry::BufferEdit {
             columns: self.columns.clone(),
             active_col: self.active_col,
             view_offset: self.view_offset,
             clipboard: self.clipboard.clone(),
-        });
-        self.redo_history.clear();
+            text_clipboard: self.text_clipboard.clone(),
+        }
+    }
+
+    fn restore_buffer_snapshot(&mut self, entry: GlobalUndoEntry) -> GlobalUndoEntry {
+        let current = self.capture_buffer_snapshot();
+        if let GlobalUndoEntry::BufferEdit {
+            columns,
+            active_col,
+            view_offset,
+            clipboard,
+            text_clipboard,
+        } = entry
+        {
+            self.columns = columns;
+            self.active_col = active_col;
+            self.view_offset = view_offset;
+            self.clipboard = clipboard;
+            self.text_clipboard = text_clipboard;
+            self.adjust_viewport_for_active_col();
+        }
+        current
     }
 
     /// Global undo across all columns (uncommitted edits first, then committed filesystem changes).
     fn undo(&mut self) -> Result<bool> {
         match self.undo_history.pop() {
-            Some(GlobalUndoEntry::BufferEdit {
-                columns,
-                active_col,
-                view_offset,
-                clipboard,
-            }) => {
-                self.redo_history.push(GlobalUndoEntry::BufferEdit {
-                    columns: self.columns.clone(),
-                    active_col: self.active_col,
-                    view_offset: self.view_offset,
-                    clipboard: self.clipboard.clone(),
-                });
-                self.columns = columns;
-                self.active_col = active_col;
-                self.view_offset = view_offset;
-                self.clipboard = clipboard;
-                self.adjust_viewport_for_active_col();
+            Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
+                let prev = self.restore_buffer_snapshot(entry);
+                self.redo_history.push(prev);
                 self.set_status("Undid edit");
                 Ok(true)
             }
@@ -1346,23 +1716,9 @@ impl App {
     /// Global redo across all columns (buffer edits and committed filesystem changes).
     fn redo(&mut self) -> Result<bool> {
         match self.redo_history.pop() {
-            Some(GlobalUndoEntry::BufferEdit {
-                columns,
-                active_col,
-                view_offset,
-                clipboard,
-            }) => {
-                self.undo_history.push(GlobalUndoEntry::BufferEdit {
-                    columns: self.columns.clone(),
-                    active_col: self.active_col,
-                    view_offset: self.view_offset,
-                    clipboard: self.clipboard.clone(),
-                });
-                self.columns = columns;
-                self.active_col = active_col;
-                self.view_offset = view_offset;
-                self.clipboard = clipboard;
-                self.adjust_viewport_for_active_col();
+            Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
+                let prev = self.restore_buffer_snapshot(entry);
+                self.undo_history.push(prev);
                 self.set_status("Redid edit");
                 Ok(true)
             }
@@ -1470,8 +1826,34 @@ impl App {
         self.ensure_child_preview();
     }
 
-    /// Safely paste clipboard items after (`after == true`, 'p') or before ('P') the cursor.
+    /// Safely paste clipboard items (or inline text from char-wise Visual yank/cut)
+    /// after (`after == true`, 'p') or before ('P') the cursor.
     fn paste_clipboard(&mut self, after: bool) {
+        if let Some(inline_text) = self.text_clipboard.clone() {
+            if self.active_buffer().current_line().is_none() {
+                return;
+            }
+            self.push_undo_snapshot();
+            let cur_col = self.active_buffer().cursor_col;
+            if let Some(line) = self.active_buffer_mut().current_line_mut() {
+                let mut chars: Vec<char> = line.text.chars().collect();
+                let insert_pos = if after && !chars.is_empty() {
+                    (cur_col + 1).min(chars.len())
+                } else {
+                    cur_col.min(chars.len())
+                };
+                let ins_chars: Vec<char> = inline_text.chars().collect();
+                let ins_len = ins_chars.len();
+                chars.splice(insert_pos..insert_pos, ins_chars);
+                line.text = chars.into_iter().collect();
+                if ins_len > 0 {
+                    self.active_buffer_mut().cursor_col = insert_pos + ins_len - 1;
+                }
+            }
+            self.active_buffer_mut().clamp_cursor_normal();
+            return;
+        }
+
         if self.clipboard.is_empty() {
             return;
         }
@@ -1687,14 +2069,7 @@ impl App {
         }
 
         // Reload clean columns so changes made in the shell show up immediately
-        let show_hidden = self.config.show_hidden;
-        let natural_sort = self.config.natural_sort;
-        for col in &mut self.columns {
-            if !col.is_dirty() {
-                let _ = col.reload(show_hidden, natural_sort);
-            }
-        }
-        self.ensure_child_preview();
+        self.reload_clean_columns();
         Ok(())
     }
 
@@ -1985,6 +2360,8 @@ mod tests {
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             clipboard: Vec::new(),
+            text_clipboard: None,
+            last_char_find: None,
             search_query: None,
             status_msg: None,
             opener_tx,
@@ -2096,19 +2473,19 @@ mod tests {
         assert_eq!(app.active_buffer().cursor_row, 0);
 
         // Next match 'n': advances to next match at row 1 ("alphabet.txt")
-        app.jump_to_next_match("alpha");
+        app.jump_to_match("alpha", true);
         assert_eq!(app.active_buffer().cursor_row, 1);
 
         // Next match 'n' again: wraps around to row 0 ("alpha.txt")
-        app.jump_to_next_match("alpha");
+        app.jump_to_match("alpha", true);
         assert_eq!(app.active_buffer().cursor_row, 0);
 
         // Previous match 'N': moves backward to row 1 ("alphabet.txt")
-        app.jump_to_prev_match("alpha");
+        app.jump_to_match("alpha", false);
         assert_eq!(app.active_buffer().cursor_row, 1);
 
         // Previous match 'N' again: moves backward to row 0 ("alpha.txt")
-        app.jump_to_prev_match("alpha");
+        app.jump_to_match("alpha", false);
         assert_eq!(app.active_buffer().cursor_row, 0);
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -2967,6 +3344,207 @@ mod tests {
             check2.join("f1.zip").exists(),
             "Option 2 (Wrap) should store f1.zip inside f1.7z"
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_word_end_e_and_char_find_repeat_motions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_motions_app_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("foo_bar-baz.txt"), "").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 0);
+
+        // 'e' walks to the end of each word/symbol run: "foo_bar" (6) -> '-' (7) -> "baz" (10) -> '.' (11) -> "txt" (14)
+        app.apply_horizontal_motion(KeyCode::Char('e'));
+        assert_eq!(app.active_buffer().cursor_col, 6);
+        app.apply_horizontal_motion(KeyCode::Char('e'));
+        assert_eq!(app.active_buffer().cursor_col, 7);
+        app.apply_horizontal_motion(KeyCode::Char('e'));
+        assert_eq!(app.active_buffer().cursor_col, 10);
+        app.apply_horizontal_motion(KeyCode::Char('e'));
+        assert_eq!(app.active_buffer().cursor_col, 11);
+        app.apply_horizontal_motion(KeyCode::Char('e'));
+        assert_eq!(app.active_buffer().cursor_col, 14);
+
+        // Reset to col 0; apply f't' then ';' then ','
+        app.apply_horizontal_motion(KeyCode::Char('0'));
+        assert_eq!(app.active_buffer().cursor_col, 0);
+        app.apply_char_find(CharFind {
+            kind: CharFindKind::Forward,
+            ch: 't',
+        });
+        assert_eq!(app.active_buffer().cursor_col, 12); // first 't' in "txt"
+
+        app.apply_horizontal_motion(KeyCode::Char(';'));
+        assert_eq!(app.active_buffer().cursor_col, 14); // second 't' in "txt"
+
+        app.apply_horizontal_motion(KeyCode::Char(','));
+        assert_eq!(app.active_buffer().cursor_col, 12); // back to first 't'
+
+        // Reverse CharFind ('F' / 't' / 'T')
+        app.apply_char_find(CharFind {
+            kind: CharFindKind::TillBackward,
+            ch: 'f',
+        });
+        assert_eq!(app.active_buffer().cursor_col, 1); // just right of 'f' at index 0
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_screen_wide_search_across_visible_columns() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_screen_search_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let sub_dir = temp_dir.join("alpha_dir");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(temp_dir.join("beta_root.txt"), "").unwrap();
+        fs::write(sub_dir.join("beta_child.txt"), "").unwrap();
+        fs::write(sub_dir.join("other.txt"), "").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        // Enter child preview on alpha_dir (row 0) -> 2 visible columns
+        assert_eq!(app.columns.len(), 2);
+        assert_eq!(app.active_col, 0);
+        assert_eq!(app.active_buffer().cursor_row, 0);
+
+        // Forward search for "beta" jumps to col 0 row 1 ("beta_root.txt")
+        app.jump_to_match("beta", true);
+        assert_eq!(app.active_col, 0);
+        assert_eq!(app.active_buffer().cursor_row, 1);
+
+        // Calling next ('n') advances across into visible col 1 row 0 ("beta_child.txt")
+        app.jump_to_match("beta", true);
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.active_buffer().cursor_row, 0);
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "beta_child.txt"
+        );
+
+        // Calling next ('n') again wraps back to col 0 row 1
+        app.jump_to_match("beta", true);
+        assert_eq!(app.active_col, 0);
+        assert_eq!(app.active_buffer().cursor_row, 1);
+
+        // Calling prev ('N') wraps backward into col 1 row 0
+        app.jump_to_match("beta", false);
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.active_buffer().cursor_row, 0);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_flash_mode_labels_avoid_continuation_chars_and_jump_across_columns() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_flash_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let dir_a = temp_dir.join("al_dir");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::write(temp_dir.join("al_root.txt"), "").unwrap();
+        fs::write(dir_a.join("al_child.txt"), "").unwrap();
+        fs::write(dir_a.join("alp_child.txt"), "").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        assert_eq!(app.columns.len(), 2);
+
+        // Build matches for "al": occurs in col 0 ("al_dir/", "al_root.txt") and col 1 ("al_child.txt", "alp_child.txt")
+        // Note: '_' and 'p' follow "al", so 'p' and 'P' must be excluded from assigned labels!
+        let matches = app.build_flash_matches("al");
+        assert!(matches.len() >= 4);
+        assert!(matches.iter().any(|m| m.col_idx == 1));
+        assert!(
+            matches
+                .iter()
+                .all(|m| !matches!(m.label, Some('p') | Some('P'))),
+            "Label collided with continuation character 'p': {:?}",
+            matches
+        );
+
+        // Pick a match residing in column 1 and jump via handle_flash_mode pressing its label
+        let target = matches
+            .iter()
+            .find(|m| m.col_idx == 1 && m.label.is_some())
+            .expect("Expected labeled flash match in col 1")
+            .clone();
+        let label = target.label.unwrap();
+
+        app.mode = Mode::Flash {
+            input: "al".to_string(),
+            matches: matches.clone(),
+        };
+        app.handle_flash_mode(KeyEvent::from(KeyCode::Char(label)), "al".to_string(), matches)
+            .unwrap();
+
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_col, target.col_idx);
+        assert_eq!(app.active_buffer().cursor_row, target.row_idx);
+        assert_eq!(app.active_buffer().cursor_col, target.char_col);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_visual_char_and_line_mode_yank_delete_change_paste_and_undo() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_visual_mode_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("alpha_beta.txt"), "").unwrap();
+        fs::write(temp_dir.join("second.txt"), "").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        assert_eq!(
+            app.active_buffer().lines[0].clean_name(),
+            "alpha_beta.txt"
+        );
+
+        // 1. Char-wise Visual yank of "alpha" (cols 0..=4) and inline paste after/before
+        app.active_buffer_mut().cursor_row = 0;
+        app.active_buffer_mut().cursor_col = 4;
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('y')), 0, 0, false)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.text_clipboard.as_deref(), Some("alpha"));
+        assert_eq!(app.active_buffer().cursor_col, 0);
+
+        // Move to 'b' (col 6) and paste 'p' (after 'b') -> "alpha_balphaeta.txt"
+        app.active_buffer_mut().cursor_col = 6;
+        app.paste_clipboard(true);
+        assert_eq!(app.active_buffer().lines[0].text, "alpha_balphaeta.txt");
+
+        // Undo inline paste -> back to "alpha_beta.txt"
+        assert!(app.undo().unwrap());
+        assert_eq!(app.active_buffer().lines[0].text, "alpha_beta.txt");
+
+        // 2. Char-wise Visual change ('c') on "beta" (cols 6..=9) enters Insert mode cleanly
+        app.active_buffer_mut().cursor_col = 9;
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('c')), 0, 6, false)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.text_clipboard.as_deref(), Some("beta"));
+        assert_eq!(app.active_buffer().lines[0].text, "alpha_.txt");
+        assert_eq!(app.active_buffer().cursor_col, 6);
+
+        // Undo char-wise change -> restores "alpha_beta.txt"
+        app.mode = Mode::Normal;
+        assert!(app.undo().unwrap());
+        assert_eq!(app.active_buffer().lines[0].text, "alpha_beta.txt");
+
+        // 3. Char-wise selection spanning two rows OR Line-wise Visual mode deletes full lines
+        app.active_buffer_mut().cursor_row = 1;
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('d')), 0, 0, true)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.text_clipboard.is_none());
+        assert_eq!(app.clipboard.len(), 2);
+        assert!(app.active_buffer().lines.is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

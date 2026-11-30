@@ -36,7 +36,8 @@ src/
 │   └── undo.rs           # UndoAction (revert / reapply)
 ├── input/
 │   ├── mod.rs
-│   └── mode.rs           # Mode enum (8 interactive modes)
+│   ├── mode.rs           # Mode enum (10 interactive modes) and FlashMatch
+│   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, visual range helpers
 └── ui/
     ├── mod.rs
     ├── terminal.rs       # Terminal raw-mode lifecycle & 64 KiB BufWriter rendering engine

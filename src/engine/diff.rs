@@ -54,6 +54,66 @@ pub enum FsAction {
 }
 
 impl FsAction {
+    /// Destination path created or written by this action (used for collision checks).
+    pub fn target_path(&self) -> Option<&Path> {
+        match self {
+            FsAction::CreateFile { path } | FsAction::CreateDir { path } => Some(path),
+            FsAction::Rename { to, .. }
+            | FsAction::Move { to, .. }
+            | FsAction::Copy { to, .. }
+            | FsAction::ArchiveMismatch { to, .. }
+            | FsAction::ConvertArchive { to, .. } => Some(to),
+            FsAction::Extract { dest_dir, .. } => Some(dest_dir),
+            FsAction::Compress { archive, .. } => Some(archive),
+            FsAction::Delete { .. } => None,
+        }
+    }
+
+    /// Source path vacated (removed or renamed away) by this action.
+    pub fn vacated_source(&self) -> Option<&Path> {
+        match self {
+            FsAction::Delete { path, .. } => Some(path),
+            FsAction::Rename { from, .. } | FsAction::Move { from, .. } => Some(from),
+            FsAction::Extract {
+                archive,
+                remove_source: true,
+                ..
+            } => Some(archive),
+            FsAction::Compress {
+                source,
+                remove_source: true,
+                ..
+            } => Some(source),
+            FsAction::ArchiveMismatch {
+                from,
+                remove_source: true,
+                ..
+            }
+            | FsAction::ConvertArchive {
+                from,
+                remove_source: true,
+                ..
+            } => Some(from),
+            _ => None,
+        }
+    }
+
+    /// Source path read or moved by this action (must execute before deleting any ancestor).
+    pub fn read_source(&self) -> Option<&Path> {
+        match self {
+            FsAction::Rename { from, .. }
+            | FsAction::Move { from, .. }
+            | FsAction::Copy { from, .. }
+            | FsAction::ArchiveMismatch { from, .. }
+            | FsAction::ConvertArchive { from, .. } => Some(from),
+            FsAction::Extract { archive, .. } => Some(archive),
+            FsAction::Compress { source, .. } => Some(source),
+            FsAction::CreateFile { .. }
+            | FsAction::CreateDir { .. }
+            | FsAction::Delete { .. } => None,
+        }
+    }
+
     pub fn description(&self) -> String {
         match self {
             FsAction::CreateFile { path } => {
@@ -224,23 +284,57 @@ impl FsPlan {
     }
 }
 
+/// Classify a transfer (`copy_source`, `source_path`, or baseline rename/move) into an `FsAction`.
+fn classify_transfer_action(from: PathBuf, to: PathBuf, raw_text: &str, is_copy: bool) -> FsAction {
+    let remove_source = !is_copy;
+    if let Some(format) = is_extract_transition(&from, &to, raw_text) {
+        FsAction::Extract {
+            archive: from,
+            dest_dir: to,
+            format,
+            remove_source,
+        }
+    } else if let Some(format) = is_compress_transition(&from, &to) {
+        FsAction::Compress {
+            source: from,
+            archive: to,
+            format,
+            remove_source,
+        }
+    } else if let Some((from_format, to_format)) = is_archive_format_mismatch(&from, &to) {
+        FsAction::ArchiveMismatch {
+            from,
+            to,
+            from_format,
+            to_format,
+            remove_source,
+        }
+    } else if is_copy {
+        let is_dir = from.is_dir();
+        FsAction::Copy { from, to, is_dir }
+    } else if from.parent() == to.parent() {
+        FsAction::Rename { from, to }
+    } else {
+        FsAction::Move { from, to }
+    }
+}
+
 /// Compare the baseline snapshot against current buffer lines and generate a safe, ordered `FsPlan`.
 pub fn compute_diff(
     current_dir: &Path,
     baseline: &BTreeMap<EntryId, (String, ItemMeta)>,
     lines: &[BufferLine],
 ) -> Result<FsPlan> {
-    let mut actions = Vec::new();
+    let mut deletes = Vec::new();
 
-    // 1. Detect Deletions: any EntryId in baseline missing from live lines
-    // AND whose original path is not present in active source_paths of this buffer
+    // 1. Detect Deletions: baseline EntryIds missing from live lines and active source_paths
     let active_ids: HashSet<EntryId> = lines.iter().filter_map(|l| l.entry_id).collect();
     let active_sources: HashSet<PathBuf> = lines.iter().filter_map(|l| l.source_path.clone()).collect();
 
     for (id, (name, meta)) in baseline {
         let orig_path = current_dir.join(name);
         if !active_ids.contains(id) && !active_sources.contains(&orig_path) {
-            actions.push(FsAction::Delete {
+            deletes.push(FsAction::Delete {
                 path: orig_path,
                 is_dir: meta.file_type == crate::buffer::FileType::Directory,
             });
@@ -249,207 +343,79 @@ pub fn compute_diff(
 
     // 2. Detect Creates, Renames, Moves, Copies, Extractions, Compressions, and Archive Mismatches
     let mut renames = Vec::new();
-    let mut moves = Vec::new();
-    let mut copies = Vec::new();
-    let mut extracts = Vec::new();
-    let mut compresses = Vec::new();
-    let mut mismatches = Vec::new();
-    let mut creates = Vec::new();
+    let mut non_renames = Vec::new();
 
     for line in lines {
         let text = line.clean_name();
         if text.is_empty() {
-            continue; // Ignore blank lines
+            continue;
         }
 
         let target_path = current_dir.join(text);
-
-        if let Some(ref copy_from) = line.copy_source {
-            if let Some(fmt) = is_extract_transition(copy_from, &target_path, &line.text) {
-                extracts.push(FsAction::Extract {
-                    archive: copy_from.clone(),
-                    dest_dir: target_path,
-                    format: fmt,
-                    remove_source: false,
-                });
-            } else if let Some(fmt) = is_compress_transition(copy_from, &target_path) {
-                compresses.push(FsAction::Compress {
-                    source: copy_from.clone(),
-                    archive: target_path,
-                    format: fmt,
-                    remove_source: false,
-                });
-            } else if let Some((from_fmt, to_fmt)) =
-                is_archive_format_mismatch(copy_from, &target_path)
-            {
-                mismatches.push(FsAction::ArchiveMismatch {
-                    from: copy_from.clone(),
-                    to: target_path,
-                    from_format: from_fmt,
-                    to_format: to_fmt,
-                    remove_source: false,
-                });
-            } else {
-                copies.push(FsAction::Copy {
-                    from: copy_from.clone(),
-                    to: target_path,
-                    is_dir: copy_from.is_dir(),
-                });
-            }
+        let action_opt = if let Some(ref copy_from) = line.copy_source {
+            Some(classify_transfer_action(
+                copy_from.clone(),
+                target_path,
+                &line.text,
+                true,
+            ))
         } else if let Some(ref from) = line.source_path {
-            // Line originated from an existing file or directory on disk (or cut via dd)
             if from != &target_path {
-                if let Some(fmt) = is_extract_transition(from, &target_path, &line.text) {
-                    extracts.push(FsAction::Extract {
-                        archive: from.clone(),
-                        dest_dir: target_path,
-                        format: fmt,
-                        remove_source: true,
-                    });
-                } else if let Some(fmt) = is_compress_transition(from, &target_path) {
-                    compresses.push(FsAction::Compress {
-                        source: from.clone(),
-                        archive: target_path,
-                        format: fmt,
-                        remove_source: true,
-                    });
-                } else if let Some((from_fmt, to_fmt)) =
-                    is_archive_format_mismatch(from, &target_path)
-                {
-                    mismatches.push(FsAction::ArchiveMismatch {
-                        from: from.clone(),
-                        to: target_path,
-                        from_format: from_fmt,
-                        to_format: to_fmt,
-                        remove_source: true,
-                    });
-                } else if from.parent() == target_path.parent() {
-                    renames.push(FsAction::Rename {
-                        from: from.clone(),
-                        to: target_path,
-                    });
-                } else {
-                    moves.push(FsAction::Move {
-                        from: from.clone(),
-                        to: target_path,
-                    });
-                }
+                Some(classify_transfer_action(
+                    from.clone(),
+                    target_path,
+                    &line.text,
+                    false,
+                ))
+            } else {
+                None
             }
         } else if let Some(id) = line.entry_id {
-            if let Some((original_name, _)) = baseline.get(&id)
-                && text != original_name
-            {
-                let from = current_dir.join(original_name);
-                let to = current_dir.join(text);
-
-                if let Some(fmt) = is_extract_transition(&from, &to, &line.text) {
-                    extracts.push(FsAction::Extract {
-                        archive: from,
-                        dest_dir: to,
-                        format: fmt,
-                        remove_source: true,
-                    });
-                } else if let Some(fmt) = is_compress_transition(&from, &to) {
-                    compresses.push(FsAction::Compress {
-                        source: from,
-                        archive: to,
-                        format: fmt,
-                        remove_source: true,
-                    });
-                } else if let Some((from_fmt, to_fmt)) = is_archive_format_mismatch(&from, &to) {
-                    mismatches.push(FsAction::ArchiveMismatch {
-                        from,
-                        to,
-                        from_format: from_fmt,
-                        to_format: to_fmt,
-                        remove_source: true,
-                    });
-                } else if text.contains('/') {
-                    moves.push(FsAction::Move { from, to });
-                } else {
-                    renames.push(FsAction::Rename { from, to });
-                }
-            }
+            baseline
+                .get(&id)
+                .filter(|(original_name, _)| text != original_name)
+                .map(|(original_name, _)| {
+                    classify_transfer_action(
+                        current_dir.join(original_name),
+                        target_path,
+                        &line.text,
+                        false,
+                    )
+                })
+        } else if line.is_dir() {
+            Some(FsAction::CreateDir { path: target_path })
         } else {
-            // New line added by user without source -> Create
-            if line.is_dir() {
-                creates.push(FsAction::CreateDir { path: target_path });
+            Some(FsAction::CreateFile { path: target_path })
+        };
+
+        if let Some(action) = action_opt {
+            if matches!(action, FsAction::Rename { .. }) {
+                renames.push(action);
             } else {
-                creates.push(FsAction::CreateFile { path: target_path });
+                non_renames.push(action);
             }
         }
     }
 
-    // 3. Duplicate destination & existing-target collision checks
-    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
-    let vacated_paths: HashSet<PathBuf> = actions
-        .iter()
-        .filter_map(|a| match a {
-            FsAction::Delete { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-        .chain(renames.iter().filter_map(|a| match a {
-            FsAction::Rename { from, .. } => Some(from.clone()),
-            _ => None,
-        }))
-        .chain(moves.iter().filter_map(|a| match a {
-            FsAction::Move { from, .. } => Some(from.clone()),
-            _ => None,
-        }))
-        .chain(extracts.iter().filter_map(|a| match a {
-            FsAction::Extract {
-                archive,
-                remove_source: true,
-                ..
-            } => Some(archive.clone()),
-            _ => None,
-        }))
-        .chain(compresses.iter().filter_map(|a| match a {
-            FsAction::Compress {
-                source,
-                remove_source: true,
-                ..
-            } => Some(source.clone()),
-            _ => None,
-        }))
-        .chain(mismatches.iter().filter_map(|a| match a {
-            FsAction::ArchiveMismatch {
-                from,
-                remove_source: true,
-                ..
-            } => Some(from.clone()),
-            _ => None,
-        }))
-        .collect();
-
-    for action in creates
+    // 3. Collision checks: verify no duplicate targets and no existing unvacated targets
+    let vacated_paths: HashSet<PathBuf> = deletes
         .iter()
         .chain(renames.iter())
-        .chain(moves.iter())
-        .chain(copies.iter())
-        .chain(extracts.iter())
-        .chain(compresses.iter())
-        .chain(mismatches.iter())
-    {
-        let target = match action {
-            FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
-            FsAction::Rename { to, .. }
-            | FsAction::Move { to, .. }
-            | FsAction::Copy { to, .. }
-            | FsAction::ArchiveMismatch { to, .. }
-            | FsAction::ConvertArchive { to, .. } => to,
-            FsAction::Extract { dest_dir, .. } => dest_dir,
-            FsAction::Compress { archive, .. } => archive,
-            _ => continue,
-        };
+        .chain(non_renames.iter())
+        .filter_map(|a| a.vacated_source().map(Path::to_path_buf))
+        .collect();
 
-        if !seen_targets.insert(target.clone()) {
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
+    for action in renames.iter().chain(non_renames.iter()) {
+        let Some(target) = action.target_path() else {
+            continue;
+        };
+        if !seen_targets.insert(target.to_path_buf()) {
             bail!(
                 "Collision detected: Multiple entries target the same destination: {:?}",
                 target
             );
         }
-
         if target.symlink_metadata().is_ok() && !vacated_paths.contains(target) {
             bail!(
                 "Collision detected: Destination already exists: {:?}",
@@ -462,14 +428,9 @@ pub fn compute_diff(
     let ordered_renames = resolve_rename_cycles(renames)?;
 
     // 5. Build final ordered action list using shared plan ordering
-    let mut combined = actions;
-    combined.extend(creates);
+    let mut combined = deletes;
     combined.extend(ordered_renames);
-    combined.extend(moves);
-    combined.extend(copies);
-    combined.extend(extracts);
-    combined.extend(compresses);
-    combined.extend(mismatches);
+    combined.extend(non_renames);
 
     finalize_plan_actions(combined)
 }
@@ -515,19 +476,9 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(converts.iter())
         .chain(create_files.iter())
     {
-        let target = match action {
-            FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
-            FsAction::Rename { to, .. }
-            | FsAction::Move { to, .. }
-            | FsAction::Copy { to, .. }
-            | FsAction::ArchiveMismatch { to, .. }
-            | FsAction::ConvertArchive { to, .. } => to,
-            FsAction::Extract { dest_dir, .. } => dest_dir,
-            FsAction::Compress { archive, .. } => archive,
-            _ => continue,
-        };
-
-        if !seen_targets.insert(target.clone()) {
+        if let Some(target) = action.target_path()
+            && !seen_targets.insert(target.to_path_buf())
+        {
             bail!(
                 "Collision detected: Multiple entries target the same destination: {:?}",
                 target
@@ -537,8 +488,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
 
     // Any Delete that is an ancestor of a Move/Rename/Copy/Extract/Compress/Convert/Mismatch source
     // must execute AFTER those operations read/vacate it; all other Deletes execute first.
-    let mut read_or_move_sources: Vec<PathBuf> = Vec::new();
-    for action in renames
+    let read_or_move_sources: Vec<PathBuf> = renames
         .iter()
         .chain(moves.iter())
         .chain(copies.iter())
@@ -546,18 +496,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(compresses.iter())
         .chain(mismatches.iter())
         .chain(converts.iter())
-    {
-        match action {
-            FsAction::Rename { from, .. }
-            | FsAction::Move { from, .. }
-            | FsAction::Copy { from, .. }
-            | FsAction::ArchiveMismatch { from, .. }
-            | FsAction::ConvertArchive { from, .. } => read_or_move_sources.push(from.clone()),
-            FsAction::Extract { archive, .. } => read_or_move_sources.push(archive.clone()),
-            FsAction::Compress { source, .. } => read_or_move_sources.push(source.clone()),
-            _ => {}
-        }
-    }
+        .filter_map(|a| a.read_source().map(Path::to_path_buf))
+        .collect();
 
     let (post_deletes, pre_deletes): (Vec<_>, Vec<_>) = deletes.into_iter().partition(|a| {
         if let FsAction::Delete { path, .. } = a {

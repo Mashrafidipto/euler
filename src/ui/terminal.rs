@@ -3,7 +3,7 @@
 use super::theme::Theme;
 use crate::buffer::DirectoryBuffer;
 use crate::engine::FsPlan;
-use crate::input::Mode;
+use crate::input::{visual_char_range_for_row, FlashMatch, Mode};
 use anyhow::Result;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -174,6 +174,14 @@ impl Terminal {
             Mode::Search { input } => {
                 queue!(self.stdout, Show, MoveTo(1 + input.chars().count() as u16, cmd_row))?;
             }
+            Mode::Flash { input, .. } => {
+                let prompt_len = "⚡ Flash: ".chars().count();
+                queue!(
+                    self.stdout,
+                    Show,
+                    MoveTo((prompt_len + input.chars().count() + 1) as u16, cmd_row)
+                )?;
+            }
             Mode::OpenWith { input } => {
                 let prompt_len = "Open with: ".chars().count();
                 queue!(
@@ -296,18 +304,6 @@ impl Terminal {
             queue!(self.stdout, Print(&padded_title), ResetColor)?;
 
             // 2. Draw Column Buffer Lines
-            let visual_range = match mode {
-                Mode::VisualLine { start_row: start } if is_active => {
-                    let (low, high) = if *start <= buf.cursor_row {
-                        (*start, buf.cursor_row)
-                    } else {
-                        (buf.cursor_row, *start)
-                    };
-                    Some(low..=high)
-                }
-                _ => None,
-            };
-
             for row_idx in 0..list_height {
                 let line_idx = buf.scroll_offset + row_idx;
                 let screen_y = start_row + 1 + row_idx as u16;
@@ -315,7 +311,6 @@ impl Terminal {
                 queue!(self.stdout, MoveTo(col_x, screen_y))?;
 
                 if line_idx >= buf.lines.len() {
-                    // Empty row, pad with spaces
                     queue!(
                         self.stdout,
                         SetForegroundColor(Color::DarkGrey),
@@ -323,185 +318,114 @@ impl Terminal {
                         Print(" ".repeat((col_width as usize).saturating_sub(1))),
                         ResetColor
                     )?;
-                } else {
-                    let line = &buf.lines[line_idx];
-                    let is_cursor_row = line_idx == buf.cursor_row;
-                    let is_visual_selected = visual_range.as_ref().map(|r| r.contains(&line_idx)).unwrap_or(false);
-                    let apply_cursorline = is_active && is_cursor_row && self.cursorline && !is_visual_selected;
-
-                    let line_num_str = format!("{:>3} ", line_idx + 1);
-                    if apply_cursorline {
-                        queue!(
-                            self.stdout,
-                            SetBackgroundColor(self.theme.cursor_line_bg),
-                            SetForegroundColor(Color::Yellow),
-                            SetAttribute(Attribute::Bold),
-                            Print(&line_num_str)
-                        )?;
-                    } else {
-                        queue!(
-                            self.stdout,
-                            SetForegroundColor(self.theme.line_number_color),
-                            Print(&line_num_str),
-                            ResetColor
-                        )?;
-                    }
-
-                    let icon = if line.is_dir() {
-                        "📁 "
-                    } else if line.is_symlink() {
-                        "🔗 "
-                    } else if line.is_archive() {
-                        "📦 "
-                    } else {
-                        "📄 "
-                    };
-
-                    let item_color = if line.is_dir() {
-                        self.theme.dir_color
-                    } else if line.is_symlink() {
-                        self.theme.symlink_color
-                    } else if line.text.starts_with('.') {
-                        self.theme.hidden_color
-                    } else if line.is_archive() {
-                        self.theme.archive_color
-                    } else {
-                        self.theme.file_color
-                    };
-
-                    if apply_cursorline {
-                        queue!(
-                            self.stdout,
-                            SetBackgroundColor(self.theme.cursor_line_bg),
-                            SetForegroundColor(item_color),
-                            Print(icon)
-                        )?;
-                    } else {
-                        queue!(self.stdout, SetForegroundColor(item_color), Print(icon))?;
-                    }
-
-                    let mut used_cols = 4 + 3;
-                    let max_text_cols = (col_width as usize).saturating_sub(used_cols);
-
-                    if is_active && is_visual_selected {
-                        let text = safe_pad_truncate(&line.text, max_text_cols);
-                        queue!(
-                            self.stdout,
-                            SetBackgroundColor(Color::DarkMagenta),
-                            SetForegroundColor(Color::White),
-                            Print(&text),
-                            ResetColor
-                        )?;
-                    } else if apply_cursorline {
-                        let chars: Vec<char> = line.text.chars().collect();
-                        if chars.is_empty() {
-                            if *mode == Mode::Normal {
-                                queue!(
-                                    self.stdout,
-                                    SetBackgroundColor(Color::Yellow),
-                                    SetForegroundColor(Color::Black),
-                                    SetAttribute(Attribute::Bold),
-                                    Print(" "),
-                                    SetBackgroundColor(self.theme.cursor_line_bg)
-                                )?;
-                                used_cols += 1;
-                            }
-                        } else {
-                            for (c_idx, &ch) in chars.iter().take(max_text_cols).enumerate() {
-                                if *mode == Mode::Normal && c_idx == buf.cursor_col {
-                                    queue!(
-                                        self.stdout,
-                                        SetBackgroundColor(Color::Yellow),
-                                        SetForegroundColor(Color::Black),
-                                        SetAttribute(Attribute::Bold),
-                                        Print(ch),
-                                        SetBackgroundColor(self.theme.cursor_line_bg)
-                                    )?;
-                                } else {
-                                    queue!(
-                                        self.stdout,
-                                        SetBackgroundColor(self.theme.cursor_line_bg),
-                                        SetForegroundColor(item_color),
-                                        SetAttribute(Attribute::Bold),
-                                        Print(ch)
-                                    )?;
-                                }
-                            }
-                            used_cols += chars.len().min(max_text_cols);
-                        }
-
-                        let pad = (col_width as usize).saturating_sub(used_cols);
-                        if pad > 0 {
-                            queue!(
-                                self.stdout,
-                                SetBackgroundColor(self.theme.cursor_line_bg),
-                                Print(" ".repeat(pad)),
-                                SetAttribute(Attribute::Reset),
-                                ResetColor
-                            )?;
-                        } else {
-                            queue!(self.stdout, SetAttribute(Attribute::Reset), ResetColor)?;
-                        }
-                    } else if is_active && is_cursor_row && *mode == Mode::Normal {
-                        // Normal mode cursor on active column
-                        let chars: Vec<char> = line.text.chars().collect();
-                        if chars.is_empty() {
-                            queue!(
-                                self.stdout,
-                                SetBackgroundColor(Color::Yellow),
-                                SetForegroundColor(Color::Black),
-                                SetAttribute(Attribute::Bold),
-                                Print(" "),
-                                SetAttribute(Attribute::Reset),
-                                ResetColor
-                            )?;
-                            used_cols += 1;
-                        } else {
-                            for (c_idx, &ch) in chars.iter().take(max_text_cols).enumerate() {
-                                if c_idx == buf.cursor_col {
-                                    queue!(
-                                        self.stdout,
-                                        SetBackgroundColor(Color::Yellow),
-                                        SetForegroundColor(Color::Black),
-                                        SetAttribute(Attribute::Bold),
-                                        Print(ch),
-                                        SetAttribute(Attribute::Reset),
-                                        ResetColor
-                                    )?;
-                                } else {
-                                    queue!(self.stdout, SetForegroundColor(item_color), Print(ch))?;
-                                }
-                            }
-                            used_cols += chars.len().min(max_text_cols);
-                        }
-                        let pad = (col_width as usize).saturating_sub(used_cols);
-                        if pad > 0 {
-                            queue!(self.stdout, ResetColor, Print(" ".repeat(pad)))?;
-                        }
-                    } else if !is_active && is_cursor_row {
-                        // Simple, subtle indicator in inactive column to show opened folder breadcrumb
-                        queue!(
-                            self.stdout,
-                            SetBackgroundColor(Color::AnsiValue(236)),
-                            SetForegroundColor(item_color)
-                        )?;
-                        let truncated = safe_truncate(&line.text, max_text_cols);
-                        queue!(self.stdout, Print(truncated), ResetColor)?;
-                        used_cols += truncated.chars().count();
-                        let pad = (col_width as usize).saturating_sub(used_cols);
-                        if pad > 0 {
-                            queue!(self.stdout, ResetColor, Print(" ".repeat(pad)))?;
-                        }
-                    } else {
-                        let truncated = safe_truncate(&line.text, max_text_cols);
-                        queue!(self.stdout, SetForegroundColor(item_color), Print(truncated))?;
-                        used_cols += truncated.chars().count();
-                        let pad = (col_width as usize).saturating_sub(used_cols);
-                        if pad > 0 {
-                            queue!(self.stdout, ResetColor, Print(" ".repeat(pad)))?;
-                        }
-                    }
+                    continue;
                 }
+
+                let line = &buf.lines[line_idx];
+                let chars: Vec<char> = line.text.chars().collect();
+                let is_cursor_row = line_idx == buf.cursor_row;
+
+                let visual_sel = match mode {
+                    Mode::Visual {
+                        start_row,
+                        start_col,
+                        line_wise,
+                    } if is_active => visual_char_range_for_row(
+                        *start_row,
+                        *start_col,
+                        buf.cursor_row,
+                        buf.cursor_col,
+                        *line_wise,
+                        line_idx,
+                        chars.len(),
+                    ),
+                    _ => None,
+                };
+                let visual_line_wise = matches!(
+                    mode,
+                    Mode::Visual {
+                        line_wise: true,
+                        ..
+                    }
+                ) && visual_sel.is_some();
+
+                let apply_cursorline =
+                    is_active && is_cursor_row && self.cursorline && visual_sel.is_none();
+
+                let line_num_str = format!("{:>3} ", line_idx + 1);
+                if apply_cursorline {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(self.theme.cursor_line_bg),
+                        SetForegroundColor(Color::Yellow),
+                        SetAttribute(Attribute::Bold),
+                        Print(&line_num_str)
+                    )?;
+                } else {
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(self.theme.line_number_color),
+                        Print(&line_num_str),
+                        ResetColor
+                    )?;
+                }
+
+                let icon = if line.is_dir() {
+                    "📁 "
+                } else if line.is_symlink() {
+                    "🔗 "
+                } else if line.is_archive() {
+                    "📦 "
+                } else {
+                    "📄 "
+                };
+
+                let item_color = if line.is_dir() {
+                    self.theme.dir_color
+                } else if line.is_symlink() {
+                    self.theme.symlink_color
+                } else if line.text.starts_with('.') {
+                    self.theme.hidden_color
+                } else if line.is_archive() {
+                    self.theme.archive_color
+                } else {
+                    self.theme.file_color
+                };
+
+                if apply_cursorline {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(self.theme.cursor_line_bg),
+                        SetForegroundColor(item_color),
+                        Print(icon)
+                    )?;
+                } else {
+                    queue!(self.stdout, SetForegroundColor(item_color), Print(icon))?;
+                }
+
+                let prefix_cols = 4 + 3;
+                let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
+                let flash_on_line: Vec<&FlashMatch> = match mode {
+                    Mode::Flash { matches, .. } => matches
+                        .iter()
+                        .filter(|m| m.col_idx == col_idx && m.row_idx == line_idx)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+
+                self.draw_line_text(
+                    &chars,
+                    buf.cursor_col,
+                    is_active,
+                    is_cursor_row,
+                    apply_cursorline,
+                    visual_sel,
+                    visual_line_wise,
+                    &flash_on_line,
+                    mode,
+                    item_color,
+                    max_text_cols,
+                )?;
             }
 
             // Draw vertical separator on the right (except for rightmost visible column)
@@ -522,6 +446,148 @@ impl Terminal {
         Ok(active_screen_x)
     }
 
+    /// Unified character-by-character renderer for buffer lines across Normal, Visual, Flash, and inactive panes.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_text(
+        &mut self,
+        chars: &[char],
+        cursor_col: usize,
+        is_active: bool,
+        is_cursor_row: bool,
+        apply_cursorline: bool,
+        visual_sel: Option<std::ops::Range<usize>>,
+        visual_line_wise: bool,
+        flash_matches: &[&FlashMatch],
+        mode: &Mode,
+        item_color: Color,
+        max_text_cols: usize,
+    ) -> Result<()> {
+        let base_bg = if apply_cursorline {
+            Some(self.theme.cursor_line_bg)
+        } else if !is_active && is_cursor_row {
+            Some(Color::AnsiValue(236))
+        } else {
+            None
+        };
+        let show_block_cursor = is_active
+            && is_cursor_row
+            && matches!(mode, Mode::Normal | Mode::Visual { .. });
+
+        let mut printed = 0usize;
+
+        if chars.is_empty() {
+            if show_block_cursor && max_text_cols > 0 {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Yellow),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold),
+                    Print(" "),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+                printed = 1;
+            }
+        } else {
+            for (c_idx, &ch) in chars.iter().take(max_text_cols).enumerate() {
+                // Flash jump label badge takes highest visual priority at char_col + match_len
+                let label_here = flash_matches.iter().find_map(|m| {
+                    let lbl = m.label?;
+                    let badge_pos = if m.char_col + m.match_len < chars.len() {
+                        m.char_col + m.match_len
+                    } else {
+                        chars.len().saturating_sub(1)
+                    };
+                    (c_idx == badge_pos).then_some(lbl)
+                });
+                let in_flash_match = flash_matches
+                    .iter()
+                    .any(|m| c_idx >= m.char_col && c_idx < m.char_col + m.match_len);
+                let in_visual = visual_sel.as_ref().is_some_and(|r| r.contains(&c_idx));
+                let is_cursor_char = show_block_cursor && c_idx == cursor_col;
+
+                if let Some(lbl) = label_here {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(Color::Magenta),
+                        SetForegroundColor(Color::White),
+                        SetAttribute(Attribute::Bold),
+                        Print(lbl),
+                        SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                } else if is_cursor_char {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(Color::Yellow),
+                        SetForegroundColor(Color::Black),
+                        SetAttribute(Attribute::Bold),
+                        Print(ch),
+                        SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                } else if in_flash_match {
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(Color::Cyan),
+                        SetAttribute(Attribute::Bold),
+                        SetAttribute(Attribute::Underlined),
+                        Print(ch),
+                        SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                } else if in_visual {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(Color::DarkMagenta),
+                        SetForegroundColor(Color::White),
+                        Print(ch),
+                        ResetColor
+                    )?;
+                } else {
+                    if let Some(bg) = base_bg {
+                        queue!(self.stdout, SetBackgroundColor(bg))?;
+                    } else {
+                        queue!(self.stdout, SetBackgroundColor(Color::Reset))?;
+                    }
+                    if apply_cursorline {
+                        queue!(self.stdout, SetAttribute(Attribute::Bold))?;
+                    }
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(item_color),
+                        Print(ch),
+                        SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                }
+                printed += 1;
+            }
+        }
+
+        let pad = max_text_cols.saturating_sub(printed);
+        if pad > 0 {
+            if visual_line_wise {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::DarkMagenta),
+                    Print(" ".repeat(pad)),
+                    ResetColor
+                )?;
+            } else if apply_cursorline {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(self.theme.cursor_line_bg),
+                    Print(" ".repeat(pad)),
+                    ResetColor
+                )?;
+            } else {
+                queue!(self.stdout, ResetColor, Print(" ".repeat(pad)))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Draw status bar.
     fn draw_status_bar(
         &mut self,
@@ -535,9 +601,10 @@ impl Terminal {
         let (mode_bg, mode_fg) = match mode {
             Mode::Normal => (Color::Cyan, Color::Black),
             Mode::Insert => (Color::Green, Color::Black),
-            Mode::VisualLine { .. } => (Color::Yellow, Color::Black),
+            Mode::Visual { .. } => (Color::Yellow, Color::Black),
             Mode::Command { .. } => (Color::Magenta, Color::Black),
             Mode::Search { .. } => (Color::Blue, Color::White),
+            Mode::Flash { .. } => (Color::Magenta, Color::White),
             Mode::OpenWith { .. } => (Color::Yellow, Color::Black),
             Mode::ConfirmModal { .. } => (Color::Red, Color::White),
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
@@ -614,6 +681,28 @@ impl Terminal {
                     ResetColor
                 )?;
                 printed_len = 1 + input.chars().count();
+            }
+            Mode::Flash { input, matches } => {
+                let prompt = "⚡ Flash: ";
+                let info = if input.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({} matches)", matches.len())
+                };
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(Color::Magenta),
+                    SetAttribute(Attribute::Bold),
+                    Print(prompt),
+                    SetAttribute(Attribute::Reset),
+                    SetForegroundColor(Color::White),
+                    Print(input),
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(&info),
+                    ResetColor
+                )?;
+                printed_len =
+                    prompt.chars().count() + 1 + input.chars().count() + info.chars().count();
             }
             Mode::OpenWith { input } => {
                 let prompt = "Open with: ";
@@ -922,8 +1011,8 @@ impl Terminal {
 
     /// Draw help cheatsheet modal.
     fn draw_help_modal(&mut self, _scroll: usize, width: u16, height: u16) -> Result<()> {
-        let box_w = 72.min(width as usize);
-        let box_h = 20.min(height as usize);
+        let box_w = 74.min(width as usize);
+        let box_h = 22.min(height as usize);
         if box_w < 6 || box_h < 4 {
             return Ok(());
         }
@@ -932,24 +1021,22 @@ impl Terminal {
 
         let title = safe_truncate(" Euler Keybinding Cheatsheet ", box_w - 2);
         let lines = [
-            "  h               Move to parent directory column (left)",
-            "  l               Enter directory / open file in $EDITOR",
-            "  Ctrl-h / Ctrl-l Switch visible pane without changing layout",
-            "  Enter           Enter directory / open file with xdg-open",
-            "  j / k           Move down / up (updates child directory preview)",
-            "  w / b / 0 / $   Word forward / backward / line start / line end",
-            "  i / a           Insert mode before / after cursor",
-            "  o / O           Insert line below / above (trailing / for dir)",
-            "  dd              Delete line (marks for delete/trash on :w)",
-            "  cw / C / cc     Change word / line end / whole line",
-            "  u / Ctrl-r      Undo / Redo buffer edits or FS transactions",
-            "  g.              Toggle hidden files (dotfiles)",
-            "  gx              Open item with xdg-open (system opener)",
-            "  go              Open item in a user-specified program",
-            "  gt / :sh / :!   Open interactive $SHELL in active directory",
-            "  :!<cmd>         Run shell command in active dir & pause",
-            "  :w              Review & commit all changes across open directories",
-            "  :q / :q!        Quit / Force quit Euler",
+            "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
+            "  Ctrl-h / Ctrl-l Switch visible pane without shifting layout",
+            "  j / k / gg / G  Move down / up / first / last",
+            "  w / b / e       Word forward / backward / end of word",
+            "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
+            "  0 / $           Start / end of filename",
+            "  i / a / o / O   Insert mode / new line (trailing / for dir)",
+            "  v / V           Visual mode (char-wise) / Visual Line mode",
+            "  dd / yy / p / P Cut / yank / paste below / paste above",
+            "  cw / C / cc / r Change word / to end / whole line / replace",
+            "  u / Ctrl-r      Global Undo / Redo across panes & commits",
+            "  / / n / N       Search visible screen / next / prev match",
+            "  zk              Flash jump across visible screen",
+            "  g. / gx / go    Dotfiles / xdg-open / open with program",
+            "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
+            "  :w / :q / :q!   Commit changes / Quit / Force quit",
         ];
 
         queue!(

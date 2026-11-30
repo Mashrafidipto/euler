@@ -46,8 +46,10 @@ euler --help
 | `<Enter>` | Enter directory or open file with `xdg-open` |
 | `Ctrl-h` / `Ctrl-l` | Switch focus across visible columns without shifting layout |
 | `j` / `k` | Move cursor down / up |
+| `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
+| `/` / `n` / `N` / `zk` | Screen-wide search & `flash.nvim`-style jump labels across visible columns |
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
-| `dd` / `yy` / `p` / `V` | Cut, yank, paste, or Visual Line select |
+| `dd` / `yy` / `p` / `v` / `V` | Cut, yank, paste, or char-wise / line-wise Visual select |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
 | `:w` / `:q` / `:q!` / `:!<cmd>` | Save changes / quit / force quit / run shell command |
@@ -72,7 +74,7 @@ cursorline: true
 - **[Wiki Home](wiki/Home.md)** — Overview and quick start
 - **[Architecture](wiki/Architecture.md)** — Modules, event loop, and rendering pipeline
 - **[Navigation and Columns](wiki/Navigation-and-Columns.md)** — 4-column sliding viewport, symlinks, and openers
-- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 8 modes and `:commands`
+- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 10 modes and `:commands`
 - **[Diff, Execution, and Undo](wiki/Diff-Execution-and-Undo.md)** — `EntryId` diffing, cycle swaps, XDG Trash, and global undo/redo
 - **[Configuration](wiki/Configuration.md)** — Full `config.yaml` options, defaults, and theme
 

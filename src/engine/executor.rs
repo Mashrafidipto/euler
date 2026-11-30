@@ -69,18 +69,8 @@ pub fn execute_plan_with_terminal(
             } => {
                 extract_archive(archive, dest_dir, *format, terminal.as_deref_mut())?;
                 undo_log.push(UndoAction::CreatedDir(dest_dir.clone()));
-
-                if *remove_source && fs::symlink_metadata(archive).is_ok() {
-                    if trash_deletes {
-                        let trash_dest = move_to_trash(archive)?;
-                        undo_log.push(UndoAction::Trashed {
-                            original_path: archive.clone(),
-                            trash_path: trash_dest,
-                        });
-                    } else {
-                        fs::remove_file(archive)
-                            .with_context(|| format!("Failed to remove archive: {:?}", archive))?;
-                    }
+                if *remove_source {
+                    remove_path_with_undo(archive, false, trash_deletes, &mut undo_log)?;
                 }
             }
 
@@ -92,21 +82,8 @@ pub fn execute_plan_with_terminal(
             } => {
                 compress_to_archive(source, archive, *format)?;
                 undo_log.push(UndoAction::CreatedFile(archive.clone()));
-
-                if *remove_source && let Ok(meta) = fs::symlink_metadata(source) {
-                    if trash_deletes {
-                        let trash_dest = move_to_trash(source)?;
-                        undo_log.push(UndoAction::Trashed {
-                            original_path: source.clone(),
-                            trash_path: trash_dest,
-                        });
-                    } else if meta.is_dir() {
-                        fs::remove_dir_all(source)
-                            .with_context(|| format!("Failed to remove source dir: {:?}", source))?;
-                    } else {
-                        fs::remove_file(source)
-                            .with_context(|| format!("Failed to remove source file: {:?}", source))?;
-                    }
+                if *remove_source {
+                    remove_path_with_undo(source, source.is_dir(), trash_deletes, &mut undo_log)?;
                 }
             }
 
@@ -133,44 +110,44 @@ pub fn execute_plan_with_terminal(
                     terminal.as_deref_mut(),
                 )?;
                 undo_log.push(UndoAction::CreatedFile(to.clone()));
-
-                if *remove_source && fs::symlink_metadata(from).is_ok() {
-                    if trash_deletes {
-                        let trash_dest = move_to_trash(from)?;
-                        undo_log.push(UndoAction::Trashed {
-                            original_path: from.clone(),
-                            trash_path: trash_dest,
-                        });
-                    } else {
-                        fs::remove_file(from)
-                            .with_context(|| format!("Failed to remove source archive: {:?}", from))?;
-                    }
+                if *remove_source {
+                    remove_path_with_undo(from, false, trash_deletes, &mut undo_log)?;
                 }
             }
 
             FsAction::Delete { path, is_dir } => {
-                if fs::symlink_metadata(path).is_err() {
-                    continue;
-                }
-
-                if trash_deletes {
-                    let trash_dest = move_to_trash(path)?;
-                    undo_log.push(UndoAction::Trashed {
-                        original_path: path.clone(),
-                        trash_path: trash_dest,
-                    });
-                } else if *is_dir {
-                    fs::remove_dir_all(path)
-                        .with_context(|| format!("Failed to remove directory: {:?}", path))?;
-                } else {
-                    fs::remove_file(path)
-                        .with_context(|| format!("Failed to remove file: {:?}", path))?;
-                }
+                remove_path_with_undo(path, *is_dir, trash_deletes, &mut undo_log)?;
             }
         }
     }
 
     Ok(undo_log)
+}
+
+/// Remove or trash `path`, appending `UndoAction::Trashed` when moved to XDG Trash.
+fn remove_path_with_undo(
+    path: &Path,
+    is_dir_hint: bool,
+    trash_deletes: bool,
+    undo_log: &mut Vec<UndoAction>,
+) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+
+    if trash_deletes {
+        let trash_dest = move_to_trash(path)?;
+        undo_log.push(UndoAction::Trashed {
+            original_path: path.to_path_buf(),
+            trash_path: trash_dest,
+        });
+    } else if !meta.file_type().is_symlink() && (is_dir_hint || meta.is_dir()) {
+        fs::remove_dir_all(path)
+            .with_context(|| format!("Failed to remove directory: {:?}", path))?;
+    } else {
+        fs::remove_file(path).with_context(|| format!("Failed to remove file: {:?}", path))?;
+    }
+    Ok(())
 }
 
 /// Move a file or directory to the user's system trash following the XDG trash spec.

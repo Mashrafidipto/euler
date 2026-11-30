@@ -16,4 +16,8 @@
 1. - [x] also zipping or making a compressed files can be done by making the folder the name folder.zip or other files formats. both this and previous commands shuld work even if they 
          are copied from another place and plced into another folder.
 1. - [ ] IGNORE: There should be a way to create link. Options should be discussed.
-
+1. - [x] e should go to the end of the word.
+1. - [x] / should search the entire screen. 
+1. - [x] zk should act like the flash plugin in neovim.
+1. - [x] f search function should work in neovim. 
+1. - [x] change visual line mode to visual mode and make it work like in vim/nvim.
