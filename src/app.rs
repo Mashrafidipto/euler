@@ -256,6 +256,8 @@ impl App {
                         if key.kind == KeyEventKind::Press {
                             if let Err(e) = self.handle_key(key, terminal) {
                                 self.set_status(format!("Error: {}", e));
+                                self.pending_plan = None;
+                                self.quit_after_confirm = false;
                                 self.mode = Mode::Normal;
                             }
                             needs_render = true;
@@ -411,14 +413,16 @@ impl App {
             KeyCode::Char('-') => {}
 
             // Delete character under cursor: 'x'
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::NONE) => {
+            KeyCode::Char('x') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_char_under();
             }
 
             // 'g' prefix chords
             KeyCode::Char('g') => {
-                if let Some(next) = Self::read_next_key_press() {
+                if let Some(next) = Self::read_next_key_press()
+                    && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
                         match next.code {
                             KeyCode::Char('g') => {
                                 self.move_cursor_row(0);
@@ -456,6 +460,7 @@ impl App {
             // 'z' prefix chords: 'zk' activates Flash jump mode
             KeyCode::Char('z') => {
                 if let Some(next) = Self::read_next_key_press()
+                    && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('k')
                 {
                     self.mode = Mode::Flash {
@@ -552,7 +557,9 @@ impl App {
 
             // Change operations: 'c' prefix
             KeyCode::Char('c') => {
-                if let Some(next) = Self::read_next_key_press() {
+                if let Some(next) = Self::read_next_key_press()
+                    && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
                         match next.code {
                             KeyCode::Char('w') => {
                                 self.push_undo_snapshot();
@@ -589,6 +596,7 @@ impl App {
             // Deletions: 'dd', 'D'
             KeyCode::Char('d') => {
                 if let Some(next) = Self::read_next_key_press()
+                    && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('d') {
                         self.push_undo_snapshot();
                         if let Some(deleted) = self.active_buffer_mut().delete_line() {
@@ -609,6 +617,7 @@ impl App {
             // Yank & Paste: 'yy', 'p', 'P'
             KeyCode::Char('y') => {
                 if let Some(next) = Self::read_next_key_press()
+                    && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('y')
                         && let Some(line) = self.active_buffer().current_line() {
                             self.clipboard = vec![ClipboardItem {
@@ -645,7 +654,11 @@ impl App {
             }
 
             // Global Undo / Redo across all columns & filesystem transactions: 'u', 'Ctrl-r'
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::NONE) => {
+            KeyCode::Char('u')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.undo()?;
             }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -653,12 +666,20 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if let Some(next) = Self::read_next_key_press()
-                        && let KeyCode::Char(ch) = next.code {
-                            self.push_undo_snapshot();
-                            self.active_buffer_mut().delete_char_under();
-                            self.active_buffer_mut().insert_char(ch);
-                            self.active_buffer_mut().clamp_cursor_normal();
-                        }
+                    && !next
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && let KeyCode::Char(ch) = next.code
+                    && self
+                        .active_buffer()
+                        .current_line()
+                        .is_some_and(|l| !l.text.is_empty())
+                {
+                    self.push_undo_snapshot();
+                    self.active_buffer_mut().delete_char_under();
+                    self.active_buffer_mut().insert_char(ch);
+                    self.active_buffer_mut().clamp_cursor_normal();
+                }
             }
 
             // Command Mode: ':'
@@ -718,7 +739,11 @@ impl App {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.active_buffer_mut().clear_to_start();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.active_buffer_mut().insert_char(c);
             }
             _ => {}
@@ -796,6 +821,9 @@ impl App {
             }
             KeyCode::Char('g') => {
                 if let Some(next) = Self::read_next_key_press()
+                    && !next
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('g')
                 {
                     self.active_buffer_mut().cursor_row = 0;
@@ -980,7 +1008,11 @@ impl App {
                     self.mode = Mode::Command { input };
                 }
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 input.push(c);
                 self.mode = Mode::Command { input };
             }
@@ -1158,7 +1190,11 @@ impl App {
                 input.pop();
                 self.mode = Mode::Search { input };
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 input.push(c);
                 self.mode = Mode::Search { input };
             }
@@ -1199,7 +1235,11 @@ impl App {
                 }
                 self.mode = Mode::Normal;
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if let Some(target) = matches.iter().find(|m| m.label == Some(c)) {
                     self.jump_to_flash_match(target);
                     self.mode = Mode::Normal;
@@ -1232,7 +1272,11 @@ impl App {
                 input.pop();
                 self.mode = Mode::OpenWith { input };
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 input.push(c);
                 self.mode = Mode::OpenWith { input };
             }
@@ -1641,6 +1685,12 @@ impl App {
                 let Some(next) = Self::read_next_key_press() else {
                     return;
                 };
+                if next
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    return;
+                }
                 let KeyCode::Char(target_ch) = next.code else {
                     return;
                 };
@@ -1708,6 +1758,12 @@ impl App {
         if next_col < self.columns.len() && self.columns[next_col].current_dir == target_path {
             self.active_col += 1;
             self.ensure_child_preview();
+        } else if next_col < self.columns.len()
+            && self.columns[next_col..].iter().any(|c| c.is_dirty())
+        {
+            self.set_status(
+                "Error: open sub-column has unsaved edits! Save (:w) or discard (:e) first.",
+            );
         } else {
             match DirectoryBuffer::load(
                 target_path,
@@ -1782,7 +1838,10 @@ impl App {
             }
             Some(GlobalUndoEntry::FsCommit { actions }) => {
                 for action in actions.iter().rev() {
-                    action.revert()?;
+                    if let Err(e) = action.revert() {
+                        self.reload_columns_after_fs_change();
+                        return Err(e);
+                    }
                 }
                 self.redo_history.push(GlobalUndoEntry::FsCommit { actions });
                 self.reload_columns_after_fs_change();
@@ -1807,7 +1866,10 @@ impl App {
             }
             Some(GlobalUndoEntry::FsCommit { actions }) => {
                 for action in &actions {
-                    action.reapply()?;
+                    if let Err(e) = action.reapply() {
+                        self.reload_columns_after_fs_change();
+                        return Err(e);
+                    }
                 }
                 self.undo_history.push(GlobalUndoEntry::FsCommit { actions });
                 self.reload_columns_after_fs_change();
@@ -3766,6 +3828,59 @@ mod tests {
         app.paste_clipboard(true);
         assert!(!app.columns[0].is_dirty());
         assert!(app.collect_all_diffs().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_dirty_subcolumn_guard_and_modifier_input_filtering() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_guard_mod_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let dir_a = temp_dir.join("dir_a");
+        let dir_b = temp_dir.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("inside.txt"), "hello").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // Open dir_a in col 1 and dirty it
+        app.columns[0].cursor_row = 0; // dir_a
+        app.ensure_child_preview();
+        app.active_col = 1;
+        app.active_buffer_mut().lines[0].text = "renamed.txt".to_string();
+        assert!(app.columns[1].is_dirty());
+
+        // Returning to col 0 and re-entering dir_a works, whereas switching into dir_b is blocked
+        app.active_col = 0;
+        app.enter_child_dir(&dir_a);
+        assert_eq!(app.active_col, 1);
+
+        app.active_col = 0;
+        app.enter_child_dir(&dir_b);
+        assert_eq!(app.active_col, 0);
+        assert_eq!(app.columns[1].current_dir, dir_a);
+        assert!(app.columns[1].is_dirty());
+        let status = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(status.starts_with("Error:"), "Expected dirty warning, got: {}", status);
+
+        // Ctrl-c / Alt-x in Insert mode must not insert characters into filename
+        app.active_col = 1;
+        app.mode = Mode::Insert;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+
+        // Ctrl-x in Normal mode must not delete characters
+        app.mode = Mode::Normal;
+        app.active_buffer_mut().cursor_col = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
