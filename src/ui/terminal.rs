@@ -16,6 +16,7 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
+/// Terminal wrapper managing raw mode, alternate screen, buffered ANSI output, and modal rendering.
 pub struct Terminal {
     stdout: BufWriter<Stdout>,
     pub theme: Theme,
@@ -44,6 +45,7 @@ impl Terminal {
         })
     }
 
+    /// Create an inactive headless `Terminal` instance for unit tests.
     #[cfg(test)]
     pub fn headless() -> Self {
         Self {
@@ -55,6 +57,7 @@ impl Terminal {
         }
     }
 
+    /// Return `true` when raw mode and the alternate screen are currently active.
     pub fn is_active(&self) -> bool {
         self.is_active
     }
@@ -1136,6 +1139,7 @@ impl Terminal {
 }
 
 impl Drop for Terminal {
+    /// Ensure raw mode and alternate screen are restored when `Terminal` is dropped.
     fn drop(&mut self) {
         let _ = self.restore();
     }

@@ -24,6 +24,7 @@ pub enum ArchiveFormat {
 }
 
 impl ArchiveFormat {
+    /// Return the canonical file extension label for this archive format (e.g. `".tar.gz"`).
     pub fn label(&self) -> &'static str {
         match self {
             ArchiveFormat::TarGz => ".tar.gz",
@@ -276,6 +277,7 @@ pub fn extract_archive(
     Ok(())
 }
 
+/// Extract `archive` into `staging_dir` using the external CLI tool for `fmt`.
 fn extract_into_dir(
     archive: &Path,
     staging_dir: &Path,
@@ -405,6 +407,7 @@ fn extract_into_dir(
     }
 }
 
+/// Locate an available 7-Zip binary (`7z` or `7za`) on `$PATH`.
 fn find_7z_binary() -> Option<&'static str> {
     if find_command_in_path("7z") {
         Some("7z")
@@ -415,6 +418,7 @@ fn find_7z_binary() -> Option<&'static str> {
     }
 }
 
+/// Extract an archive using `7z`/`7za`, suspending the TUI if an interactive password is needed.
 fn run_7z_extract(
     bin: &str,
     arch_str: &str,
@@ -532,6 +536,7 @@ pub fn convert_archive(
     res
 }
 
+/// Compress a list of entry names inside `src_dir` into a staging file and atomically rename to `archive_path`.
 fn compress_entries_to_archive(
     entries: &[String],
     src_dir: &Path,
@@ -670,10 +675,12 @@ fn compress_entries_to_archive(
     Ok(())
 }
 
+/// Run an archive CLI tool in the current working directory and surface any failure details.
 fn run_simple_tool(bin: &str, args: &[String]) -> Result<()> {
     run_tool_in_dir(bin, args, Path::new("."))
 }
 
+/// Run an archive CLI tool inside `cwd` with null stdin, returning a descriptive error on missing binary or non-zero exit.
 fn run_tool_in_dir(bin: &str, args: &[String], cwd: &Path) -> Result<()> {
     let output = match Command::new(bin)
         .args(args)

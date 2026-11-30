@@ -43,6 +43,7 @@ pub enum GlobalUndoEntry {
     },
 }
 
+/// Top-level application state owning open directory columns, editing modes, clipboards, and global undo/redo history.
 pub struct App {
     /// Active directory columns open side-by-side (up to 4 in a row like mini.files).
     pub columns: Vec<DirectoryBuffer>,
@@ -1372,6 +1373,7 @@ impl App {
             .collect()
     }
 
+    /// Move focus and cursor directly to the selected [`FlashMatch`] target and refresh child preview.
     fn jump_to_flash_match(&mut self, m: &FlashMatch) {
         self.active_col = m.col_idx;
         self.active_buffer_mut().cursor_row = m.row_idx;
@@ -1817,6 +1819,7 @@ impl App {
         self.redo_history.clear();
     }
 
+    /// Capture a full snapshot of columns, viewport focus, and clipboards as a [`GlobalUndoEntry::BufferEdit`].
     fn capture_buffer_snapshot(&self) -> GlobalUndoEntry {
         GlobalUndoEntry::BufferEdit {
             columns: self.columns.clone(),
@@ -1827,6 +1830,7 @@ impl App {
         }
     }
 
+    /// Restore a saved [`GlobalUndoEntry::BufferEdit`] snapshot, returning the pre-restore snapshot for redo/undo.
     fn restore_buffer_snapshot(&mut self, entry: GlobalUndoEntry) -> GlobalUndoEntry {
         let current = self.capture_buffer_snapshot();
         if let GlobalUndoEntry::BufferEdit {

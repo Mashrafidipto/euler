@@ -1,3 +1,5 @@
+//! Directory buffer data model and editable line representations.
+
 pub mod dir_buffer;
 pub mod line;
 

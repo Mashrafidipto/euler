@@ -1,5 +1,6 @@
 //! Vim/Neovim horizontal line motions (`w`, `b`, `e`, `cw`, `f`/`F`/`t`/`T`, `;`/`,`).
 
+/// Character class used by Vim word motions (`w`, `e`, `b`, `cw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WordClass {
     Whitespace,
@@ -7,6 +8,7 @@ enum WordClass {
     Punctuation,
 }
 
+/// Classify a character into whitespace, keyword (`alphanumeric` or `_`), or punctuation.
 fn classify_char(c: char) -> WordClass {
     if c.is_whitespace() {
         WordClass::Whitespace
@@ -99,6 +101,7 @@ pub fn word_change_end(text: &str, col: usize) -> usize {
     end
 }
 
+/// Direction and stopping rule for inline character find motions (`f`, `F`, `t`, `T`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharFindKind {
     Forward,      // f<ch>
@@ -108,6 +111,7 @@ pub enum CharFindKind {
 }
 
 impl CharFindKind {
+    /// Return the opposite search direction (used by `,` to reverse `;`).
     pub fn reversed(self) -> Self {
         match self {
             CharFindKind::Forward => CharFindKind::Backward,
@@ -118,6 +122,7 @@ impl CharFindKind {
     }
 }
 
+/// Stored inline character-find motion for repeating with `;` and `,`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CharFind {
     pub kind: CharFindKind,

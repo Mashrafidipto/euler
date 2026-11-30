@@ -2,6 +2,7 @@
 
 use crossterm::style::Color;
 
+/// Terminal color palette used across directory panes, status bar, and diff modals.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Theme {
@@ -24,6 +25,7 @@ pub struct Theme {
 }
 
 impl Default for Theme {
+    /// Construct Euler's default ANSI terminal color theme.
     fn default() -> Self {
         Self {
             dir_color: Color::Cyan,

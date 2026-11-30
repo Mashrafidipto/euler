@@ -13,6 +13,7 @@ use config::Config;
 use std::path::PathBuf;
 use ui::Terminal;
 
+/// CLI help text printed when `-h` or `--help` is passed.
 pub const HELP: &str = r#"Euler: A buffer-centric TUI file manager inspired by oil.nvim
 
 Usage:
@@ -47,16 +48,21 @@ Keybindings (Normal Mode):
     :q, :q!             Quit / Force quit
 "#;
 
+/// Parsed CLI action derived from command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
+    /// Print CLI help and exit.
     Help,
+    /// Print package version and exit.
     Version,
+    /// Launch the interactive TUI rooted at `path` (or current directory).
     Launch {
         path: Option<PathBuf>,
         allow_nested: bool,
     },
 }
 
+/// Parse command-line flags (`-h`/`--help`, `-v`/`--version`, `--new`) and optional target path.
 fn parse_cli_args(args: &[String]) -> CliAction {
     let mut allow_nested = false;
     let mut path: Option<PathBuf> = None;
@@ -88,6 +94,8 @@ fn nesting_guard_message(euler_level: Option<&str>, allow_nested: bool) -> Optio
     ))
 }
 
+/// Parse CLI arguments, enforce the `EULER_LEVEL` nesting guard, load configuration,
+/// initialize raw terminal state, and run the main event loop.
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 

@@ -1,3 +1,5 @@
+//! Filesystem reconciliation, execution, archive handling, and undo/redo engine.
+
 pub mod archive;
 pub mod diff;
 pub mod executor;

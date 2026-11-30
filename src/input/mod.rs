@@ -1,3 +1,5 @@
+//! Modal state definitions and Vim-compatible line/selection motion helpers.
+
 pub mod mode;
 pub mod motions;
 

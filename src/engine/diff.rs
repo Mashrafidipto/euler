@@ -114,6 +114,7 @@ impl FsAction {
         }
     }
 
+    /// Format a human-readable, color-badge summary line for diff and confirmation modals.
     pub fn description(&self) -> String {
         match self {
             FsAction::CreateFile { path } => {
@@ -204,10 +205,12 @@ pub struct FsPlan {
 }
 
 impl FsPlan {
+    /// Return `true` if the plan contains zero filesystem actions.
     pub fn is_empty(&self) -> bool {
         self.actions.is_empty()
     }
 
+    /// Return the total number of actions in this plan.
     pub fn len(&self) -> usize {
         self.actions.len()
     }
@@ -473,6 +476,7 @@ struct PlanUnit {
 }
 
 impl PlanUnit {
+    /// Wrap a single [`FsAction`] into a dependency unit for topological sorting.
     fn from_single(action: FsAction, orig_idx: usize) -> Self {
         let writes = action.target_path().map(Path::to_path_buf).into_iter().collect();
         let vacates = action
@@ -507,6 +511,7 @@ impl PlanUnit {
         }
     }
 
+    /// Iterate over all paths read, written, or deleted by this unit.
     fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {
         self.writes
             .iter()
@@ -515,6 +520,7 @@ impl PlanUnit {
     }
 }
 
+/// Assign a stable execution phase priority when no explicit dependency edge constrains two units.
 fn action_rank(action: &FsAction) -> u8 {
     match action {
         FsAction::Delete { .. } => 0,

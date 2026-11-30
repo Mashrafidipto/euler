@@ -3,6 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Deserialize an optional YAML field, substituting `T::default()` when the value is `null`.
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -11,6 +12,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Deserialize the `opener` YAML field, substituting `"xdg-open"` when the value is `null`.
 fn deserialize_null_opener<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
@@ -18,6 +20,7 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(|| "xdg-open".to_string()))
 }
 
+/// Runtime configuration loaded from `config.yaml` with environment and sensible defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -50,6 +53,7 @@ pub struct Config {
 }
 
 impl Default for Config {
+    /// Build default settings, resolving `default_editor` from `$EDITOR`, then `$VISUAL`, or `""`.
     fn default() -> Self {
         let editor = std::env::var("EDITOR")
             .ok()

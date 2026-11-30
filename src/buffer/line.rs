@@ -7,20 +7,30 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntryId(pub usize);
 
+/// Filesystem kind recorded for an entry loaded from disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileType {
+    /// Regular file (or non-directory special entry).
     File,
+    /// Directory.
     Directory,
+    /// Symbolic link (target may be a file, directory, or broken).
     Symlink,
 }
 
+/// Cached filesystem metadata attached to a [`BufferLine`] loaded from disk.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ItemMeta {
+    /// Entry type from `symlink_metadata`.
     pub file_type: FileType,
+    /// File byte length (or 0 if metadata lookup failed).
     pub size: u64,
+    /// Unix permission mode bits.
     pub permissions: u32,
+    /// Last modification timestamp, when available.
     pub modified: Option<std::time::SystemTime>,
+    /// Raw link target if `file_type` is [`FileType::Symlink`].
     pub symlink_target: Option<PathBuf>,
 }
 
