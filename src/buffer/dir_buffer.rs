@@ -167,7 +167,7 @@ impl DirectoryBuffer {
                 None => return true, // Brand new line or pasted without local entry_id
                 Some(id) => {
                     if let Some((original_name, _)) = self.baseline.get(&id) {
-                        if &line.text != original_name {
+                        if line.clean_name() != original_name {
                             return true; // Renamed or moved
                         }
                     } else {

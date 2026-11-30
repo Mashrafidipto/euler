@@ -327,9 +327,17 @@ pub fn compute_diff(
 ) -> Result<FsPlan> {
     let mut deletes = Vec::new();
 
-    // 1. Detect Deletions: baseline EntryIds missing from live lines and active source_paths
-    let active_ids: HashSet<EntryId> = lines.iter().filter_map(|l| l.entry_id).collect();
-    let active_sources: HashSet<PathBuf> = lines.iter().filter_map(|l| l.source_path.clone()).collect();
+    // 1. Detect Deletions: baseline EntryIds missing from non-empty live lines and active source_paths
+    let active_ids: HashSet<EntryId> = lines
+        .iter()
+        .filter(|l| !l.clean_name().is_empty())
+        .filter_map(|l| l.entry_id)
+        .collect();
+    let active_sources: HashSet<PathBuf> = lines
+        .iter()
+        .filter(|l| !l.clean_name().is_empty())
+        .filter_map(|l| l.source_path.clone())
+        .collect();
 
     for (id, (name, meta)) in baseline {
         let orig_path = current_dir.join(name);

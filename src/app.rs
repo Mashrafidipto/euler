@@ -2008,6 +2008,22 @@ impl App {
                         if !matches_baseline {
                             pasted_line.entry_id = None;
                         }
+                    } else {
+                        // Recover EntryId if this item was cut from here, moved elsewhere, and cut+pasted back
+                        pasted_line.entry_id = self
+                            .active_buffer()
+                            .baseline
+                            .iter()
+                            .find(|(id, (name, _))| {
+                                Some(self.active_buffer().current_dir.join(name))
+                                    == pasted_line.source_path
+                                    && !self
+                                        .active_buffer()
+                                        .lines
+                                        .iter()
+                                        .any(|l| l.entry_id == Some(**id))
+                            })
+                            .map(|(id, _)| *id);
                     }
                 }
             } else {
@@ -3685,6 +3701,71 @@ mod tests {
         assert!(!temp_dir.join("old.txt").exists());
         assert!(temp_dir.join("new.txt").exists());
         assert!(temp_dir.join("extra.txt").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_dirty_state_consistent_with_diff_for_trailing_slash_clear_and_roundtrip_cut() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_dirty_consistency_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let sub_dir = temp_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(temp_dir.join("note.txt"), "hello").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+
+        // 1. Adding a trailing slash to an existing entry must match compute_diff (no changes -> not dirty)
+        let sub_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "sub")
+            .unwrap();
+        app.columns[0].lines[sub_pos].text = "sub/".to_string();
+        assert!(!app.columns[0].is_dirty());
+        assert!(app.collect_all_diffs().unwrap().is_empty());
+        app.columns[0].lines[sub_pos].text = "sub".to_string();
+
+        // 2. Clearing an existing line's text (like cc + Esc) must be dirty AND emit Delete
+        let note_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "note.txt")
+            .unwrap();
+        app.columns[0].lines[note_pos].text.clear();
+        assert!(app.columns[0].is_dirty());
+        let plan_del = app.collect_all_diffs().unwrap();
+        assert_eq!(plan_del.actions.len(), 1);
+        assert!(matches!(plan_del.actions[0], FsAction::Delete { .. }));
+        app.columns[0].lines[note_pos].text = "note.txt".to_string();
+        assert!(!app.columns[0].is_dirty());
+
+        // 3. Cut note.txt from col 0 -> paste in col 1 (sub) -> cut from col 1 -> paste back in col 0
+        app.columns[0].cursor_row = sub_pos;
+        app.ensure_child_preview();
+        app.columns[0].cursor_row = note_pos;
+        let cut1 = app.active_buffer_mut().delete_line().unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: cut1,
+            is_cut: true,
+        }];
+
+        app.active_col = 1;
+        app.paste_clipboard(true);
+        assert!(app.columns[1].is_dirty());
+
+        let cut2 = app.active_buffer_mut().delete_line().unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: cut2,
+            is_cut: true,
+        }];
+        assert!(!app.columns[1].is_dirty());
+
+        app.active_col = 0;
+        app.paste_clipboard(true);
+        assert!(!app.columns[0].is_dirty());
+        assert!(app.collect_all_diffs().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

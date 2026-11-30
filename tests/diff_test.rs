@@ -221,3 +221,38 @@ fn test_duplicate_destination_and_broken_symlink_collision_rejected() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_clearing_existing_line_text_detects_deletion() {
+    let dir = PathBuf::from("/tmp/euler_diff_clear_nonexistent");
+    let mut baseline = BTreeMap::new();
+    baseline.insert(EntryId(1), ("keep.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(2), ("cleared.txt".to_string(), dummy_meta(FileType::File)));
+
+    let mut cleared_line = BufferLine::from_disk(
+        EntryId(2),
+        "cleared.txt".to_string(),
+        dir.join("cleared.txt"),
+        dummy_meta(FileType::File),
+    );
+    cleared_line.text.clear();
+
+    let lines = vec![
+        BufferLine::from_disk(
+            EntryId(1),
+            "keep.txt".to_string(),
+            dir.join("keep.txt"),
+            dummy_meta(FileType::File),
+        ),
+        cleared_line,
+    ];
+
+    let plan = compute_diff(&dir, &baseline, &lines).unwrap();
+    assert_eq!(
+        plan.actions,
+        vec![FsAction::Delete {
+            path: dir.join("cleared.txt"),
+            is_dir: false,
+        }]
+    );
+}
