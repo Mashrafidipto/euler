@@ -284,7 +284,7 @@ impl App {
             }
             Mode::Command { input } => {
                 let input_str = input.clone();
-                self.handle_command_mode(key, input_str)?;
+                self.handle_command_mode(key, input_str, terminal)?;
             }
             Mode::Search { input } => {
                 let input_str = input.clone();
@@ -440,6 +440,9 @@ impl App {
                                 } else {
                                     self.set_status("No item under cursor to open");
                                 }
+                            }
+                            KeyCode::Char('t') => {
+                                self.run_in_terminal_shell(None, terminal)?;
                             }
                             _ => {}
                         }
@@ -812,8 +815,13 @@ impl App {
         Ok(())
     }
 
-    /// Command Mode (:w, :q, :e, etc.).
-    fn handle_command_mode(&mut self, key: KeyEvent, mut input: String) -> Result<()> {
+    /// Command Mode (:w, :q, :e, :!cmd, :sh, etc.).
+    fn handle_command_mode(
+        &mut self,
+        key: KeyEvent,
+        mut input: String,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
@@ -831,7 +839,7 @@ impl App {
                 self.mode = Mode::Command { input };
             }
             KeyCode::Enter => {
-                self.execute_colon_command(&input)?;
+                self.execute_colon_command(&input, terminal)?;
             }
             _ => {}
         }
@@ -867,9 +875,20 @@ impl App {
         finalize_plan_actions(combined_actions)
     }
 
-    /// Parse and execute colon commands (:w, :q, etc.).
-    fn execute_colon_command(&mut self, cmd: &str) -> Result<()> {
+    /// Parse and execute colon commands (:w, :q, :!cmd, :sh, etc.).
+    fn execute_colon_command(&mut self, cmd: &str, terminal: &mut Terminal) -> Result<()> {
         let trimmed = cmd.trim();
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let shell_cmd = rest.trim();
+            self.mode = Mode::Normal;
+            if shell_cmd.is_empty() {
+                self.run_in_terminal_shell(None, terminal)?;
+            } else {
+                self.run_in_terminal_shell(Some(shell_cmd), terminal)?;
+            }
+            return Ok(());
+        }
+
         match trimmed {
             // :w to save changes (only confirms if something is being deleted)
             "w" | "write" => {
@@ -944,6 +963,12 @@ impl App {
                 self.set_status("Active directory reloaded from disk");
                 self.mode = Mode::Normal;
                 self.ensure_child_preview();
+            }
+
+            // :sh or :shell to open interactive $SHELL in active directory
+            "sh" | "shell" => {
+                self.mode = Mode::Normal;
+                self.run_in_terminal_shell(None, terminal)?;
             }
 
             // :help or :h
@@ -1478,6 +1503,75 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Suspend the TUI and run either an interactive `$SHELL` (`shell_cmd == None`) or
+    /// `$SHELL -c <cmd>` (`shell_cmd == Some(cmd)`) inside the active directory, then reload clean panes.
+    fn run_in_terminal_shell(
+        &mut self,
+        shell_cmd: Option<&str>,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "sh".to_string());
+        let cwd = self.active_buffer().current_dir.clone();
+        let was_active = terminal.is_active();
+
+        terminal.suspend()?;
+
+        let mut cmd = Command::new(&shell);
+        cmd.current_dir(&cwd);
+        if let Some(script) = shell_cmd {
+            cmd.arg("-c").arg(script);
+        }
+        cmd.stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+
+        let status = cmd.status();
+
+        if shell_cmd.is_some() && was_active {
+            use std::io::Write;
+            match &status {
+                Ok(s) if !s.success() => eprintln!("\n[Command exited with {}]", s),
+                Err(e) => eprintln!("\n[Failed to run '{}': {}]", shell, e),
+                _ => println!(),
+            }
+            print!("Press Enter to return to Euler...");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+
+        if was_active {
+            terminal.resume()?;
+        }
+
+        match status {
+            Ok(s) if !s.success() && shell_cmd.is_some() => {
+                self.set_status(format!("Error: shell command exited with {}", s));
+            }
+            Err(e) => {
+                self.set_status(format!("Error: failed to run shell '{}': {}", shell, e));
+            }
+            _ => {
+                if let Some(c) = shell_cmd {
+                    self.set_status(format!("Ran: {}", c));
+                }
+            }
+        }
+
+        // Reload clean columns so changes made in the shell show up immediately
+        let show_hidden = self.config.show_hidden;
+        let natural_sort = self.config.natural_sort;
+        for col in &mut self.columns {
+            if !col.is_dirty() {
+                let _ = col.reload(show_hidden, natural_sort);
+            }
+        }
+        self.ensure_child_preview();
+        Ok(())
     }
 
     /// Open a file in the user's terminal $EDITOR, falling back to `xdg-open` if none is configured.
@@ -2366,6 +2460,35 @@ mod tests {
             fs::read_to_string(temp_dir.join("keep_me.txt")).unwrap(),
             "precious"
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_colon_bang_runs_shell_command_in_active_dir_and_reloads() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_shell_cmd_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let config = Config::default();
+        let mut app = App::new(&temp_dir, config).unwrap();
+        let mut term = Terminal::headless();
+
+        // Successful shell command creates a file in active dir and reloads buffer
+        app.execute_colon_command("!touch created_by_shell.txt", &mut term)
+            .unwrap();
+        assert!(temp_dir.join("created_by_shell.txt").exists());
+        assert!(app
+            .active_buffer()
+            .lines
+            .iter()
+            .any(|l| l.clean_name() == "created_by_shell.txt"));
+
+        // Failing shell command sets an Error status
+        app.execute_colon_command("!false", &mut term).unwrap();
+        let msg = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(msg.starts_with("Error:"), "Expected Error status, got: {}", msg);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

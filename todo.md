@@ -5,19 +5,15 @@
 1. - [x] Make the cursor more noticabel . Don't highlight the opened folder deeply . A simple highlight will do . 
 1. - [x] I changed my mind . l will open in Editor as previously done and enter will open file in xdg-open. 
 1. - [x] The below code falls back to vim . Don't do that .Try to onen in xdg-open if no other option is found . 
-```rs
-    fn default() -> Self {
-        let editor = std::env::var("EDITOR")
-            .or_else(|_| std::env::var("VISUAL"))
-            .unwrap_or_else(|_| "vim".to_string());
-            ....
-    }
-
-```
 1. - [x] Show an Error if xdg-open fails.
 1. - [x] When I undo works per column . That is not the expected behavious. Undo and redo should work on everything. 
 1. - [x] Open a file in a user-specified program with `go`.
 1. - [x] Link to files doesn't open properly (?) Not sure. Only tried with symbolic link. opening a link should open the original file. If can't open show an error message. 
 1. - [x] `~/.config/euler/config.yaml` does not seem to work. I have created one and it does not seem to work.
+1. - [x] there should be a way to use terminal from the app. :! like vim or other way should be discussed.
+1. - [ ] unzip all zip , tar and orther zipped folder should be extracted by just removing the extension and it will create a folder with that name that has the extracted files in it. 
+        If unziping tools are not present there should be showen an error. 
+1. - [ ] also zipping or making a compressed files can be done by making the folder the name folder.zip or other files formats. both this and previous commands shuld work even if they 
+         are copied from another place and plced into another folder.
 1. - [ ] IGNORE: There should be a way to create link. Options should be discussed.
 

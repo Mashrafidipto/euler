@@ -35,6 +35,8 @@ Keybindings (Normal Mode):
     g.                  Toggle hidden files (dotfiles, visible by default)
     gx                  Open item with xdg-open
     go                  Open item in a user-specified program
+    gt                  Open interactive shell in active directory
+    :!<cmd>, :sh        Run shell command / interactive shell
     :w                  Review diff and save changes to disk
     :q, :q!             Quit / Force quit
 "#;

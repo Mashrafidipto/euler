@@ -41,6 +41,20 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
+    pub fn headless() -> Self {
+        Self {
+            stdout: BufWriter::new(stdout()),
+            theme: Theme::default(),
+            is_active: false,
+            cursorline: true,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.is_active
+    }
+
     /// Suspend terminal raw mode and alternate screen to yield control to an external CLI tool.
     pub fn suspend(&mut self) -> Result<()> {
         if self.is_active {
@@ -741,8 +755,8 @@ impl Terminal {
 
     /// Draw help cheatsheet modal.
     fn draw_help_modal(&mut self, _scroll: usize, width: u16, height: u16) -> Result<()> {
-        let box_w = 70.min(width as usize);
-        let box_h = 18.min(height as usize);
+        let box_w = 72.min(width as usize);
+        let box_h = 20.min(height as usize);
         if box_w < 6 || box_h < 4 {
             return Ok(());
         }
@@ -765,6 +779,8 @@ impl Terminal {
             "  g.              Toggle hidden files (dotfiles)",
             "  gx              Open item with xdg-open (system opener)",
             "  go              Open item in a user-specified program",
+            "  gt / :sh / :!   Open interactive $SHELL in active directory",
+            "  :!<cmd>         Run shell command in active dir & pause",
             "  :w              Review & commit all changes across open directories",
             "  :q / :q!        Quit / Force quit Euler",
         ];
