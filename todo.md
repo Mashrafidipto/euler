@@ -13,7 +13,7 @@
 1. - [x] there should be a way to use terminal from the app. :! like vim or other way should be discussed.
 1. - [x] unzip all zip , tar and orther zipped folder should be extracted by just removing the extension and it will create a folder with that name that has the extracted files in it. 
         If unziping tools are not present there should be showen an error. 
-1. - [ ] also zipping or making a compressed files can be done by making the folder the name folder.zip or other files formats. both this and previous commands shuld work even if they 
+1. - [x] also zipping or making a compressed files can be done by making the folder the name folder.zip or other files formats. both this and previous commands shuld work even if they 
          are copied from another place and plced into another folder.
 1. - [ ] IGNORE: There should be a way to create link. Options should be discussed.
 

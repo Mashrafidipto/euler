@@ -1,6 +1,6 @@
 //! Reconciliation and Diff Engine: detects creations, renames, moves, and deletions.
 
-use super::archive::{is_extract_transition, ArchiveFormat};
+use super::archive::{is_compress_transition, is_extract_transition, ArchiveFormat};
 use crate::buffer::{BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,6 +17,12 @@ pub enum FsAction {
     Extract {
         archive: PathBuf,
         dest_dir: PathBuf,
+        format: ArchiveFormat,
+        remove_source: bool,
+    },
+    Compress {
+        source: PathBuf,
+        archive: PathBuf,
         format: ArchiveFormat,
         remove_source: bool,
     },
@@ -61,6 +67,20 @@ impl FsAction {
                     "⤓ EXTRACT      {} -> {}/{}",
                     archive.display(),
                     dest_dir.display(),
+                    note
+                )
+            }
+            FsAction::Compress {
+                source,
+                archive,
+                remove_source,
+                ..
+            } => {
+                let note = if *remove_source { " (remove source)" } else { "" };
+                format!(
+                    "⤒ COMPRESS     {} -> {}{}",
+                    source.display(),
+                    archive.display(),
                     note
                 )
             }
@@ -116,11 +136,12 @@ pub fn compute_diff(
         }
     }
 
-    // 2. Detect Creates, Renames, Moves, Copies, and Archive Extractions from active lines
+    // 2. Detect Creates, Renames, Moves, Copies, Extractions, and Compressions from active lines
     let mut renames = Vec::new();
     let mut moves = Vec::new();
     let mut copies = Vec::new();
     let mut extracts = Vec::new();
+    let mut compresses = Vec::new();
     let mut creates = Vec::new();
 
     for line in lines {
@@ -139,6 +160,13 @@ pub fn compute_diff(
                     format: fmt,
                     remove_source: false,
                 });
+            } else if let Some(fmt) = is_compress_transition(copy_from, &target_path) {
+                compresses.push(FsAction::Compress {
+                    source: copy_from.clone(),
+                    archive: target_path,
+                    format: fmt,
+                    remove_source: false,
+                });
             } else {
                 copies.push(FsAction::Copy {
                     from: copy_from.clone(),
@@ -153,6 +181,13 @@ pub fn compute_diff(
                     extracts.push(FsAction::Extract {
                         archive: from.clone(),
                         dest_dir: target_path,
+                        format: fmt,
+                        remove_source: true,
+                    });
+                } else if let Some(fmt) = is_compress_transition(from, &target_path) {
+                    compresses.push(FsAction::Compress {
+                        source: from.clone(),
+                        archive: target_path,
                         format: fmt,
                         remove_source: true,
                     });
@@ -179,6 +214,13 @@ pub fn compute_diff(
                     extracts.push(FsAction::Extract {
                         archive: from,
                         dest_dir: to,
+                        format: fmt,
+                        remove_source: true,
+                    });
+                } else if let Some(fmt) = is_compress_transition(&from, &to) {
+                    compresses.push(FsAction::Compress {
+                        source: from,
+                        archive: to,
                         format: fmt,
                         remove_source: true,
                     });
@@ -222,6 +264,14 @@ pub fn compute_diff(
             } => Some(archive.clone()),
             _ => None,
         }))
+        .chain(compresses.iter().filter_map(|a| match a {
+            FsAction::Compress {
+                source,
+                remove_source: true,
+                ..
+            } => Some(source.clone()),
+            _ => None,
+        }))
         .collect();
 
     for action in creates
@@ -230,6 +280,7 @@ pub fn compute_diff(
         .chain(moves.iter())
         .chain(copies.iter())
         .chain(extracts.iter())
+        .chain(compresses.iter())
     {
         let target = match action {
             FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
@@ -237,6 +288,7 @@ pub fn compute_diff(
             | FsAction::Move { to, .. }
             | FsAction::Copy { to, .. } => to,
             FsAction::Extract { dest_dir, .. } => dest_dir,
+            FsAction::Compress { archive, .. } => archive,
             _ => continue,
         };
 
@@ -265,6 +317,7 @@ pub fn compute_diff(
     combined.extend(moves);
     combined.extend(copies);
     combined.extend(extracts);
+    combined.extend(compresses);
 
     finalize_plan_actions(combined)
 }
@@ -278,6 +331,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     let mut moves = Vec::new();
     let mut copies = Vec::new();
     let mut extracts = Vec::new();
+    let mut compresses = Vec::new();
     let mut create_files = Vec::new();
 
     for action in actions {
@@ -288,6 +342,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
             FsAction::Move { .. } => moves.push(action),
             FsAction::Copy { .. } => copies.push(action),
             FsAction::Extract { .. } => extracts.push(action),
+            FsAction::Compress { .. } => compresses.push(action),
             FsAction::CreateFile { .. } => create_files.push(action),
         }
     }
@@ -299,6 +354,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(moves.iter())
         .chain(copies.iter())
         .chain(extracts.iter())
+        .chain(compresses.iter())
         .chain(create_files.iter())
     {
         let target = match action {
@@ -307,6 +363,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
             | FsAction::Move { to, .. }
             | FsAction::Copy { to, .. } => to,
             FsAction::Extract { dest_dir, .. } => dest_dir,
+            FsAction::Compress { archive, .. } => archive,
             _ => continue,
         };
 
@@ -318,7 +375,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         }
     }
 
-    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract source must execute AFTER
+    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract/Compress source must execute AFTER
     // those operations read/vacate it; all other Deletes execute first to vacate targets.
     let mut read_or_move_sources: Vec<PathBuf> = Vec::new();
     for action in renames
@@ -326,12 +383,14 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(moves.iter())
         .chain(copies.iter())
         .chain(extracts.iter())
+        .chain(compresses.iter())
     {
         match action {
             FsAction::Rename { from, .. }
             | FsAction::Move { from, .. }
             | FsAction::Copy { from, .. } => read_or_move_sources.push(from.clone()),
             FsAction::Extract { archive, .. } => read_or_move_sources.push(archive.clone()),
+            FsAction::Compress { source, .. } => read_or_move_sources.push(source.clone()),
             _ => {}
         }
     }
@@ -368,6 +427,7 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     ordered.extend(moves);
     ordered.extend(copies);
     ordered.extend(extracts);
+    ordered.extend(compresses);
     ordered.extend(post_deletes);
     ordered.extend(deferred_dirs);
     ordered.extend(create_files);

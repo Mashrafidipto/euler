@@ -77,7 +77,6 @@ pub fn is_extract_transition(from: &Path, to: &Path, raw_text: &str) -> Option<A
 
 /// Check if archive compression should be triggered for `(from, to)`.
 /// Triggers when `to` has an archive extension and `from` is a directory or non-archive file.
-#[allow(dead_code)]
 pub fn is_compress_transition(from: &Path, to: &Path) -> Option<ArchiveFormat> {
     let to_name = to.file_name()?.to_str()?;
     let (_, fmt) = strip_archive_extension(to_name)?;
@@ -400,7 +399,6 @@ fn run_7z_extract(
 }
 
 /// Compress `source` (directory or file) into `archive_path` in the specified `ArchiveFormat`.
-#[allow(dead_code)]
 pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveFormat) -> Result<()> {
     if archive_path.symlink_metadata().is_ok() {
         bail!(
@@ -620,6 +618,22 @@ mod tests {
             is_extract_transition(&zip_file, &temp_dir.join("renamed.bak"), "renamed.bak"),
             None
         );
+        // Archive -> archive rename stays a normal rename, not re-compression
+        assert_eq!(
+            is_compress_transition(&zip_file, &temp_dir.join("renamed.zip")),
+            None
+        );
+
+        let folder = temp_dir.join("docs");
+        fs::create_dir_all(&folder).unwrap();
+        assert_eq!(
+            is_compress_transition(&folder, &temp_dir.join("docs.tar.gz")),
+            Some(ArchiveFormat::TarGz)
+        );
+        // Compressing a directory into single-file .gz must error cleanly
+        let err = compress_to_archive(&folder, &temp_dir.join("docs.gz"), ArchiveFormat::Gz)
+            .unwrap_err();
+        assert!(err.to_string().contains("single-file format"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

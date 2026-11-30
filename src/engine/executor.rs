@@ -1,6 +1,6 @@
 //! Filesystem Action Executor: applies FsPlan changes atomically to disk.
 
-use super::archive::extract_archive;
+use super::archive::{compress_to_archive, extract_archive};
 use super::diff::{FsAction, FsPlan};
 use super::undo::UndoAction;
 use crate::ui::Terminal;
@@ -80,6 +80,32 @@ pub fn execute_plan_with_terminal(
                     } else {
                         fs::remove_file(archive)
                             .with_context(|| format!("Failed to remove archive: {:?}", archive))?;
+                    }
+                }
+            }
+
+            FsAction::Compress {
+                source,
+                archive,
+                format,
+                remove_source,
+            } => {
+                compress_to_archive(source, archive, *format)?;
+                undo_log.push(UndoAction::CreatedFile(archive.clone()));
+
+                if *remove_source && let Ok(meta) = fs::symlink_metadata(source) {
+                    if trash_deletes {
+                        let trash_dest = move_to_trash(source)?;
+                        undo_log.push(UndoAction::Trashed {
+                            original_path: source.clone(),
+                            trash_path: trash_dest,
+                        });
+                    } else if meta.is_dir() {
+                        fs::remove_dir_all(source)
+                            .with_context(|| format!("Failed to remove source dir: {:?}", source))?;
+                    } else {
+                        fs::remove_file(source)
+                            .with_context(|| format!("Failed to remove source file: {:?}", source))?;
                     }
                 }
             }

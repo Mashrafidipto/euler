@@ -859,8 +859,8 @@ impl App {
             }
         }
 
-        // Reconcile: If a file, archive, or directory is being Moved, Renamed, or Extracted
-        // with source removal, cancel any Delete action for that same source path.
+        // Reconcile: If a file, archive, or directory is being Moved, Renamed, Extracted, or
+        // Compressed with source removal, cancel any Delete action for that same source path.
         let moved_from: HashSet<PathBuf> = combined_actions
             .iter()
             .filter_map(|a| match a {
@@ -870,6 +870,11 @@ impl App {
                     remove_source: true,
                     ..
                 } => Some(archive.clone()),
+                FsAction::Compress {
+                    source,
+                    remove_source: true,
+                    ..
+                } => Some(source.clone()),
                 _ => None,
             })
             .collect();
@@ -2681,6 +2686,80 @@ mod tests {
         // CreatedDir undo removes extracted dir cleanly.
         assert!(app.undo().unwrap());
         assert!(!src_dir.join("bundle").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compress_folder_by_rename_and_by_copy_across_dirs() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_compress_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let folder = temp_dir.join("my_folder");
+        let dst_dir = temp_dir.join("dst");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(folder.join("hello.txt"), "compressed payload").unwrap();
+
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        // 1. Copy (yy+p) my_folder into dst and rename to my_folder.zip -> keeps original folder
+        let folder_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "my_folder")
+            .unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: app.columns[0].lines[folder_pos].clone(),
+            is_cut: false,
+        }];
+        let dst_pos = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dst")
+            .unwrap();
+        app.columns[0].cursor_row = dst_pos;
+        app.ensure_child_preview();
+        app.active_col = 1;
+        app.paste_clipboard(true);
+        app.active_buffer_mut().lines[0].text = "my_folder.zip".to_string();
+
+        let plan1 = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan1).unwrap();
+        assert!(folder.exists(), "Original folder must stay after copy+compress");
+        assert!(dst_dir.join("my_folder.zip").exists());
+
+        // Extract dst/my_folder.zip back to dst/my_folder to verify valid archive contents
+        let out_check = temp_dir.join("check_zip");
+        crate::engine::archive::extract_archive(
+            &dst_dir.join("my_folder.zip"),
+            &out_check,
+            crate::engine::ArchiveFormat::Zip,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(out_check.join("my_folder/hello.txt")).unwrap(),
+            "compressed payload"
+        );
+
+        // 2. Rename my_folder -> my_folder.tar.gz in temp_dir -> compresses & removes original folder
+        app.active_col = 0;
+        let folder_pos2 = app.active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "my_folder")
+            .unwrap();
+        app.active_buffer_mut().lines[folder_pos2].text = "my_folder.tar.gz".to_string();
+
+        let plan2 = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan2).unwrap();
+        assert!(!folder.exists(), "Renamed folder should be removed after compress");
+        assert!(temp_dir.join("my_folder.tar.gz").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
