@@ -2,7 +2,7 @@
 
 use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
-use crate::engine::{compute_diff, execute_plan, FsAction, FsPlan, UndoAction};
+use crate::engine::{compute_diff, execute_plan, finalize_plan_actions, FsAction, FsPlan, UndoAction};
 use crate::input::Mode;
 use crate::ui::Terminal;
 use anyhow::Result;
@@ -403,8 +403,7 @@ impl App {
 
             // 'g' prefix chords
             KeyCode::Char('g') => {
-                if let Ok(Event::Key(next)) = event::read()
-                    && next.kind == KeyEventKind::Press {
+                if let Some(next) = Self::read_next_key_press() {
                         match next.code {
                             KeyCode::Char('g') => {
                                 self.active_buffer_mut().cursor_row = 0;
@@ -573,8 +572,7 @@ impl App {
 
             // Change operations: 'c' prefix
             KeyCode::Char('c') => {
-                if let Ok(Event::Key(next)) = event::read()
-                    && next.kind == KeyEventKind::Press {
+                if let Some(next) = Self::read_next_key_press() {
                         match next.code {
                             KeyCode::Char('w') => {
                                 self.push_undo_snapshot();
@@ -613,8 +611,8 @@ impl App {
 
             // Deletions: 'dd', 'D'
             KeyCode::Char('d') => {
-                if let Ok(Event::Key(next)) = event::read()
-                    && next.kind == KeyEventKind::Press && next.code == KeyCode::Char('d') {
+                if let Some(next) = Self::read_next_key_press()
+                    && next.code == KeyCode::Char('d') {
                         self.push_undo_snapshot();
                         if let Some(deleted) = self.active_buffer_mut().delete_line() {
                             self.clipboard = vec![ClipboardItem {
@@ -632,8 +630,8 @@ impl App {
 
             // Yank & Paste: 'yy', 'p', 'P'
             KeyCode::Char('y') => {
-                if let Ok(Event::Key(next)) = event::read()
-                    && next.kind == KeyEventKind::Press && next.code == KeyCode::Char('y')
+                if let Some(next) = Self::read_next_key_press()
+                    && next.code == KeyCode::Char('y')
                         && let Some(line) = self.active_buffer().current_line() {
                             self.clipboard = vec![ClipboardItem {
                                 line: line.clone(),
@@ -664,8 +662,7 @@ impl App {
                 self.redo()?;
             }
             KeyCode::Char('r') => {
-                if let Ok(Event::Key(next)) = event::read()
-                    && next.kind == KeyEventKind::Press
+                if let Some(next) = Self::read_next_key_press()
                         && let KeyCode::Char(ch) = next.code {
                             self.push_undo_snapshot();
                             self.active_buffer_mut().delete_char_under();
@@ -867,9 +864,7 @@ impl App {
             _ => true,
         });
 
-        Ok(FsPlan {
-            actions: combined_actions,
-        })
+        finalize_plan_actions(combined_actions)
     }
 
     /// Parse and execute colon commands (:w, :q, etc.).
@@ -1134,6 +1129,17 @@ impl App {
 
     // --- Helpers ---
 
+    /// Read the next `KeyEventKind::Press` event, ignoring resize or key release/repeat events.
+    fn read_next_key_press() -> Option<KeyEvent> {
+        loop {
+            match event::read() {
+                Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => return Some(k),
+                Ok(Event::Key(_)) | Ok(Event::Resize(_, _)) | Ok(Event::FocusGained) | Ok(Event::FocusLost) => continue,
+                _ => return None,
+            }
+        }
+    }
+
     /// Focus or load the child directory column on the right.
     fn enter_child_dir(&mut self, target_path: &Path) {
         let next_col = self.active_col + 1;
@@ -1319,7 +1325,7 @@ impl App {
         for item in &mut self.clipboard {
             item.line.entry_id = None;
             if let Some(ref src) = item.line.source_path
-                && !src.exists() {
+                && src.symlink_metadata().is_err() {
                     item.is_cut = false;
                     item.line.source_path = None;
                 }
@@ -1336,6 +1342,10 @@ impl App {
 
         self.push_undo_snapshot();
         let items = self.clipboard.clone();
+        let mut before_insert_idx = self
+            .active_buffer()
+            .cursor_row
+            .min(self.active_buffer().lines.len());
 
         for (idx, item) in items.iter().enumerate() {
             let mut pasted_line = item.line.clone();
@@ -1347,14 +1357,14 @@ impl App {
                     (self.active_buffer().cursor_row + 1).min(buf_len)
                 }
             } else {
-                self.active_buffer().cursor_row.min(buf_len)
+                before_insert_idx.min(buf_len)
             };
 
             if item.is_cut {
                 let source_exists = pasted_line
                     .source_path
                     .as_ref()
-                    .map(|p| p.exists())
+                    .map(|p| p.symlink_metadata().is_ok())
                     .unwrap_or(false);
 
                 if !source_exists {
@@ -1407,6 +1417,8 @@ impl App {
             self.active_buffer_mut().lines.insert(insert_idx, pasted_line);
             if after {
                 self.active_buffer_mut().cursor_row = insert_idx;
+            } else {
+                before_insert_idx = insert_idx + 1;
             }
 
             // Consume cut flag so pasting a second time doesn't issue duplicate moves
@@ -2026,16 +2038,20 @@ mod tests {
         fs::write(temp_dir.join("test.txt"), "hello").unwrap();
 
         // 1. Test missing opener binary reports immediate Error
-        let mut config = Config::default();
-        config.opener = "nonexistent_opener_bin_xyz".to_string();
+        let config = Config {
+            opener: "nonexistent_opener_bin_xyz".to_string(),
+            ..Default::default()
+        };
         let mut app = App::new(&temp_dir, config).unwrap();
         app.open_with_system_opener().unwrap();
         let msg = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
         assert!(msg.starts_with("Error:"), "Expected Error status, got: {}", msg);
 
         // 2. Test opener exiting non-zero reports Error via background channel
-        let mut config2 = Config::default();
-        config2.opener = "false".to_string();
+        let config2 = Config {
+            opener: "false".to_string(),
+            ..Default::default()
+        };
         let mut app2 = App::new(&temp_dir, config2).unwrap();
         app2.open_with_system_opener().unwrap();
         let err = app2
@@ -2260,6 +2276,96 @@ mod tests {
         let plan = app.collect_all_diffs().unwrap();
         app.apply_plan(plan).unwrap();
         assert!(fs::symlink_metadata(temp_dir.join("broken_link.md")).is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_paste_before_preserves_order_and_blank_line_not_dirty() {
+        let temp_dir = std::env::temp_dir().join(format!("euler_paste_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("a.txt"), "a").unwrap();
+        fs::write(temp_dir.join("b.txt"), "b").unwrap();
+        fs::write(temp_dir.join("c.txt"), "c").unwrap();
+
+        let config = Config::default();
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        // Blank line alone must not make buffer dirty (consistent with compute_diff)
+        assert!(!app.active_buffer().is_dirty());
+        app.active_buffer_mut().insert_line_below();
+        assert!(!app.active_buffer().is_dirty());
+        let _ = app.active_buffer_mut().delete_line();
+
+        // Yank [a.txt, b.txt] and paste above c.txt with 'P' (after = false)
+        app.clipboard = vec![
+            ClipboardItem {
+                line: app.active_buffer().lines[0].clone(),
+                is_cut: false,
+            },
+            ClipboardItem {
+                line: app.active_buffer().lines[1].clone(),
+                is_cut: false,
+            },
+        ];
+        app.active_buffer_mut().cursor_row = 2; // c.txt
+        app.paste_clipboard(false);
+
+        let names: Vec<&str> = app
+            .active_buffer()
+            .lines
+            .iter()
+            .map(|l| l.clean_name())
+            .collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "a.txt", "b.txt", "c.txt"]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_move_child_out_and_delete_parent_dir_in_same_commit() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_move_del_parent_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let dir_a = temp_dir.join("dir_a");
+        let dir_b = temp_dir.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("keep_me.txt"), "precious").unwrap();
+
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
+
+        // Open dir_a in col 1 (dir_a is row 0 in col 0)
+        app.columns[0].cursor_row = 0;
+        app.ensure_child_preview();
+        assert_eq!(app.columns.len(), 2);
+
+        // Cut keep_me.txt from col 1 (dir_a)
+        app.active_col = 1;
+        let cut = app.active_buffer_mut().delete_line().unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: cut,
+            is_cut: true,
+        }];
+
+        // Delete dir_a from col 0 AND paste keep_me.txt into col 0 (temp_dir)
+        app.active_col = 0;
+        let _ = app.active_buffer_mut().delete_line(); // deletes dir_a
+        app.paste_clipboard(true);
+
+        let plan = app.collect_all_diffs().unwrap();
+        app.apply_plan(plan).unwrap();
+
+        assert!(!dir_a.exists(), "dir_a should be deleted");
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("keep_me.txt")).unwrap(),
+            "precious"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

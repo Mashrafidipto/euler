@@ -142,14 +142,20 @@ impl DirectoryBuffer {
     }
 
     /// Check if the buffer has any uncommitted changes compared to the baseline.
+    /// Blank lines are ignored to stay consistent with `compute_diff`.
     pub fn is_dirty(&self) -> bool {
-        // If line count differs, it's dirty
-        if self.lines.len() != self.baseline.len() {
+        let non_empty: Vec<&BufferLine> = self
+            .lines
+            .iter()
+            .filter(|l| !l.clean_name().is_empty())
+            .collect();
+
+        if non_empty.len() != self.baseline.len() {
             return true;
         }
 
         // Check if any line was added, moved from elsewhere, or modified
-        for line in &self.lines {
+        for line in non_empty {
             if let Some(ref src) = line.source_path {
                 let expected = self.current_dir.join(line.clean_name());
                 if src != &expected {

@@ -4,3 +4,5 @@
 *.swo
 .DS_Store
 /test_dir/
+/fixes.md
+

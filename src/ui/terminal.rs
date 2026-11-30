@@ -640,11 +640,14 @@ impl Terminal {
     ) -> Result<()> {
         let box_w = (width.saturating_sub(10)).min(90) as usize;
         let box_h = (height.saturating_sub(6)).min(24) as usize;
+        if box_w < 12 || box_h < 5 {
+            return Ok(());
+        }
 
         let start_x = (width as usize).saturating_sub(box_w) / 2;
         let start_y = (height as usize).saturating_sub(box_h) / 2;
 
-        let title = " Confirm Filesystem Changes Across Directories (:w) ";
+        let title = safe_truncate(" Confirm Filesystem Changes Across Directories (:w) ", box_w - 2);
 
         // Top Border
         queue!(
@@ -704,17 +707,17 @@ impl Terminal {
 
         queue!(
             self.stdout,
-            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
             SetForegroundColor(self.theme.border_color),
             Print("├"),
             Print("─".repeat(box_w - 2)),
             Print("┤")
         )?;
 
-        let footer_text = " [y / Enter] Apply all changes     [n / Esc] Cancel ";
+        let footer_text = safe_truncate(" [y / Enter] Apply all changes     [n / Esc] Cancel ", box_w - 2);
         queue!(
             self.stdout,
-            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
             SetForegroundColor(self.theme.border_color),
             Print("│"),
             SetForegroundColor(Color::White),
@@ -725,7 +728,7 @@ impl Terminal {
 
         queue!(
             self.stdout,
-            MoveTo(start_x as u16, (start_y + box_h) as u16),
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
             SetForegroundColor(self.theme.border_color),
             Print("└"),
             Print("─".repeat(box_w - 2)),
@@ -740,10 +743,13 @@ impl Terminal {
     fn draw_help_modal(&mut self, _scroll: usize, width: u16, height: u16) -> Result<()> {
         let box_w = 70.min(width as usize);
         let box_h = 18.min(height as usize);
+        if box_w < 6 || box_h < 4 {
+            return Ok(());
+        }
         let start_x = (width as usize).saturating_sub(box_w) / 2;
         let start_y = (height as usize).saturating_sub(box_h) / 2;
 
-        let title = " Euler Keybinding Cheatsheet ";
+        let title = safe_truncate(" Euler Keybinding Cheatsheet ", box_w - 2);
         let lines = [
             "  h               Move to parent directory column (left)",
             "  l               Enter directory / open file in $EDITOR",
@@ -783,18 +789,19 @@ impl Terminal {
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
                 SetForegroundColor(Color::White),
-                Print(format!("{:<width$}", line, width = box_w - 2)),
+                Print(safe_pad_truncate(line, box_w - 2)),
                 SetForegroundColor(self.theme.border_color),
                 Print("│")
             )?;
         }
 
+        let footer = safe_truncate(" Press Esc or q to close ", box_w - 2);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
             SetForegroundColor(self.theme.border_color),
             Print("└"),
-            Print(format!("{:─^width$}", " Press Esc or q to close ", width = box_w - 2)),
+            Print(format!("{:─^width$}", footer, width = box_w - 2)),
             Print("┘"),
             ResetColor
         )?;

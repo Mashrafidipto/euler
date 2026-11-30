@@ -32,27 +32,8 @@ pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction
             }
 
             FsAction::Rename { from, to } | FsAction::Move { from, to } => {
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("Failed to create parent dirs for: {:?}", to))?;
-                }
-                if let Err(e) = fs::rename(from, to) {
-                    // Fallback for cross-device moves (EXDEV = 18 on Unix)
-                    if e.raw_os_error() == Some(18) {
-                        if from.is_dir() {
-                            copy_dir_recursive(from, to)?;
-                            fs::remove_dir_all(from)
-                                .with_context(|| format!("Failed to remove source dir after cross-device move: {:?}", from))?;
-                        } else {
-                            fs::copy(from, to)
-                                .with_context(|| format!("Failed to copy file across devices: {:?} to {:?}", from, to))?;
-                            fs::remove_file(from)
-                                .with_context(|| format!("Failed to remove source file after cross-device move: {:?}", from))?;
-                        }
-                    } else {
-                        return Err(e).with_context(|| format!("Failed to rename {:?} to {:?}", from, to));
-                    }
-                }
+                move_path_safe(from, to)
+                    .with_context(|| format!("Failed to move {:?} to {:?}", from, to))?;
                 undo_log.push(UndoAction::Renamed {
                     from: from.clone(),
                     to: to.clone(),
@@ -98,33 +79,19 @@ fn move_to_trash(target: &Path) -> Result<PathBuf> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "unnamed".to_string());
 
-    // Avoid trash collisions with unique timestamp suffix if needed
+    // Avoid trash collisions (using symlink_metadata so broken symlinks are not overwritten)
     let mut dest_file = files_dir.join(&file_name);
     let mut base_name = file_name.clone();
     let mut counter = 1;
-    while dest_file.exists() {
+    while dest_file.symlink_metadata().is_ok() {
         base_name = format!("{}.{}", file_name, counter);
         dest_file = files_dir.join(&base_name);
         counter += 1;
     }
 
     // Move to trash/files (with cross-device EXDEV fallback)
-    if let Err(e) = fs::rename(target, &dest_file) {
-        if e.raw_os_error() == Some(18) {
-            if target.is_dir() {
-                copy_dir_recursive(target, &dest_file)?;
-                fs::remove_dir_all(target)
-                    .with_context(|| format!("Failed to remove source dir after trash move: {:?}", target))?;
-            } else {
-                fs::copy(target, &dest_file)
-                    .with_context(|| format!("Failed to copy file to trash: {:?}", target))?;
-                fs::remove_file(target)
-                    .with_context(|| format!("Failed to remove source file after trash move: {:?}", target))?;
-            }
-        } else {
-            return Err(e).with_context(|| format!("Failed to move {:?} to trash", target));
-        }
-    }
+    move_path_safe(target, &dest_file)
+        .with_context(|| format!("Failed to move {:?} to trash", target))?;
 
     // Write .trashinfo file
     let info_file = info_dir.join(format!("{}.trashinfo", base_name));
@@ -153,14 +120,48 @@ fn get_trash_dir() -> Result<PathBuf> {
     Ok(PathBuf::from("/tmp/Trash"))
 }
 
-/// Recursively copy a directory tree (used as fallback for cross-device moves).
+/// Move a file, symlink, or directory across paths, falling back to copy+remove on EXDEV (errno 18).
+pub(crate) fn move_path_safe(from: &Path, to: &Path) -> Result<()> {
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent dirs for: {:?}", to))?;
+    }
+    if let Err(e) = fs::rename(from, to) {
+        if e.raw_os_error() == Some(18) {
+            let sym_meta = fs::symlink_metadata(from)?;
+            if sym_meta.file_type().is_symlink() {
+                let target = fs::read_link(from)?;
+                std::os::unix::fs::symlink(&target, to)?;
+                fs::remove_file(from)?;
+            } else if sym_meta.is_dir() {
+                copy_dir_recursive(from, to)?;
+                fs::remove_dir_all(from)
+                    .with_context(|| format!("Failed to remove source dir after cross-device move: {:?}", from))?;
+            } else {
+                fs::copy(from, to)
+                    .with_context(|| format!("Failed to copy file across devices: {:?} to {:?}", from, to))?;
+                fs::remove_file(from)
+                    .with_context(|| format!("Failed to remove source file after cross-device move: {:?}", from))?;
+            }
+        } else {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+/// Recursively copy a directory tree preserving symlinks (used as fallback for cross-device moves).
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let entry_path = entry.path();
         let dest_path = dst.join(entry.file_name());
-        if entry_path.is_dir() {
+        let sym_meta = fs::symlink_metadata(&entry_path)?;
+        if sym_meta.file_type().is_symlink() {
+            let target = fs::read_link(&entry_path)?;
+            std::os::unix::fs::symlink(&target, &dest_path)?;
+        } else if sym_meta.is_dir() {
             copy_dir_recursive(&entry_path, &dest_path)?;
         } else {
             fs::copy(&entry_path, &dest_path)?;

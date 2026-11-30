@@ -1,120 +1,223 @@
-//! Unit tests for Euler diff and reconciliation engine.
+//! Integration tests for Euler diff, cycle resolution, and execution engine.
 
+use euler::buffer::{BufferLine, EntryId, FileType, ItemMeta};
+use euler::engine::{compute_diff, execute_plan, FsAction};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::PathBuf;
 
-// Mock structures to test diff algorithm independently
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct EntryId(usize);
-
-#[derive(Debug, Clone)]
-struct MockLine {
-    entry_id: Option<EntryId>,
-    text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MockAction {
-    CreateFile(PathBuf),
-    CreateDir(PathBuf),
-    Rename { from: PathBuf, to: PathBuf },
-    Delete(PathBuf),
-}
-
-fn compute_mock_diff(
-    current_dir: &Path,
-    baseline: &BTreeMap<EntryId, String>,
-    lines: &[MockLine],
-) -> Vec<MockAction> {
-    let mut actions = Vec::new();
-    let active_ids: std::collections::HashSet<EntryId> = lines.iter().filter_map(|l| l.entry_id).collect();
-
-    // 1. Deletions
-    for (id, name) in baseline {
-        if !active_ids.contains(id) {
-            actions.push(MockAction::Delete(current_dir.join(name)));
-        }
+fn dummy_meta(file_type: FileType) -> ItemMeta {
+    ItemMeta {
+        file_type,
+        size: 0,
+        permissions: 0o644,
+        modified: None,
+        symlink_target: None,
     }
-
-    // 2. Creates and Renames
-    for line in lines {
-        let text = line.text.trim_end_matches('/');
-        if text.is_empty() {
-            continue;
-        }
-
-        match line.entry_id {
-            None => {
-                if line.text.ends_with('/') {
-                    actions.push(MockAction::CreateDir(current_dir.join(text)));
-                } else {
-                    actions.push(MockAction::CreateFile(current_dir.join(text)));
-                }
-            }
-            Some(id) => {
-                if let Some(orig) = baseline.get(&id) {
-                    if text != orig {
-                        actions.push(MockAction::Rename {
-                            from: current_dir.join(orig),
-                            to: current_dir.join(text),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    actions
 }
 
 #[test]
 fn test_detects_creation() {
-    let dir = PathBuf::from("/test");
+    let dir = PathBuf::from("/tmp/euler_diff_create_nonexistent");
     let baseline = BTreeMap::new();
-    let lines = vec![
-        MockLine { entry_id: None, text: "new_file.txt".to_string() },
-        MockLine { entry_id: None, text: "new_dir/".to_string() },
-    ];
+    let mut dir_line = BufferLine::new_empty();
+    dir_line.text = "new_dir/".to_string();
+    let mut file_line = BufferLine::new_empty();
+    file_line.text = "new_file.txt".to_string();
 
-    let actions = compute_mock_diff(&dir, &baseline, &lines);
-    assert_eq!(actions.len(), 2);
-    assert!(actions.contains(&MockAction::CreateFile(dir.join("new_file.txt"))));
-    assert!(actions.contains(&MockAction::CreateDir(dir.join("new_dir"))));
+    let plan = compute_diff(&dir, &baseline, &[file_line, dir_line]).unwrap();
+    assert_eq!(plan.actions.len(), 2);
+    assert!(plan.actions.contains(&FsAction::CreateFile {
+        path: dir.join("new_file.txt")
+    }));
+    assert!(plan.actions.contains(&FsAction::CreateDir {
+        path: dir.join("new_dir")
+    }));
 }
 
 #[test]
 fn test_detects_deletion() {
-    let dir = PathBuf::from("/test");
+    let dir = PathBuf::from("/tmp/euler_diff_delete_nonexistent");
     let mut baseline = BTreeMap::new();
-    baseline.insert(EntryId(1), "keep.txt".to_string());
-    baseline.insert(EntryId(2), "remove.txt".to_string());
+    baseline.insert(EntryId(1), ("keep.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(2), ("remove.txt".to_string(), dummy_meta(FileType::File)));
 
-    let lines = vec![
-        MockLine { entry_id: Some(EntryId(1)), text: "keep.txt".to_string() },
-    ];
+    let lines = vec![BufferLine::from_disk(
+        EntryId(1),
+        "keep.txt".to_string(),
+        dir.join("keep.txt"),
+        dummy_meta(FileType::File),
+    )];
 
-    let actions = compute_mock_diff(&dir, &baseline, &lines);
-    assert_eq!(actions.len(), 1);
-    assert_eq!(actions[0], MockAction::Delete(dir.join("remove.txt")));
+    let plan = compute_diff(&dir, &baseline, &lines).unwrap();
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(
+        plan.actions[0],
+        FsAction::Delete {
+            path: dir.join("remove.txt"),
+            is_dir: false
+        }
+    );
 }
 
 #[test]
 fn test_detects_rename() {
-    let dir = PathBuf::from("/test");
+    let dir = PathBuf::from("/tmp/euler_diff_rename_nonexistent");
     let mut baseline = BTreeMap::new();
-    baseline.insert(EntryId(1), "old_name.rs".to_string());
+    baseline.insert(
+        EntryId(1),
+        ("old_name.rs".to_string(), dummy_meta(FileType::File)),
+    );
 
-    let lines = vec![
-        MockLine { entry_id: Some(EntryId(1)), text: "new_name.rs".to_string() },
-    ];
+    let lines = vec![BufferLine::from_disk(
+        EntryId(1),
+        "new_name.rs".to_string(),
+        dir.join("old_name.rs"),
+        dummy_meta(FileType::File),
+    )];
 
-    let actions = compute_mock_diff(&dir, &baseline, &lines);
-    assert_eq!(actions.len(), 1);
+    let plan = compute_diff(&dir, &baseline, &lines).unwrap();
+    assert_eq!(plan.actions.len(), 1);
     assert_eq!(
-        actions[0],
-        MockAction::Rename {
+        plan.actions[0],
+        FsAction::Rename {
             from: dir.join("old_name.rs"),
             to: dir.join("new_name.rs"),
         }
     );
+}
+
+#[test]
+fn test_cyclic_two_way_rename_and_unrelated_rename_preserve_all_files() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_cycle2_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    fs::write(temp_dir.join("a.txt"), "content_A").unwrap();
+    fs::write(temp_dir.join("b.txt"), "content_B").unwrap();
+    fs::write(temp_dir.join("c.txt"), "content_C").unwrap();
+
+    let mut baseline = BTreeMap::new();
+    baseline.insert(EntryId(1), ("a.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(2), ("b.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(3), ("c.txt".to_string(), dummy_meta(FileType::File)));
+
+    // Swap a.txt <-> b.txt AND rename c.txt -> d.txt in the same batch
+    let lines = vec![
+        BufferLine::from_disk(
+            EntryId(1),
+            "b.txt".to_string(),
+            temp_dir.join("a.txt"),
+            dummy_meta(FileType::File),
+        ),
+        BufferLine::from_disk(
+            EntryId(2),
+            "a.txt".to_string(),
+            temp_dir.join("b.txt"),
+            dummy_meta(FileType::File),
+        ),
+        BufferLine::from_disk(
+            EntryId(3),
+            "d.txt".to_string(),
+            temp_dir.join("c.txt"),
+            dummy_meta(FileType::File),
+        ),
+    ];
+
+    let plan = compute_diff(&temp_dir, &baseline, &lines).unwrap();
+    let undo_actions = execute_plan(&plan, false).unwrap();
+
+    assert_eq!(fs::read_to_string(temp_dir.join("a.txt")).unwrap(), "content_B");
+    assert_eq!(fs::read_to_string(temp_dir.join("b.txt")).unwrap(), "content_A");
+    assert!(!temp_dir.join("c.txt").exists());
+    assert_eq!(fs::read_to_string(temp_dir.join("d.txt")).unwrap(), "content_C");
+
+    // Reverting undo actions in reverse order restores original state cleanly
+    for action in undo_actions.iter().rev() {
+        action.revert().unwrap();
+    }
+    assert_eq!(fs::read_to_string(temp_dir.join("a.txt")).unwrap(), "content_A");
+    assert_eq!(fs::read_to_string(temp_dir.join("b.txt")).unwrap(), "content_B");
+    assert_eq!(fs::read_to_string(temp_dir.join("c.txt")).unwrap(), "content_C");
+    assert!(!temp_dir.join("d.txt").exists());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_cyclic_three_way_and_chain_rename_preserve_all_files() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_cycle3_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    fs::write(temp_dir.join("1.txt"), "one").unwrap();
+    fs::write(temp_dir.join("2.txt"), "two").unwrap();
+    fs::write(temp_dir.join("3.txt"), "three").unwrap();
+    fs::write(temp_dir.join("p.txt"), "p_val").unwrap();
+    fs::write(temp_dir.join("q.txt"), "q_val").unwrap();
+
+    let mut baseline = BTreeMap::new();
+    baseline.insert(EntryId(1), ("1.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(2), ("2.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(3), ("3.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(4), ("p.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(5), ("q.txt".to_string(), dummy_meta(FileType::File)));
+
+    // 3-way cycle: 1->2, 2->3, 3->1, plus non-cyclic chain: p->q, q->r
+    let lines = vec![
+        BufferLine::from_disk(EntryId(1), "2.txt".to_string(), temp_dir.join("1.txt"), dummy_meta(FileType::File)),
+        BufferLine::from_disk(EntryId(2), "3.txt".to_string(), temp_dir.join("2.txt"), dummy_meta(FileType::File)),
+        BufferLine::from_disk(EntryId(3), "1.txt".to_string(), temp_dir.join("3.txt"), dummy_meta(FileType::File)),
+        BufferLine::from_disk(EntryId(4), "q.txt".to_string(), temp_dir.join("p.txt"), dummy_meta(FileType::File)),
+        BufferLine::from_disk(EntryId(5), "r.txt".to_string(), temp_dir.join("q.txt"), dummy_meta(FileType::File)),
+    ];
+
+    let plan = compute_diff(&temp_dir, &baseline, &lines).unwrap();
+    execute_plan(&plan, false).unwrap();
+
+    assert_eq!(fs::read_to_string(temp_dir.join("2.txt")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(temp_dir.join("3.txt")).unwrap(), "two");
+    assert_eq!(fs::read_to_string(temp_dir.join("1.txt")).unwrap(), "three");
+    assert!(!temp_dir.join("p.txt").exists());
+    assert_eq!(fs::read_to_string(temp_dir.join("q.txt")).unwrap(), "p_val");
+    assert_eq!(fs::read_to_string(temp_dir.join("r.txt")).unwrap(), "q_val");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_duplicate_destination_and_broken_symlink_collision_rejected() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_collision_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    fs::write(temp_dir.join("a.txt"), "a").unwrap();
+    fs::write(temp_dir.join("b.txt"), "b").unwrap();
+
+    let mut baseline = BTreeMap::new();
+    baseline.insert(EntryId(1), ("a.txt".to_string(), dummy_meta(FileType::File)));
+    baseline.insert(EntryId(2), ("b.txt".to_string(), dummy_meta(FileType::File)));
+
+    // 1. Two entries renamed to the same target must fail
+    let dup_lines = vec![
+        BufferLine::from_disk(EntryId(1), "same.txt".to_string(), temp_dir.join("a.txt"), dummy_meta(FileType::File)),
+        BufferLine::from_disk(EntryId(2), "same.txt".to_string(), temp_dir.join("b.txt"), dummy_meta(FileType::File)),
+    ];
+    assert!(compute_diff(&temp_dir, &baseline, &dup_lines).is_err());
+
+    // 2. Creating a file over an existing broken symlink must fail collision check
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing.txt", temp_dir.join("broken_link")).unwrap();
+        let mut new_line = BufferLine::new_empty();
+        new_line.text = "broken_link".to_string();
+        let lines_with_new = vec![
+            BufferLine::from_disk(EntryId(1), "a.txt".to_string(), temp_dir.join("a.txt"), dummy_meta(FileType::File)),
+            BufferLine::from_disk(EntryId(2), "b.txt".to_string(), temp_dir.join("b.txt"), dummy_meta(FileType::File)),
+            new_line,
+        ];
+        assert!(compute_diff(&temp_dir, &baseline, &lines_with_new).is_err());
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

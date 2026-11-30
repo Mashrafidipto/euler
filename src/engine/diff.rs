@@ -2,7 +2,7 @@
 
 use crate::buffer::{BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A single proposed filesystem change.
@@ -135,7 +135,8 @@ pub fn compute_diff(
         }
     }
 
-    // 3. Collision Checks: Verify no target conflicts with existing files not being vacated
+    // 3. Duplicate destination & existing-target collision checks
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     let vacated_paths: HashSet<PathBuf> = actions
         .iter()
         .filter_map(|a| match a {
@@ -159,7 +160,14 @@ pub fn compute_diff(
             _ => continue,
         };
 
-        if target.exists() && !vacated_paths.contains(target) {
+        if !seen_targets.insert(target.clone()) {
+            bail!(
+                "Collision detected: Multiple entries target the same destination: {:?}",
+                target
+            );
+        }
+
+        if target.symlink_metadata().is_ok() && !vacated_paths.contains(target) {
             bail!(
                 "Collision detected: Destination already exists: {:?}",
                 target
@@ -167,85 +175,206 @@ pub fn compute_diff(
         }
     }
 
-    // 4. Cycle Detection in Renames (e.g. A -> B and B -> A)
+    // 4. Cycle & chain ordering in Renames (e.g. A <-> B, A -> B -> C)
     let ordered_renames = resolve_rename_cycles(renames)?;
 
-    // 5. Build final ordered action list:
-    // Order: Dirs to create -> Staged/ordered renames -> Moves -> Creates -> Deletions
-    let (create_dirs, create_files): (Vec<_>, Vec<_>) = creates
-        .into_iter()
-        .partition(|a| matches!(a, FsAction::CreateDir { .. }));
+    // 5. Build final ordered action list using shared plan ordering
+    let mut combined = actions;
+    combined.extend(creates);
+    combined.extend(ordered_renames);
+    combined.extend(moves);
 
-    actions.extend(create_dirs);
-    actions.extend(ordered_renames);
-    actions.extend(moves);
-    actions.extend(create_files);
-
-    Ok(FsPlan { actions })
+    finalize_plan_actions(combined)
 }
 
-/// Break rename cycles (such as A -> B and B -> A) using intermediate temporary filenames.
+/// Reconcile cross-column/combined actions: validate no duplicate destinations and
+/// order deletions vs moves/creates safely.
+pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
+    let mut deletes = Vec::new();
+    let mut create_dirs = Vec::new();
+    let mut renames = Vec::new();
+    let mut moves = Vec::new();
+    let mut create_files = Vec::new();
+
+    for action in actions {
+        match action {
+            FsAction::Delete { .. } => deletes.push(action),
+            FsAction::CreateDir { .. } => create_dirs.push(action),
+            FsAction::Rename { .. } => renames.push(action),
+            FsAction::Move { .. } => moves.push(action),
+            FsAction::CreateFile { .. } => create_files.push(action),
+        }
+    }
+
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
+    for action in create_dirs
+        .iter()
+        .chain(renames.iter())
+        .chain(moves.iter())
+        .chain(create_files.iter())
+    {
+        let target = match action {
+            FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
+            FsAction::Rename { to, .. } | FsAction::Move { to, .. } => to,
+            _ => continue,
+        };
+
+        if !seen_targets.insert(target.clone()) {
+            bail!(
+                "Collision detected: Multiple entries target the same destination: {:?}",
+                target
+            );
+        }
+    }
+
+    // Any Delete that is an ancestor of a Move/Rename `from` path must execute AFTER
+    // the move/rename vacates it; all other Deletes execute first to vacate targets.
+    let mut move_sources: Vec<PathBuf> = Vec::new();
+    for action in renames.iter().chain(moves.iter()) {
+        if let FsAction::Rename { from, .. } | FsAction::Move { from, .. } = action {
+            move_sources.push(from.clone());
+        }
+    }
+
+    let (post_deletes, pre_deletes): (Vec<_>, Vec<_>) = deletes.into_iter().partition(|a| {
+        if let FsAction::Delete { path, .. } = a {
+            move_sources.iter().any(|src| src.starts_with(path))
+        } else {
+            false
+        }
+    });
+
+    // Creates targeting a path freed by a post_delete must run after post_deletes
+    let post_delete_paths: HashSet<PathBuf> = post_deletes
+        .iter()
+        .filter_map(|a| match a {
+            FsAction::Delete { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let (deferred_dirs, immediate_dirs): (Vec<_>, Vec<_>) = create_dirs.into_iter().partition(|a| {
+        if let FsAction::CreateDir { path } = a {
+            post_delete_paths.iter().any(|del| path.starts_with(del))
+        } else {
+            false
+        }
+    });
+
+    let mut ordered = Vec::new();
+    ordered.extend(pre_deletes);
+    ordered.extend(immediate_dirs);
+    ordered.extend(renames);
+    ordered.extend(moves);
+    ordered.extend(post_deletes);
+    ordered.extend(deferred_dirs);
+    ordered.extend(create_files);
+
+    Ok(FsPlan { actions: ordered })
+}
+
+/// Order non-cyclic rename chains in reverse dependency order and break rename cycles
+/// (such as A -> B and B -> A) using unique temporary filenames.
 fn resolve_rename_cycles(renames: Vec<FsAction>) -> Result<Vec<FsAction>> {
     let mut result = Vec::new();
     let mut rename_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut in_degree: HashMap<PathBuf, usize> = HashMap::new();
 
     for r in &renames {
         if let FsAction::Rename { from, to } = r {
             rename_map.insert(from.clone(), to.clone());
+            in_degree.entry(from.clone()).or_insert(0);
+            *in_degree.entry(to.clone()).or_insert(0) += 1;
         }
     }
 
     let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut staged_swaps: Vec<FsAction> = Vec::new();
 
-    for (from, to) in &rename_map {
-        if visited.contains(from) {
+    // 1. Process non-cyclic chains starting from nodes with in-degree 0 in reverse order
+    let starts: Vec<PathBuf> = rename_map
+        .keys()
+        .filter(|k| in_degree.get(*k).copied().unwrap_or(0) == 0)
+        .cloned()
+        .collect();
+
+    for start in starts {
+        let mut chain_edges = Vec::new();
+        let mut curr = start;
+        while !visited.contains(&curr) {
+            let Some(next) = rename_map.get(&curr).cloned() else {
+                break;
+            };
+            visited.insert(curr.clone());
+            chain_edges.push(FsAction::Rename {
+                from: curr,
+                to: next.clone(),
+            });
+            curr = next;
+        }
+        result.extend(chain_edges.into_iter().rev());
+    }
+
+    // 2. Process remaining nodes (pure cycles) using a temporary staging path
+    let remaining: Vec<PathBuf> = rename_map.keys().cloned().collect();
+    for start in remaining {
+        if visited.contains(&start) {
             continue;
         }
 
-        // Trace chain
         let mut chain = Vec::new();
-        let mut curr = from.clone();
-
-        while let Some(next) = rename_map.get(&curr) {
-            chain.push(curr.clone());
+        let mut curr = start.clone();
+        while !visited.contains(&curr) {
+            let Some(next) = rename_map.get(&curr).cloned() else {
+                break;
+            };
             visited.insert(curr.clone());
-            if next == from {
-                // Cycle detected! E.g. A -> B -> A
-                let temp_name = format!("{}.__euler_swap_tmp__", from.display());
-                let temp_path = PathBuf::from(temp_name);
+            chain.push(curr);
+            curr = next;
+        }
 
-                staged_swaps.push(FsAction::Rename {
-                    from: from.clone(),
-                    to: temp_path.clone(),
+        if chain.len() >= 2 && curr == start {
+            let mut temp_path =
+                PathBuf::from(format!("{}.__euler_swap_tmp__", chain[0].display()));
+            let mut counter = 1usize;
+            while temp_path.symlink_metadata().is_ok() {
+                temp_path = PathBuf::from(format!(
+                    "{}.__euler_swap_tmp_{}",
+                    chain[0].display(),
+                    counter
+                ));
+                counter += 1;
+            }
+
+            // Stage chain[0] -> tmp, shift chain[len-1] -> chain[0], ..., chain[1] -> chain[2],
+            // then tmp -> chain[1].
+            result.push(FsAction::Rename {
+                from: chain[0].clone(),
+                to: temp_path.clone(),
+            });
+
+            for i in (1..chain.len()).rev() {
+                let next_idx = (i + 1) % chain.len();
+                result.push(FsAction::Rename {
+                    from: chain[i].clone(),
+                    to: chain[next_idx].clone(),
                 });
+            }
 
-                // Intermediate renames
-                for pair in chain.windows(2).rev() {
-                    staged_swaps.push(FsAction::Rename {
-                        from: pair[0].clone(),
-                        to: pair[1].clone(),
+            result.push(FsAction::Rename {
+                from: temp_path,
+                to: chain[1].clone(),
+            });
+        } else {
+            // Fallback for any degenerate non-cycle edge
+            for i in (0..chain.len()).rev() {
+                if let Some(to) = rename_map.get(&chain[i]) {
+                    result.push(FsAction::Rename {
+                        from: chain[i].clone(),
+                        to: to.clone(),
                     });
                 }
-
-                // Final swap step
-                staged_swaps.push(FsAction::Rename {
-                    from: temp_path,
-                    to: to.clone(),
-                });
-                break;
             }
-            if visited.contains(next) {
-                break;
-            }
-            curr = next.clone();
         }
-    }
-
-    if !staged_swaps.is_empty() {
-        result.extend(staged_swaps);
-    } else {
-        result.extend(renames);
     }
 
     Ok(result)
