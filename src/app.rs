@@ -2772,6 +2772,26 @@ mod tests {
         assert!(!folder.exists(), "Renamed folder should be removed after compress");
         assert!(temp_dir.join("my_folder.tar.gz").exists());
 
+        // 3. Rename dst/my_folder.zip -> folder_2 (without trailing '/') extracts into folder_2/
+        app.active_col = 0;
+        let dst_pos2 = app.columns[0]
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dst")
+            .unwrap();
+        app.columns[0].cursor_row = dst_pos2;
+        app.ensure_child_preview();
+        app.active_col = 1;
+        app.active_buffer_mut().lines[0].text = "folder_2".to_string();
+        let plan3 = app.collect_all_diffs().unwrap();
+        assert!(matches!(plan3.actions[0], FsAction::Extract { .. }));
+        app.apply_plan(plan3).unwrap();
+        assert!(dst_dir.join("folder_2").is_dir());
+        assert_eq!(
+            fs::read_to_string(dst_dir.join("folder_2/my_folder/hello.txt")).unwrap(),
+            "compressed payload"
+        );
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }

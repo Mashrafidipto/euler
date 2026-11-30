@@ -18,7 +18,7 @@ Each `BufferLine` ([src/buffer/line.rs](../src/buffer/line.rs)) carries:
 ## Archive Extraction & Compression (`src/engine/archive.rs`)
 
 - **Formats:** `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.7z`, `.rar` (extract via `unrar`/`7z`; compress via `rar`), and single-file `.gz`/`.xz`/`.zst`.
-- **Extract (`FsAction::Extract`):** Renaming or copying/cutting an archive while removing its extension (e.g., `foo.zip` → `foo` or `foo/`) or giving a directory name ending in `/` (`unpacked/`) extracts into that directory. Encrypted archives automatically suspend the TUI so the tool prompts interactively for the password; missing CLI tools report an explicit error.
+- **Extract (`FsAction::Extract`):** Renaming or copying/cutting an archive while removing its extension (e.g., `foo.zip` → `foo` or `foo/`), renaming to an extensionless name (`folder.zip` → `folder_2`), or giving a directory name ending in `/` (`unpacked/`) extracts into that directory. Encrypted archives automatically suspend the TUI so the tool prompts interactively for the password; missing CLI tools report an explicit error.
 - **Compress (`FsAction::Compress`):** Renaming or copying/cutting a folder (or non-archive file) to end with an archive extension (e.g., `folder` → `folder.zip` or `folder.tar.gz`) creates that archive.
 - **Source retention:** `yy` + `p` keeps the source item (`remove_source: false`); in-place renames or `dd` + `p` remove/trash the source after the archive operation succeeds (`remove_source: true`).
 

@@ -58,8 +58,9 @@ pub fn strip_archive_extension(name: &str) -> Option<(&str, ArchiveFormat)> {
 
 /// Check if an archive extraction should be triggered for `(from, to, raw_text)`.
 /// Triggers when `from` is an existing non-dir archive and either:
-/// - `to` matches the archive name with its extension stripped, or
-/// - `raw_text` explicitly ends with `/` (extracting into a named directory).
+/// - `to` matches the archive name with its extension stripped,
+/// - `raw_text` explicitly ends with `/` (extracting into a named directory), or
+/// - `to` has no file extension (e.g. renaming `folder.zip` -> `folder_2`).
 pub fn is_extract_transition(from: &Path, to: &Path, raw_text: &str) -> Option<ArchiveFormat> {
     if from.is_dir() {
         return None;
@@ -68,7 +69,11 @@ pub fn is_extract_transition(from: &Path, to: &Path, raw_text: &str) -> Option<A
     let (expected_stem, fmt) = strip_archive_extension(from_name)?;
     let to_name = to.file_name()?.to_str()?;
 
-    if to_name == expected_stem || (raw_text.ends_with('/') && to_name != from_name) {
+    let has_no_ext = Path::new(to_name).extension().is_none() && !to_name.starts_with('.');
+    if to_name == expected_stem
+        || (raw_text.ends_with('/') && to_name != from_name)
+        || (has_no_ext && to_name != from_name)
+    {
         Some(fmt)
     } else {
         None
@@ -607,6 +612,10 @@ mod tests {
 
         assert_eq!(
             is_extract_transition(&zip_file, &temp_dir.join("data"), "data"),
+            Some(ArchiveFormat::Zip)
+        );
+        assert_eq!(
+            is_extract_transition(&zip_file, &temp_dir.join("folder_2"), "folder_2"),
             Some(ArchiveFormat::Zip)
         );
         assert_eq!(
