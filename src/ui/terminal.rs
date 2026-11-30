@@ -344,6 +344,8 @@ impl Terminal {
                         "📁 "
                     } else if line.is_symlink() {
                         "🔗 "
+                    } else if line.is_archive() {
+                        "📦 "
                     } else {
                         "📄 "
                     };
@@ -354,6 +356,8 @@ impl Terminal {
                         self.theme.symlink_color
                     } else if line.text.starts_with('.') {
                         self.theme.hidden_color
+                    } else if line.is_archive() {
+                        self.theme.archive_color
                     } else {
                         self.theme.file_color
                     };

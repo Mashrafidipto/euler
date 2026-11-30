@@ -88,4 +88,30 @@ impl BufferLine {
     pub fn clean_name(&self) -> &str {
         self.text.trim_end_matches('/')
     }
+
+    /// Whether this entry is a recognized archive file (not a directory).
+    pub fn is_archive(&self) -> bool {
+        !self.is_dir()
+            && crate::engine::archive::strip_archive_extension(self.clean_name()).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_archive_detection() {
+        let mut zip_line = BufferLine::new_empty();
+        zip_line.text = "release.tar.gz".to_string();
+        assert!(zip_line.is_archive());
+
+        let mut dir_line = BufferLine::new_empty();
+        dir_line.text = "folder.zip/".to_string();
+        assert!(!dir_line.is_archive());
+
+        let mut txt_line = BufferLine::new_empty();
+        txt_line.text = "notes.md".to_string();
+        assert!(!txt_line.is_archive());
+    }
 }

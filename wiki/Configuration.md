@@ -67,6 +67,7 @@ When opening a file with `l`:
 Defined in [src/ui/theme.rs](../src/ui/theme.rs):
 - Directories (`📁 `): `Cyan`
 - Files (`📄 `): `White`
+- Archives (`📦 `): `Yellow`
 - Symlinks (`🔗 `): `Magenta`
 - Dotfiles: `DarkGrey`
 - Active cursor character: `Black` on `Yellow` (bold)
