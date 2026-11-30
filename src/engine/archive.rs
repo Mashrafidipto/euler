@@ -23,6 +23,24 @@ pub enum ArchiveFormat {
     Zst,
 }
 
+impl ArchiveFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ArchiveFormat::TarGz => ".tar.gz",
+            ArchiveFormat::TarXz => ".tar.xz",
+            ArchiveFormat::TarBz2 => ".tar.bz2",
+            ArchiveFormat::TarZst => ".tar.zst",
+            ArchiveFormat::Tar => ".tar",
+            ArchiveFormat::Zip => ".zip",
+            ArchiveFormat::SevenZ => ".7z",
+            ArchiveFormat::Rar => ".rar",
+            ArchiveFormat::Gz => ".gz",
+            ArchiveFormat::Xz => ".xz",
+            ArchiveFormat::Zst => ".zst",
+        }
+    }
+}
+
 const ARCHIVE_EXTENSIONS: &[(&str, ArchiveFormat)] = &[
     (".tar.gz", ArchiveFormat::TarGz),
     (".tar.xz", ArchiveFormat::TarXz),
@@ -89,6 +107,24 @@ pub fn is_compress_transition(from: &Path, to: &Path) -> Option<ArchiveFormat> {
 
     if from.is_dir() || strip_archive_extension(from_name).is_none() {
         Some(fmt)
+    } else {
+        None
+    }
+}
+
+/// Check if an existing archive file is being renamed/copied to a DIFFERENT archive format
+/// (e.g. `f1.tar.gz` -> `f1.zip`), so the user can choose to convert or wrap it.
+pub fn is_archive_format_mismatch(from: &Path, to: &Path) -> Option<(ArchiveFormat, ArchiveFormat)> {
+    if from.is_dir() {
+        return None;
+    }
+    let from_name = from.file_name()?.to_str()?;
+    let to_name = to.file_name()?.to_str()?;
+    let (_, from_fmt) = strip_archive_extension(from_name)?;
+    let (_, to_fmt) = strip_archive_extension(to_name)?;
+
+    if from_fmt != to_fmt {
+        Some((from_fmt, to_fmt))
     } else {
         None
     }
@@ -404,6 +440,8 @@ fn run_7z_extract(
 }
 
 /// Compress `source` (directory or file) into `archive_path` in the specified `ArchiveFormat`.
+/// When `source` is a directory, its contents are archived directly at the archive root (so
+/// extracting does not create an extra nested `folder/folder/`).
 pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveFormat) -> Result<()> {
     if archive_path.symlink_metadata().is_ok() {
         bail!(
@@ -415,39 +453,122 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
     let abs_source = source
         .canonicalize()
         .unwrap_or_else(|_| source.to_path_buf());
-    let src_parent = abs_source.parent().unwrap_or_else(|| Path::new("."));
-    let src_name = abs_source
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .context("Invalid source path for compression")?;
 
+    if abs_source.is_dir() {
+        if matches!(fmt, ArchiveFormat::Gz | ArchiveFormat::Xz | ArchiveFormat::Zst) {
+            bail!(
+                "Cannot compress directory {:?} directly with single-file format; use .tar.gz / .tar.xz / .tar.zst",
+                source
+            );
+        }
+
+        let mut entry_names: Vec<String> = fs::read_dir(&abs_source)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        entry_names.sort();
+
+        if entry_names.is_empty() {
+            if matches!(
+                fmt,
+                ArchiveFormat::Tar
+                    | ArchiveFormat::TarGz
+                    | ArchiveFormat::TarXz
+                    | ArchiveFormat::TarBz2
+                    | ArchiveFormat::TarZst
+            ) {
+                entry_names.push(".".to_string());
+            } else {
+                bail!("Cannot compress empty directory {:?}", source);
+            }
+        }
+
+        compress_entries_to_archive(&entry_names, &abs_source, archive_path, fmt)
+    } else {
+        let src_parent = abs_source.parent().unwrap_or_else(|| Path::new("."));
+        let src_name = abs_source
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .context("Invalid source path for compression")?;
+
+        compress_entries_to_archive(&[src_name], src_parent, archive_path, fmt)
+    }
+}
+
+/// Convert an existing archive `from` (`from_fmt`) into `to` (`to_fmt`) by extracting into a
+/// staging directory and repacking its contents into the target format.
+pub fn convert_archive(
+    from: &Path,
+    to: &Path,
+    from_fmt: ArchiveFormat,
+    to_fmt: ArchiveFormat,
+    terminal: Option<&mut Terminal>,
+) -> Result<()> {
+    if to.symlink_metadata().is_ok() {
+        bail!("Cannot convert to {:?}: destination already exists", to);
+    }
+
+    let staging_extract = make_staging_path(to, "convert_extract");
+    let res = (|| -> Result<()> {
+        extract_archive(from, &staging_extract, from_fmt, terminal)?;
+
+        let mut entry_names: Vec<String> = fs::read_dir(&staging_extract)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        entry_names.sort();
+
+        if entry_names.is_empty() {
+            bail!("Cannot convert empty archive {:?}", from);
+        }
+
+        let abs_staging = staging_extract
+            .canonicalize()
+            .unwrap_or_else(|_| staging_extract.clone());
+        compress_entries_to_archive(&entry_names, &abs_staging, to, to_fmt)
+    })();
+
+    let _ = fs::remove_dir_all(&staging_extract);
+    res
+}
+
+fn compress_entries_to_archive(
+    entries: &[String],
+    src_dir: &Path,
+    archive_path: &Path,
+    fmt: ArchiveFormat,
+) -> Result<()> {
     if let Some(parent) = archive_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    let staging_archive = make_staging_path(archive_path, "compress");
+    let abs_parent = archive_path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let abs_archive_path = abs_parent.join(
+        archive_path
+            .file_name()
+            .context("Invalid archive destination name")?,
+    );
+    let staging_archive = make_staging_path(&abs_archive_path, "compress");
     let staging_str = staging_archive.to_string_lossy().to_string();
 
     let res = match fmt {
         ArchiveFormat::Zip => {
             if find_command_in_path("zip") {
-                run_tool_in_dir(
-                    "zip",
-                    &["-rq".to_string(), staging_str.clone(), src_name],
-                    src_parent,
-                )
+                let mut args = vec!["-rq".to_string(), staging_str.clone()];
+                args.extend(entries.iter().cloned());
+                run_tool_in_dir("zip", &args, src_dir)
             } else if let Some(bin) = find_7z_binary() {
-                run_tool_in_dir(
-                    bin,
-                    &[
-                        "a".to_string(),
-                        "-tzip".to_string(),
-                        "-y".to_string(),
-                        staging_str.clone(),
-                        src_name,
-                    ],
-                    src_parent,
-                )
+                let mut args = vec![
+                    "a".to_string(),
+                    "-tzip".to_string(),
+                    "-y".to_string(),
+                    staging_str.clone(),
+                ];
+                args.extend(entries.iter().cloned());
+                run_tool_in_dir(bin, &args, src_dir)
             } else {
                 bail!("Missing compression tool: install 'zip' or '7z' to create .zip archives");
             }
@@ -456,32 +577,22 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
             let Some(bin) = find_7z_binary() else {
                 bail!("Missing compression tool: install '7z' or '7za' to create .7z archives");
             };
-            run_tool_in_dir(
-                bin,
-                &[
-                    "a".to_string(),
-                    "-t7z".to_string(),
-                    "-y".to_string(),
-                    staging_str.clone(),
-                    src_name,
-                ],
-                src_parent,
-            )
+            let mut args = vec![
+                "a".to_string(),
+                "-t7z".to_string(),
+                "-y".to_string(),
+                staging_str.clone(),
+            ];
+            args.extend(entries.iter().cloned());
+            run_tool_in_dir(bin, &args, src_dir)
         }
         ArchiveFormat::Rar => {
             if !find_command_in_path("rar") {
                 bail!("Missing compression tool 'rar': install 'rar' to create .rar archives");
             }
-            run_tool_in_dir(
-                "rar",
-                &[
-                    "a".to_string(),
-                    "-inul".to_string(),
-                    staging_str.clone(),
-                    src_name,
-                ],
-                src_parent,
-            )
+            let mut args = vec!["a".to_string(), "-inul".to_string(), staging_str.clone()];
+            args.extend(entries.iter().cloned());
+            run_tool_in_dir("rar", &args, src_dir)
         }
         ArchiveFormat::Tar
         | ArchiveFormat::TarGz
@@ -502,15 +613,22 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
             }
             args.push(staging_str.clone());
             args.push("-C".to_string());
-            args.push(src_parent.to_string_lossy().to_string());
-            args.push(src_name);
+            args.push(src_dir.to_string_lossy().to_string());
+            args.extend(entries.iter().cloned());
             run_simple_tool("tar", &args)
         }
         ArchiveFormat::Gz | ArchiveFormat::Xz | ArchiveFormat::Zst => {
-            if abs_source.is_dir() {
+            if entries.len() != 1 {
+                bail!(
+                    "Cannot compress multiple items directly with single-file format {}; use .tar.gz / .tar.xz / .tar.zst",
+                    fmt.label()
+                );
+            }
+            let single_path = src_dir.join(&entries[0]);
+            if single_path.is_dir() {
                 bail!(
                     "Cannot compress directory {:?} directly with single-file format; use .tar.gz / .tar.xz / .tar.zst",
-                    source
+                    single_path
                 );
             }
             let bin = match fmt {
@@ -528,7 +646,7 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
             let out_file = File::create(&staging_archive)
                 .with_context(|| format!("Failed to create {:?}", staging_archive))?;
             let output = Command::new(bin)
-                .args(["-c", &abs_source.to_string_lossy()])
+                .args(["-c", &single_path.to_string_lossy()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(out_file))
                 .stderr(Stdio::piped())
@@ -631,6 +749,14 @@ mod tests {
         assert_eq!(
             is_compress_transition(&zip_file, &temp_dir.join("renamed.zip")),
             None
+        );
+        assert_eq!(
+            is_archive_format_mismatch(&zip_file, &temp_dir.join("renamed.zip")),
+            None
+        );
+        assert_eq!(
+            is_archive_format_mismatch(&zip_file, &temp_dir.join("data.tar.gz")),
+            Some((ArchiveFormat::Zip, ArchiveFormat::TarGz))
         );
 
         let folder = temp_dir.join("docs");

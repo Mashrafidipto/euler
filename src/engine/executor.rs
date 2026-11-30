@@ -1,10 +1,10 @@
 //! Filesystem Action Executor: applies FsPlan changes atomically to disk.
 
-use super::archive::{compress_to_archive, extract_archive};
+use super::archive::{compress_to_archive, convert_archive, extract_archive};
 use super::diff::{FsAction, FsPlan};
 use super::undo::UndoAction;
 use crate::ui::Terminal;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +106,44 @@ pub fn execute_plan_with_terminal(
                     } else {
                         fs::remove_file(source)
                             .with_context(|| format!("Failed to remove source file: {:?}", source))?;
+                    }
+                }
+            }
+
+            FsAction::ArchiveMismatch { from, to, .. } => {
+                bail!(
+                    "Unresolved archive format change {:?} -> {:?}",
+                    from,
+                    to
+                );
+            }
+
+            FsAction::ConvertArchive {
+                from,
+                to,
+                from_format,
+                to_format,
+                remove_source,
+            } => {
+                convert_archive(
+                    from,
+                    to,
+                    *from_format,
+                    *to_format,
+                    terminal.as_deref_mut(),
+                )?;
+                undo_log.push(UndoAction::CreatedFile(to.clone()));
+
+                if *remove_source && fs::symlink_metadata(from).is_ok() {
+                    if trash_deletes {
+                        let trash_dest = move_to_trash(from)?;
+                        undo_log.push(UndoAction::Trashed {
+                            original_path: from.clone(),
+                            trash_path: trash_dest,
+                        });
+                    } else {
+                        fs::remove_file(from)
+                            .with_context(|| format!("Failed to remove source archive: {:?}", from))?;
                     }
                 }
             }

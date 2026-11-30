@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 8 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `VisualLine`, `Command`, `Search`, `OpenWith`, `ConfirmModal`, and `HelpModal`.
+Euler implements 9 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `VisualLine`, `Command`, `Search`, `OpenWith`, `ConfirmModal`, `ArchiveChoiceModal`, and `HelpModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -96,7 +96,8 @@ Euler implements 8 interactive modes defined in `Mode` ([src/input/mode.rs](../s
 
 ---
 
-## Confirm & Help Modals
+## Confirm, Archive Choice & Help Modals
 
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` scrolls the action list.
+- **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** `Esc`, `q`, or `<Enter>` closes the modal.

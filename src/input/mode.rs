@@ -24,6 +24,9 @@ pub enum Mode {
     /// Diff Confirmation Modal: review pending changes across directories before writing to disk.
     ConfirmModal { scroll: usize },
 
+    /// Archive Format Mismatch Modal: warn and choose Convert (1), Wrap (2), or Rename (r).
+    ArchiveChoiceModal { selected: usize, force: bool },
+
     /// Help Modal: quick reference cheat sheet.
     HelpModal { scroll: usize },
 }
@@ -39,6 +42,7 @@ impl Mode {
             Mode::Search { .. } => "SEARCH",
             Mode::OpenWith { .. } => "OPEN WITH",
             Mode::ConfirmModal { .. } => "CONFIRM",
+            Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
             Mode::HelpModal { .. } => "HELP",
         }
     }

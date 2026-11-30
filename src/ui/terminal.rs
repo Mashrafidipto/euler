@@ -145,6 +145,13 @@ impl Terminal {
                     self.draw_confirm_modal(plan, *scroll, width, height)?;
                 }
             }
+            Mode::ArchiveChoiceModal { selected, .. } => {
+                if let Some(plan) = pending_plan
+                    && let Some(mismatch) = plan.next_archive_mismatch()
+                {
+                    self.draw_archive_choice_modal(mismatch, *selected, width, height)?;
+                }
+            }
             Mode::HelpModal { scroll } => {
                 self.draw_help_modal(*scroll, width, height)?;
             }
@@ -533,6 +540,7 @@ impl Terminal {
             Mode::Search { .. } => (Color::Blue, Color::White),
             Mode::OpenWith { .. } => (Color::Yellow, Color::Black),
             Mode::ConfirmModal { .. } => (Color::Red, Color::White),
+            Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
             Mode::HelpModal { .. } => (Color::DarkGrey, Color::White),
         };
 
@@ -691,6 +699,8 @@ impl Terminal {
                 crate::engine::FsAction::Copy { .. } => (self.theme.create_color, action.description()),
                 crate::engine::FsAction::Extract { .. } => (self.theme.move_color, action.description()),
                 crate::engine::FsAction::Compress { .. } => (self.theme.move_color, action.description()),
+                crate::engine::FsAction::ArchiveMismatch { .. } => (Color::Yellow, action.description()),
+                crate::engine::FsAction::ConvertArchive { .. } => (self.theme.move_color, action.description()),
                 crate::engine::FsAction::Delete { .. } => (self.theme.delete_color, action.description()),
             };
 
@@ -753,6 +763,156 @@ impl Terminal {
             SetForegroundColor(self.theme.border_color),
             Print("└"),
             Print("─".repeat(box_w - 2)),
+            Print("┘"),
+            ResetColor
+        )?;
+
+        Ok(())
+    }
+
+    /// Draw warning modal when renaming/copying an archive into a different archive format.
+    fn draw_archive_choice_modal(
+        &mut self,
+        mismatch: &crate::engine::FsAction,
+        selected: usize,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let crate::engine::FsAction::ArchiveMismatch {
+            from,
+            to,
+            from_format,
+            to_format,
+            ..
+        } = mismatch
+        else {
+            return Ok(());
+        };
+
+        let box_w = (width.saturating_sub(8)).min(84) as usize;
+        let box_h = 11usize.min(height as usize);
+        if box_w < 24 || box_h < 9 {
+            return Ok(());
+        }
+
+        let start_x = (width as usize).saturating_sub(box_w) / 2;
+        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        let inner_w = box_w - 2;
+
+        let from_name = from.file_name().unwrap_or_default().to_string_lossy();
+        let to_name = to.file_name().unwrap_or_default().to_string_lossy();
+
+        let title = safe_truncate(" Archive Format Mismatch Warning ", inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, start_y as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("┌"),
+            Print(format!("{:─^width$}", title, width = inner_w)),
+            Print("┐")
+        )?;
+
+        let warning_line = format!(
+            " Warning: '{}' is already {} -> '{}' ({})",
+            from_name,
+            from_format.label(),
+            to_name,
+            to_format.label()
+        );
+        let options = [
+            format!(
+                " [1] Convert format (extract contents -> repack as {})",
+                to_format.label()
+            ),
+            format!(
+                " [2] Wrap archive (compress '{}' inside '{}')",
+                from_name, to_name
+            ),
+            " [r] Plain rename/copy only (keep original archive bytes)".to_string(),
+        ];
+
+        let rows: Vec<(Color, String)> = vec![
+            (Color::Yellow, warning_line),
+            (Color::DarkGrey, " Choose how to proceed:".to_string()),
+            (
+                if selected == 0 { Color::Cyan } else { Color::White },
+                options[0].clone(),
+            ),
+            (
+                if selected == 1 { Color::Cyan } else { Color::White },
+                options[1].clone(),
+            ),
+            (
+                if selected == 2 { Color::Cyan } else { Color::White },
+                options[2].clone(),
+            ),
+            (Color::White, String::new()),
+        ];
+
+        for (i, (fg, text)) in rows.iter().enumerate() {
+            if i >= box_h - 3 {
+                break;
+            }
+            let is_selected_row = i >= 2 && (i - 2) == selected;
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, (start_y + 1 + i) as u16),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│"),
+            )?;
+            if is_selected_row {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(self.theme.cursor_line_bg),
+                    SetForegroundColor(*fg),
+                    SetAttribute(Attribute::Bold),
+                    Print(safe_pad_truncate(text, inner_w)),
+                    SetAttribute(Attribute::Reset),
+                    SetBackgroundColor(Color::Black)
+                )?;
+            } else {
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(*fg),
+                    Print(safe_pad_truncate(text, inner_w))
+                )?;
+            }
+            queue!(
+                self.stdout,
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+        }
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let footer = safe_truncate(" [1] Convert  [2] Wrap  [r] Rename  [n / Esc] Cancel ", inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::White),
+            Print(format!("{:^width$}", footer, width = inner_w)),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("└"),
+            Print("─".repeat(inner_w)),
             Print("┘"),
             ResetColor
         )?;

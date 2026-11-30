@@ -1,10 +1,20 @@
 //! Reconciliation and Diff Engine: detects creations, renames, moves, and deletions.
 
-use super::archive::{is_compress_transition, is_extract_transition, ArchiveFormat};
+use super::archive::{
+    is_archive_format_mismatch, is_compress_transition, is_extract_transition, ArchiveFormat,
+};
 use crate::buffer::{BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// User resolution choice when renaming/copying an archive to a different archive format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveResolutionChoice {
+    Convert,
+    Wrap,
+    PlainRename,
+}
 
 /// A single proposed filesystem change.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +34,20 @@ pub enum FsAction {
         source: PathBuf,
         archive: PathBuf,
         format: ArchiveFormat,
+        remove_source: bool,
+    },
+    ArchiveMismatch {
+        from: PathBuf,
+        to: PathBuf,
+        from_format: ArchiveFormat,
+        to_format: ArchiveFormat,
+        remove_source: bool,
+    },
+    ConvertArchive {
+        from: PathBuf,
+        to: PathBuf,
+        from_format: ArchiveFormat,
+        to_format: ArchiveFormat,
         remove_source: bool,
     },
     Delete { path: PathBuf, is_dir: bool },
@@ -84,6 +108,27 @@ impl FsAction {
                     note
                 )
             }
+            FsAction::ArchiveMismatch { from, to, .. } => {
+                format!(
+                    "⚠ ARCHIVE?     {} -> {}",
+                    from.display(),
+                    to.display()
+                )
+            }
+            FsAction::ConvertArchive {
+                from,
+                to,
+                remove_source,
+                ..
+            } => {
+                let note = if *remove_source { " (remove source)" } else { "" };
+                format!(
+                    "⇄ CONVERT      {} -> {}{}",
+                    from.display(),
+                    to.display(),
+                    note
+                )
+            }
             FsAction::Delete { path, is_dir } => {
                 let suffix = if *is_dir { "/" } else { "" };
                 format!("- DELETE       {}{}", path.display(), suffix)
@@ -111,6 +156,72 @@ impl FsPlan {
     pub fn has_deletions(&self) -> bool {
         self.actions.iter().any(|a| matches!(a, FsAction::Delete { .. }))
     }
+
+    /// Whether any action still needs the user to resolve an archive-to-archive format mismatch.
+    pub fn has_archive_mismatches(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, FsAction::ArchiveMismatch { .. }))
+    }
+
+    /// Return the first unresolved archive format mismatch in this plan.
+    pub fn next_archive_mismatch(&self) -> Option<&FsAction> {
+        self.actions
+            .iter()
+            .find(|a| matches!(a, FsAction::ArchiveMismatch { .. }))
+    }
+
+    /// Resolve the first `ArchiveMismatch` action in the plan using the user's choice.
+    pub fn resolve_next_archive_mismatch(&mut self, choice: ArchiveResolutionChoice) -> bool {
+        let Some(idx) = self
+            .actions
+            .iter()
+            .position(|a| matches!(a, FsAction::ArchiveMismatch { .. }))
+        else {
+            return false;
+        };
+
+        let replacement = match self.actions[idx].clone() {
+            FsAction::ArchiveMismatch {
+                from,
+                to,
+                from_format,
+                to_format,
+                remove_source,
+            } => match choice {
+                ArchiveResolutionChoice::Convert => FsAction::ConvertArchive {
+                    from,
+                    to,
+                    from_format,
+                    to_format,
+                    remove_source,
+                },
+                ArchiveResolutionChoice::Wrap => FsAction::Compress {
+                    source: from,
+                    archive: to,
+                    format: to_format,
+                    remove_source,
+                },
+                ArchiveResolutionChoice::PlainRename => {
+                    if !remove_source {
+                        FsAction::Copy {
+                            from,
+                            to,
+                            is_dir: false,
+                        }
+                    } else if from.parent() == to.parent() {
+                        FsAction::Rename { from, to }
+                    } else {
+                        FsAction::Move { from, to }
+                    }
+                }
+            },
+            _ => return false,
+        };
+
+        self.actions[idx] = replacement;
+        true
+    }
 }
 
 /// Compare the baseline snapshot against current buffer lines and generate a safe, ordered `FsPlan`.
@@ -136,12 +247,13 @@ pub fn compute_diff(
         }
     }
 
-    // 2. Detect Creates, Renames, Moves, Copies, Extractions, and Compressions from active lines
+    // 2. Detect Creates, Renames, Moves, Copies, Extractions, Compressions, and Archive Mismatches
     let mut renames = Vec::new();
     let mut moves = Vec::new();
     let mut copies = Vec::new();
     let mut extracts = Vec::new();
     let mut compresses = Vec::new();
+    let mut mismatches = Vec::new();
     let mut creates = Vec::new();
 
     for line in lines {
@@ -167,6 +279,16 @@ pub fn compute_diff(
                     format: fmt,
                     remove_source: false,
                 });
+            } else if let Some((from_fmt, to_fmt)) =
+                is_archive_format_mismatch(copy_from, &target_path)
+            {
+                mismatches.push(FsAction::ArchiveMismatch {
+                    from: copy_from.clone(),
+                    to: target_path,
+                    from_format: from_fmt,
+                    to_format: to_fmt,
+                    remove_source: false,
+                });
             } else {
                 copies.push(FsAction::Copy {
                     from: copy_from.clone(),
@@ -189,6 +311,16 @@ pub fn compute_diff(
                         source: from.clone(),
                         archive: target_path,
                         format: fmt,
+                        remove_source: true,
+                    });
+                } else if let Some((from_fmt, to_fmt)) =
+                    is_archive_format_mismatch(from, &target_path)
+                {
+                    mismatches.push(FsAction::ArchiveMismatch {
+                        from: from.clone(),
+                        to: target_path,
+                        from_format: from_fmt,
+                        to_format: to_fmt,
                         remove_source: true,
                     });
                 } else if from.parent() == target_path.parent() {
@@ -222,6 +354,14 @@ pub fn compute_diff(
                         source: from,
                         archive: to,
                         format: fmt,
+                        remove_source: true,
+                    });
+                } else if let Some((from_fmt, to_fmt)) = is_archive_format_mismatch(&from, &to) {
+                    mismatches.push(FsAction::ArchiveMismatch {
+                        from,
+                        to,
+                        from_format: from_fmt,
+                        to_format: to_fmt,
                         remove_source: true,
                     });
                 } else if text.contains('/') {
@@ -272,6 +412,14 @@ pub fn compute_diff(
             } => Some(source.clone()),
             _ => None,
         }))
+        .chain(mismatches.iter().filter_map(|a| match a {
+            FsAction::ArchiveMismatch {
+                from,
+                remove_source: true,
+                ..
+            } => Some(from.clone()),
+            _ => None,
+        }))
         .collect();
 
     for action in creates
@@ -281,12 +429,15 @@ pub fn compute_diff(
         .chain(copies.iter())
         .chain(extracts.iter())
         .chain(compresses.iter())
+        .chain(mismatches.iter())
     {
         let target = match action {
             FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
             FsAction::Rename { to, .. }
             | FsAction::Move { to, .. }
-            | FsAction::Copy { to, .. } => to,
+            | FsAction::Copy { to, .. }
+            | FsAction::ArchiveMismatch { to, .. }
+            | FsAction::ConvertArchive { to, .. } => to,
             FsAction::Extract { dest_dir, .. } => dest_dir,
             FsAction::Compress { archive, .. } => archive,
             _ => continue,
@@ -318,6 +469,7 @@ pub fn compute_diff(
     combined.extend(copies);
     combined.extend(extracts);
     combined.extend(compresses);
+    combined.extend(mismatches);
 
     finalize_plan_actions(combined)
 }
@@ -332,6 +484,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     let mut copies = Vec::new();
     let mut extracts = Vec::new();
     let mut compresses = Vec::new();
+    let mut mismatches = Vec::new();
+    let mut converts = Vec::new();
     let mut create_files = Vec::new();
 
     for action in actions {
@@ -343,6 +497,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
             FsAction::Copy { .. } => copies.push(action),
             FsAction::Extract { .. } => extracts.push(action),
             FsAction::Compress { .. } => compresses.push(action),
+            FsAction::ArchiveMismatch { .. } => mismatches.push(action),
+            FsAction::ConvertArchive { .. } => converts.push(action),
             FsAction::CreateFile { .. } => create_files.push(action),
         }
     }
@@ -355,13 +511,17 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(copies.iter())
         .chain(extracts.iter())
         .chain(compresses.iter())
+        .chain(mismatches.iter())
+        .chain(converts.iter())
         .chain(create_files.iter())
     {
         let target = match action {
             FsAction::CreateFile { path } | FsAction::CreateDir { path } => path,
             FsAction::Rename { to, .. }
             | FsAction::Move { to, .. }
-            | FsAction::Copy { to, .. } => to,
+            | FsAction::Copy { to, .. }
+            | FsAction::ArchiveMismatch { to, .. }
+            | FsAction::ConvertArchive { to, .. } => to,
             FsAction::Extract { dest_dir, .. } => dest_dir,
             FsAction::Compress { archive, .. } => archive,
             _ => continue,
@@ -375,8 +535,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         }
     }
 
-    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract/Compress source must execute AFTER
-    // those operations read/vacate it; all other Deletes execute first to vacate targets.
+    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract/Compress/Convert/Mismatch source
+    // must execute AFTER those operations read/vacate it; all other Deletes execute first.
     let mut read_or_move_sources: Vec<PathBuf> = Vec::new();
     for action in renames
         .iter()
@@ -384,11 +544,15 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .chain(copies.iter())
         .chain(extracts.iter())
         .chain(compresses.iter())
+        .chain(mismatches.iter())
+        .chain(converts.iter())
     {
         match action {
             FsAction::Rename { from, .. }
             | FsAction::Move { from, .. }
-            | FsAction::Copy { from, .. } => read_or_move_sources.push(from.clone()),
+            | FsAction::Copy { from, .. }
+            | FsAction::ArchiveMismatch { from, .. }
+            | FsAction::ConvertArchive { from, .. } => read_or_move_sources.push(from.clone()),
             FsAction::Extract { archive, .. } => read_or_move_sources.push(archive.clone()),
             FsAction::Compress { source, .. } => read_or_move_sources.push(source.clone()),
             _ => {}
@@ -428,6 +592,8 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     ordered.extend(copies);
     ordered.extend(extracts);
     ordered.extend(compresses);
+    ordered.extend(mismatches);
+    ordered.extend(converts);
     ordered.extend(post_deletes);
     ordered.extend(deferred_dirs);
     ordered.extend(create_files);

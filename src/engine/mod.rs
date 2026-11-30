@@ -4,6 +4,8 @@ pub mod executor;
 pub mod undo;
 
 pub use archive::ArchiveFormat;
-pub use diff::{compute_diff, finalize_plan_actions, FsAction, FsPlan};
+pub use diff::{
+    compute_diff, finalize_plan_actions, ArchiveResolutionChoice, FsAction, FsPlan,
+};
 pub use executor::{execute_plan, execute_plan_with_terminal};
 pub use undo::UndoAction;

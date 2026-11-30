@@ -3,7 +3,8 @@
 use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
 use crate::engine::{
-    compute_diff, execute_plan_with_terminal, finalize_plan_actions, FsAction, FsPlan, UndoAction,
+    compute_diff, execute_plan_with_terminal, finalize_plan_actions, ArchiveResolutionChoice,
+    FsAction, FsPlan, UndoAction,
 };
 use crate::input::Mode;
 use crate::ui::Terminal;
@@ -299,6 +300,10 @@ impl App {
             Mode::ConfirmModal { scroll } => {
                 let s = *scroll;
                 self.handle_confirm_modal(key, s, terminal)?;
+            }
+            Mode::ArchiveChoiceModal { selected, force } => {
+                let (sel, f) = (*selected, *force);
+                self.handle_archive_choice_modal(key, sel, f, terminal)?;
             }
             Mode::HelpModal { scroll } => {
                 let s = *scroll;
@@ -875,6 +880,16 @@ impl App {
                     remove_source: true,
                     ..
                 } => Some(source.clone()),
+                FsAction::ArchiveMismatch {
+                    from,
+                    remove_source: true,
+                    ..
+                }
+                | FsAction::ConvertArchive {
+                    from,
+                    remove_source: true,
+                    ..
+                } => Some(from.clone()),
                 _ => None,
             })
             .collect();
@@ -902,34 +917,16 @@ impl App {
         }
 
         match trimmed {
-            // :w to save changes (only confirms if something is being deleted)
+            // :w to save changes (prompts on archive mismatch or deletions)
             "w" | "write" => {
                 let plan = self.collect_all_diffs()?;
-
-                if plan.is_empty() {
-                    self.set_status("No changes to save across any directory");
-                    self.mode = Mode::Normal;
-                } else if plan.has_deletions() && self.config.confirm_diff {
-                    // Confirmation dialog only shown when deletions are present
-                    self.pending_plan = Some(plan);
-                    self.quit_after_confirm = false;
-                    self.mode = Mode::ConfirmModal { scroll: 0 };
-                } else {
-                    // Directly save creates, renames, and moves
-                    self.apply_plan_with_terminal(plan, Some(terminal))?;
-                    self.mode = Mode::Normal;
-                }
+                self.commit_or_prompt_plan(plan, false, false, Some(terminal))?;
             }
 
-            // :w! to force save all directories without confirmation dialog
+            // :w! to force save all directories without deletion confirmation dialog
             "w!" => {
                 let plan = self.collect_all_diffs()?;
-                if plan.is_empty() {
-                    self.set_status("No changes to save");
-                } else {
-                    self.apply_plan_with_terminal(plan, Some(terminal))?;
-                }
-                self.mode = Mode::Normal;
+                self.commit_or_prompt_plan(plan, true, false, Some(terminal))?;
             }
 
             // :q to quit
@@ -954,16 +951,7 @@ impl App {
             // :wq or :x
             "wq" | "x" => {
                 let plan = self.collect_all_diffs()?;
-                if plan.is_empty() {
-                    self.should_quit = true;
-                } else if plan.has_deletions() && self.config.confirm_diff {
-                    self.pending_plan = Some(plan);
-                    self.quit_after_confirm = true;
-                    self.mode = Mode::ConfirmModal { scroll: 0 };
-                } else {
-                    self.apply_plan_with_terminal(plan, Some(terminal))?;
-                    self.should_quit = true;
-                }
+                self.commit_or_prompt_plan(plan, false, true, Some(terminal))?;
             }
 
             // :e to reload active directory
@@ -1116,6 +1104,96 @@ impl App {
             }
         }
         self.set_status(format!("Pattern not found: {}", query));
+    }
+
+    /// Route a pending `FsPlan` through archive mismatch prompts, deletion confirmation, or direct execution.
+    fn commit_or_prompt_plan(
+        &mut self,
+        plan: FsPlan,
+        force: bool,
+        quit_after: bool,
+        terminal: Option<&mut Terminal>,
+    ) -> Result<()> {
+        if plan.is_empty() {
+            if quit_after {
+                self.should_quit = true;
+            } else {
+                self.set_status("No changes to save across any directory");
+                self.mode = Mode::Normal;
+            }
+        } else if plan.has_archive_mismatches() {
+            self.pending_plan = Some(plan);
+            self.quit_after_confirm = quit_after;
+            self.mode = Mode::ArchiveChoiceModal {
+                selected: 0,
+                force,
+            };
+        } else if plan.has_deletions() && self.config.confirm_diff && !force {
+            self.pending_plan = Some(plan);
+            self.quit_after_confirm = quit_after;
+            self.mode = Mode::ConfirmModal { scroll: 0 };
+        } else {
+            self.apply_plan_with_terminal(plan, terminal)?;
+            if quit_after {
+                self.should_quit = true;
+            } else {
+                self.mode = Mode::Normal;
+            }
+        }
+        Ok(())
+    }
+
+    /// Archive Format Mismatch Modal event dispatching (`1` convert, `2` wrap, `r` rename, `Esc` cancel).
+    fn handle_archive_choice_modal(
+        &mut self,
+        key: KeyEvent,
+        selected: usize,
+        force: bool,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        let choice_opt = match key.code {
+            KeyCode::Char('1') => Some(ArchiveResolutionChoice::Convert),
+            KeyCode::Char('2') => Some(ArchiveResolutionChoice::Wrap),
+            KeyCode::Char('r') => Some(ArchiveResolutionChoice::PlainRename),
+            KeyCode::Char('j') => {
+                self.mode = Mode::ArchiveChoiceModal {
+                    selected: (selected + 1) % 3,
+                    force,
+                };
+                return Ok(());
+            }
+            KeyCode::Char('k') => {
+                let prev = if selected == 0 { 2 } else { selected - 1 };
+                self.mode = Mode::ArchiveChoiceModal {
+                    selected: prev,
+                    force,
+                };
+                return Ok(());
+            }
+            KeyCode::Enter => match selected {
+                0 => Some(ArchiveResolutionChoice::Convert),
+                1 => Some(ArchiveResolutionChoice::Wrap),
+                _ => Some(ArchiveResolutionChoice::PlainRename),
+            },
+            KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.pending_plan = None;
+                self.quit_after_confirm = false;
+                self.set_status("Changes aborted");
+                self.mode = Mode::Normal;
+                return Ok(());
+            }
+            _ => None,
+        };
+
+        if let Some(choice) = choice_opt
+            && let Some(mut plan) = self.pending_plan.take()
+        {
+            plan.resolve_next_archive_mismatch(choice);
+            let quit_after = self.quit_after_confirm;
+            self.commit_or_prompt_plan(plan, force, quit_after, Some(terminal))?;
+        }
+
+        Ok(())
     }
 
     /// Diff Confirmation Modal event dispatching.
@@ -2754,7 +2832,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            fs::read_to_string(out_check.join("my_folder/hello.txt")).unwrap(),
+            fs::read_to_string(out_check.join("hello.txt")).unwrap(),
             "compressed payload"
         );
 
@@ -2772,7 +2850,7 @@ mod tests {
         assert!(!folder.exists(), "Renamed folder should be removed after compress");
         assert!(temp_dir.join("my_folder.tar.gz").exists());
 
-        // 3. Rename dst/my_folder.zip -> folder_2 (without trailing '/') extracts into folder_2/
+        // 3. Rename dst/my_folder.zip -> folder_2 (without trailing '/') extracts into folder_2/ directly (no folder_2/my_folder/)
         app.active_col = 0;
         let dst_pos2 = app.columns[0]
             .lines
@@ -2788,8 +2866,106 @@ mod tests {
         app.apply_plan(plan3).unwrap();
         assert!(dst_dir.join("folder_2").is_dir());
         assert_eq!(
-            fs::read_to_string(dst_dir.join("folder_2/my_folder/hello.txt")).unwrap(),
+            fs::read_to_string(dst_dir.join("folder_2/hello.txt")).unwrap(),
             "compressed payload"
+        );
+        assert!(!dst_dir.join("folder_2/my_folder").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_archive_format_mismatch_prompts_and_supports_convert_or_wrap() {
+        let temp_dir = std::env::temp_dir()
+            .join(format!("euler_arch_mismatch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let payload = temp_dir.join("payload");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("doc.txt"), "hello format").unwrap();
+
+        let tar_path = temp_dir.join("f1.tar.gz");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                &tar_path.to_string_lossy(),
+                "-C",
+                &payload.to_string_lossy(),
+                "doc.txt",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_dir_all(&payload).unwrap();
+
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1. Rename f1.tar.gz -> f1.zip triggers ArchiveChoiceModal warning
+        app.active_buffer_mut().lines[0].text = "f1.zip".to_string();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ArchiveChoiceModal { .. }));
+
+        // Choose '1' (Convert): extracts f1.tar.gz contents and repacks into f1.zip
+        app.handle_archive_choice_modal(
+            KeyEvent::from(KeyCode::Char('1')),
+            0,
+            false,
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!tar_path.exists(), "Original f1.tar.gz should be removed after rename->convert");
+        assert!(temp_dir.join("f1.zip").exists());
+
+        let check1 = temp_dir.join("check_convert");
+        crate::engine::archive::extract_archive(
+            &temp_dir.join("f1.zip"),
+            &check1,
+            crate::engine::ArchiveFormat::Zip,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(check1.join("doc.txt")).unwrap(),
+            "hello format"
+        );
+        fs::remove_dir_all(&check1).unwrap();
+
+        // 2. Rename f1.zip -> f1.7z and choose '2' (Wrap): packs f1.zip inside f1.7z
+        let f1_pos = app.active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "f1.zip")
+            .unwrap();
+        app.active_buffer_mut().lines[f1_pos].text = "f1.7z".to_string();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ArchiveChoiceModal { .. }));
+
+        app.handle_archive_choice_modal(
+            KeyEvent::from(KeyCode::Char('2')),
+            0,
+            false,
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(temp_dir.join("f1.7z").exists());
+
+        let check2 = temp_dir.join("check_wrap");
+        crate::engine::archive::extract_archive(
+            &temp_dir.join("f1.7z"),
+            &check2,
+            crate::engine::ArchiveFormat::SevenZ,
+            None,
+        )
+        .unwrap();
+        assert!(
+            check2.join("f1.zip").exists(),
+            "Option 2 (Wrap) should store f1.zip inside f1.7z"
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
