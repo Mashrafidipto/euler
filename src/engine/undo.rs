@@ -1,6 +1,6 @@
 //! Filesystem Undo/Redo Engine.
 
-use super::executor::move_path_safe;
+use super::executor::{copy_path_safe, move_path_safe};
 use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
@@ -10,6 +10,11 @@ use std::path::PathBuf;
 pub enum UndoAction {
     CreatedFile(PathBuf),
     CreatedDir(PathBuf),
+    Copied {
+        from: PathBuf,
+        to: PathBuf,
+        is_dir: bool,
+    },
     Renamed { from: PathBuf, to: PathBuf },
     Trashed { original_path: PathBuf, trash_path: PathBuf },
 }
@@ -24,8 +29,21 @@ impl UndoAction {
                 }
             }
             UndoAction::CreatedDir(path) => {
-                if fs::symlink_metadata(path).is_ok() {
-                    fs::remove_dir_all(path)?;
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.is_dir() {
+                        fs::remove_dir_all(path)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
+                }
+            }
+            UndoAction::Copied { to, .. } => {
+                if let Ok(meta) = fs::symlink_metadata(to) {
+                    if meta.is_dir() {
+                        fs::remove_dir_all(to)?;
+                    } else {
+                        fs::remove_file(to)?;
+                    }
                 }
             }
             UndoAction::Renamed { from, to } => {
@@ -55,6 +73,11 @@ impl UndoAction {
             }
             UndoAction::CreatedDir(path) => {
                 fs::create_dir_all(path)?;
+            }
+            UndoAction::Copied { from, to, is_dir } => {
+                if fs::symlink_metadata(from).is_ok() && fs::symlink_metadata(to).is_err() {
+                    copy_path_safe(from, to, *is_dir)?;
+                }
             }
             UndoAction::Renamed { from, to } => {
                 if fs::symlink_metadata(from).is_ok() {

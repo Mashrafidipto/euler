@@ -341,3 +341,76 @@ fn test_cross_directory_move_cycles_chains_and_parent_child_ordering() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_copy_symlink_to_dir_and_copy_redo_preserve_contents() {
+    use euler::engine::finalize_plan_actions;
+    use std::os::unix::fs::symlink;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_copy_undo_redo_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let real_dir = temp_dir.join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("payload.txt"), "keep_me").unwrap();
+    let dir_link = temp_dir.join("dir_link");
+    symlink(&real_dir, &dir_link).unwrap();
+
+    let src_file = temp_dir.join("origin.txt");
+    fs::write(&src_file, "important bytes").unwrap();
+
+    let copy_link = temp_dir.join("dir_link_copy");
+    let copy_file = temp_dir.join("origin_copy.txt");
+    let renamed_file = temp_dir.join("origin_renamed.txt");
+
+    // Copy a symlink to a directory + copy a file AND rename the original file in the same batch
+    let mut copy_link_line = BufferLine::new_empty();
+    copy_link_line.text = "dir_link_copy".to_string();
+    copy_link_line.copy_source = Some(dir_link.clone());
+
+    let mut copy_file_line = BufferLine::new_empty();
+    copy_file_line.text = "origin_copy.txt".to_string();
+    copy_file_line.copy_source = Some(src_file.clone());
+
+    let mut baseline = BTreeMap::new();
+    baseline.insert(EntryId(1), ("real_dir".to_string(), dummy_meta(FileType::Directory)));
+    baseline.insert(EntryId(2), ("dir_link".to_string(), dummy_meta(FileType::Symlink)));
+    baseline.insert(EntryId(3), ("origin.txt".to_string(), dummy_meta(FileType::File)));
+
+    let lines = vec![
+        BufferLine::from_disk(EntryId(1), "real_dir".to_string(), real_dir.clone(), dummy_meta(FileType::Directory)),
+        BufferLine::from_disk(EntryId(2), "dir_link".to_string(), dir_link.clone(), dummy_meta(FileType::Symlink)),
+        BufferLine::from_disk(EntryId(3), "origin_renamed.txt".to_string(), src_file.clone(), dummy_meta(FileType::File)),
+        copy_link_line,
+        copy_file_line,
+    ];
+
+    let plan = compute_diff(&temp_dir, &baseline, &lines).unwrap();
+    let undo_actions = execute_plan(&plan, false).unwrap();
+
+    assert!(fs::symlink_metadata(&copy_link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&copy_file).unwrap(), "important bytes");
+    assert_eq!(fs::read_to_string(&renamed_file).unwrap(), "important bytes");
+    assert!(!src_file.exists());
+
+    // Undo in reverse order removes copies cleanly (including symlink to dir) and restores origin.txt
+    for action in undo_actions.iter().rev() {
+        action.revert().unwrap();
+    }
+    assert!(fs::symlink_metadata(&copy_link).is_err());
+    assert!(!copy_file.exists());
+    assert_eq!(fs::read_to_string(&src_file).unwrap(), "important bytes");
+    assert!(real_dir.join("payload.txt").exists());
+
+    // Redo in forward order restores symlink and file bytes (not an empty file or empty dir!)
+    for action in &undo_actions {
+        action.reapply().unwrap();
+    }
+    assert!(fs::symlink_metadata(&copy_link).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&copy_file).unwrap(), "important bytes");
+    assert_eq!(fs::read_to_string(&renamed_file).unwrap(), "important bytes");
+
+    let _ = finalize_plan_actions(vec![]);
+    let _ = fs::remove_dir_all(&temp_dir);
+}

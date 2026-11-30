@@ -327,7 +327,9 @@ fn classify_transfer_action(from: PathBuf, to: PathBuf, raw_text: &str, is_copy:
             remove_source,
         }
     } else if is_copy {
-        let is_dir = from.is_dir();
+        let is_dir = std::fs::symlink_metadata(&from)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         FsAction::Copy { from, to, is_dir }
     } else if from.parent() == to.parent() {
         FsAction::Rename { from, to }
@@ -706,7 +708,8 @@ fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
                 continue;
             }
 
-            // 1. Vacating a path must happen before writing to that path (or inside a deleted dir)
+            // 1. Vacating a path must happen before writing to that path (or inside a deleted dir);
+            //    non-vacating readers (e.g. Copy) must read a path BEFORE another action vacates it.
             for vac in &units[i].vacates {
                 for w in &units[j].writes {
                     let writes_under_deleted = units[i].deletes.contains(vac)
@@ -715,6 +718,12 @@ fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
                     if w == vac || writes_under_deleted {
                         add_edge(i, j);
                     }
+                }
+                if !units[j].vacates.contains(vac)
+                    && units[j].reads.contains(vac)
+                    && !units[j].writes.contains(vac)
+                {
+                    add_edge(j, i);
                 }
             }
 

@@ -54,11 +54,14 @@ pub fn execute_plan_with_terminal(
             FsAction::Copy { from, to, is_dir } => {
                 copy_path_safe(from, to, *is_dir)
                     .with_context(|| format!("Failed to copy {:?} to {:?}", from, to))?;
-                if *is_dir {
-                    undo_log.push(UndoAction::CreatedDir(to.clone()));
-                } else {
-                    undo_log.push(UndoAction::CreatedFile(to.clone()));
-                }
+                let actual_is_dir = fs::symlink_metadata(to)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(*is_dir);
+                undo_log.push(UndoAction::Copied {
+                    from: from.clone(),
+                    to: to.clone(),
+                    is_dir: actual_is_dir,
+                });
             }
 
             FsAction::Extract {
@@ -206,7 +209,7 @@ fn get_trash_dir() -> Result<PathBuf> {
 }
 
 /// Copy a file, symlink, or directory tree to `to`.
-fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
+pub(crate) fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
