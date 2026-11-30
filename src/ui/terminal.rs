@@ -21,6 +21,7 @@ pub struct Terminal {
     pub theme: Theme,
     is_active: bool,
     pub cursorline: bool,
+    last_size: (u16, u16),
 }
 
 impl Terminal {
@@ -32,12 +33,14 @@ impl Terminal {
         raw_stdout.flush()?;
 
         let stdout = BufWriter::with_capacity(64 * 1024, raw_stdout);
+        let size = crossterm::terminal::size().unwrap_or((80, 24));
 
         Ok(Self {
             stdout,
             theme: Theme::default(),
             is_active: true,
             cursorline: true,
+            last_size: size,
         })
     }
 
@@ -48,6 +51,7 @@ impl Terminal {
             theme: Theme::default(),
             is_active: false,
             cursorline: true,
+            last_size: (80, 24),
         }
     }
 
@@ -104,6 +108,10 @@ impl Terminal {
         status_msg: Option<&str>,
     ) -> Result<()> {
         let (width, height) = self.size();
+        if (width, height) != self.last_size {
+            self.last_size = (width, height);
+            queue!(self.stdout, Clear(ClearType::All))?;
+        }
         if width < 30 || height < 6 || columns.is_empty() {
             return Ok(());
         }
@@ -122,7 +130,7 @@ impl Terminal {
         self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
 
         // 2. Draw Multi-Column Panes (Up to 4 directories side-by-side)
-        let active_col_x = self.draw_columns(
+        let (active_col_x, active_h_scroll) = self.draw_columns(
             columns,
             active_col,
             view_offset,
@@ -189,7 +197,8 @@ impl Terminal {
                 let active = &columns[active_col];
                 let line_num_width = 4;
                 let prefix_width = 3;
-                let cursor_x = active_col_x + line_num_width + prefix_width + active.cursor_col as u16;
+                let visible_col_offset = active.cursor_col.saturating_sub(active_h_scroll);
+                let cursor_x = active_col_x + line_num_width + prefix_width + visible_col_offset as u16;
                 let cursor_y = content_start_row + 1 + (active.cursor_row.saturating_sub(active.scroll_offset)) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cursor_y))?;
             }
@@ -260,7 +269,7 @@ impl Terminal {
     }
 
     /// Render directory panes side-by-side in columns (up to 4 columns in a row).
-    /// Returns the X screen coordinate of the active column.
+    /// Returns `(active_screen_x, active_h_scroll)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_columns(
         &mut self,
@@ -271,7 +280,7 @@ impl Terminal {
         width: u16,
         start_row: u16,
         content_height: usize,
-    ) -> Result<u16> {
+    ) -> Result<(u16, usize)> {
         let max_visible_cols = 4.min(columns.len());
         let max_start = columns.len().saturating_sub(max_visible_cols);
         let visible_start = view_offset.min(max_start);
@@ -282,6 +291,7 @@ impl Terminal {
         let col_width = (width.saturating_sub(total_sep_width)) / (num_visible as u16);
 
         let mut active_screen_x = 0;
+        let mut active_h_scroll = 0;
 
         for (v_idx, col_idx) in (visible_start..visible_end).enumerate() {
             let col_x = v_idx as u16 * (col_width + 1);
@@ -366,13 +376,14 @@ impl Terminal {
                     ),
                     _ => None,
                 };
-                let visual_line_wise = matches!(
-                    mode,
+                let visual_line_wise = match mode {
                     Mode::Visual {
-                        line_wise: true,
+                        start_row,
+                        line_wise,
                         ..
-                    }
-                ) && visual_sel.is_some();
+                    } => is_active && (*line_wise || *start_row != buf.cursor_row) && visual_sel.is_some(),
+                    _ => false,
+                };
 
                 let apply_cursorline =
                     is_active && is_cursor_row && self.cursorline && visual_sel.is_none();
@@ -430,6 +441,17 @@ impl Terminal {
 
                 let prefix_cols = 4 + 3;
                 let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
+                let h_scroll = if is_active
+                    && is_cursor_row
+                    && max_text_cols > 0
+                    && buf.cursor_col >= max_text_cols
+                {
+                    let offset = buf.cursor_col + 1 - max_text_cols;
+                    active_h_scroll = offset;
+                    offset
+                } else {
+                    0
+                };
                 let flash_on_line: Vec<&FlashMatch> = match mode {
                     Mode::Flash { matches, .. } => matches
                         .iter()
@@ -441,6 +463,7 @@ impl Terminal {
                 self.draw_line_text(
                     &chars,
                     buf.cursor_col,
+                    h_scroll,
                     is_active,
                     is_cursor_row,
                     apply_cursorline,
@@ -468,7 +491,7 @@ impl Terminal {
             }
         }
 
-        Ok(active_screen_x)
+        Ok((active_screen_x, active_h_scroll))
     }
 
     /// Unified character-by-character renderer for buffer lines across Normal, Visual, Flash, and inactive panes.
@@ -477,6 +500,7 @@ impl Terminal {
         &mut self,
         chars: &[char],
         cursor_col: usize,
+        h_scroll: usize,
         is_active: bool,
         is_cursor_row: bool,
         apply_cursorline: bool,
@@ -514,7 +538,7 @@ impl Terminal {
                 printed = 1;
             }
         } else {
-            for (c_idx, &ch) in chars.iter().take(max_text_cols).enumerate() {
+            for (c_idx, &ch) in chars.iter().enumerate().skip(h_scroll).take(max_text_cols) {
                 // Flash jump label badge takes highest visual priority at char_col + match_len
                 let label_here = flash_matches.iter().find_map(|m| {
                     let lbl = m.label?;
@@ -1039,7 +1063,7 @@ impl Terminal {
     }
 
     /// Draw help cheatsheet modal.
-    fn draw_help_modal(&mut self, _scroll: usize, width: u16, height: u16) -> Result<()> {
+    fn draw_help_modal(&mut self, scroll: usize, width: u16, height: u16) -> Result<()> {
         let box_w = 74.min(width as usize);
         let box_h = 22.min(height as usize);
         if box_w < 6 || box_h < 4 {
@@ -1065,7 +1089,7 @@ impl Terminal {
             "  zk              Flash jump across visible screen",
             "  g. / gx / go    Dotfiles / xdg-open / open with program",
             "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
-            "  :d / :w / :q  Pending diff / Commit / Quit (:q! force)",
+            "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
         ];
 
         queue!(
@@ -1078,17 +1102,19 @@ impl Terminal {
             Print("┐")
         )?;
 
-        for (i, line) in lines.iter().enumerate() {
-            if i >= box_h - 2 {
-                break;
-            }
+        let inner_h = box_h - 2;
+        let max_scroll = lines.len().saturating_sub(inner_h);
+        let clamped_scroll = scroll.min(max_scroll);
+
+        for i in 0..inner_h {
+            let text = lines.get(clamped_scroll + i).copied().unwrap_or("");
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, (start_y + 1 + i) as u16),
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
                 SetForegroundColor(Color::White),
-                Print(safe_pad_truncate(line, box_w - 2)),
+                Print(safe_pad_truncate(text, box_w - 2)),
                 SetForegroundColor(self.theme.border_color),
                 Print("│")
             )?;

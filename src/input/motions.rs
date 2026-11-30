@@ -166,28 +166,16 @@ pub fn visual_char_range_for_row(
         return None;
     }
 
-    if line_wise {
+    if line_wise || r1 != r2 {
         return Some(0..line_len);
     }
 
-    if r1 == r2 {
-        if line_len == 0 {
-            Some(0..0)
-        } else {
-            let low = c1.min(line_len - 1);
-            let high = (c2.min(line_len - 1)) + 1;
-            Some(low..high)
-        }
-    } else if row == r1 {
-        Some(c1.min(line_len)..line_len)
-    } else if row == r2 {
-        if line_len == 0 {
-            Some(0..0)
-        } else {
-            Some(0..(c2.min(line_len - 1) + 1))
-        }
+    if line_len == 0 {
+        Some(0..0)
     } else {
-        Some(0..line_len)
+        let low = c1.min(line_len - 1);
+        let high = (c2.min(line_len - 1)) + 1;
+        Some(low..high)
     }
 }
 
@@ -246,5 +234,29 @@ mod tests {
             ch: '.',
         };
         assert_eq!(find_char_on_line(s, 8, tb_dot), Some(6));
+    }
+
+    #[test]
+    fn test_visual_char_range_for_row_single_and_multiline() {
+        // Single-line char-wise selection highlights exact inclusive slice
+        assert_eq!(
+            visual_char_range_for_row(1, 5, 1, 2, false, 1, 10),
+            Some(2..6)
+        );
+        assert_eq!(visual_char_range_for_row(1, 5, 1, 2, false, 0, 10), None);
+
+        // Multi-line char-wise selection highlights entire lines to match entry operators
+        assert_eq!(
+            visual_char_range_for_row(0, 4, 2, 1, false, 0, 8),
+            Some(0..8)
+        );
+        assert_eq!(
+            visual_char_range_for_row(0, 4, 2, 1, false, 1, 5),
+            Some(0..5)
+        );
+        assert_eq!(
+            visual_char_range_for_row(0, 4, 2, 1, false, 2, 6),
+            Some(0..6)
+        );
     }
 }

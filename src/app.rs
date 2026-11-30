@@ -1624,10 +1624,30 @@ impl App {
     }
 
     /// Help Modal event dispatching.
-    fn handle_help_modal(&mut self, key: KeyEvent, _scroll: usize) -> Result<()> {
+    fn handle_help_modal(&mut self, key: KeyEvent, scroll: usize) -> Result<()> {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.mode = Mode::Normal;
+            }
+            KeyCode::Char('j') => {
+                self.mode = Mode::HelpModal {
+                    scroll: (scroll + 1).min(15),
+                };
+            }
+            KeyCode::Char('k') => {
+                self.mode = Mode::HelpModal {
+                    scroll: scroll.saturating_sub(1),
+                };
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::HelpModal {
+                    scroll: (scroll + 5).min(15),
+                };
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::HelpModal {
+                    scroll: scroll.saturating_sub(5),
+                };
             }
             _ => {}
         }
