@@ -142,7 +142,32 @@ impl Terminal {
         match mode {
             Mode::ConfirmModal { scroll } => {
                 if let Some(plan) = pending_plan {
-                    self.draw_confirm_modal(plan, *scroll, width, height)?;
+                    self.draw_plan_modal(
+                        plan,
+                        *scroll,
+                        " Confirm Filesystem Changes Across Directories (:w) ",
+                        " [y / Enter] Apply all changes     [n / Esc] Cancel ",
+                        width,
+                        height,
+                    )?;
+                }
+            }
+            Mode::DiffModal { scroll } => {
+                if let Some(plan) = pending_plan {
+                    let plural = if plan.len() == 1 { "" } else { "s" };
+                    let title = format!(
+                        " Pending Diff & Changes (:d) — {} action{} ",
+                        plan.len(),
+                        plural
+                    );
+                    self.draw_plan_modal(
+                        plan,
+                        *scroll,
+                        &title,
+                        " [j/k] Scroll   [w] Apply (:w)   [q / Esc / Enter] Close ",
+                        width,
+                        height,
+                    )?;
                 }
             }
             Mode::ArchiveChoiceModal { selected, .. } => {
@@ -607,6 +632,7 @@ impl Terminal {
             Mode::Flash { .. } => (Color::Magenta, Color::White),
             Mode::OpenWith { .. } => (Color::Yellow, Color::Black),
             Mode::ConfirmModal { .. } => (Color::Red, Color::White),
+            Mode::DiffModal { .. } => (Color::Blue, Color::White),
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
             Mode::HelpModal { .. } => (Color::DarkGrey, Color::White),
         };
@@ -745,11 +771,13 @@ impl Terminal {
         Ok(())
     }
 
-    /// Draw interactive Diff Confirmation Popup across all modified directories.
-    fn draw_confirm_modal(
+    /// Draw scrollable FsPlan modal for `:w` confirmation or `:d` pending-diff inspection.
+    fn draw_plan_modal(
         &mut self,
         plan: &FsPlan,
         scroll: usize,
+        title_raw: &str,
+        footer_raw: &str,
         width: u16,
         height: u16,
     ) -> Result<()> {
@@ -762,7 +790,7 @@ impl Terminal {
         let start_x = (width as usize).saturating_sub(box_w) / 2;
         let start_y = (height as usize).saturating_sub(box_h) / 2;
 
-        let title = safe_truncate(" Confirm Filesystem Changes Across Directories (:w) ", box_w - 2);
+        let title = safe_truncate(title_raw, box_w - 2);
 
         // Top Border
         queue!(
@@ -780,18 +808,19 @@ impl Terminal {
 
         for (i, action) in items.iter().enumerate() {
             let row = start_y + 1 + i;
-            let (badge_color, desc) = match action {
-                crate::engine::FsAction::CreateFile { .. } => (self.theme.create_color, action.description()),
-                crate::engine::FsAction::CreateDir { .. } => (self.theme.create_color, action.description()),
-                crate::engine::FsAction::Rename { .. } => (self.theme.rename_color, action.description()),
-                crate::engine::FsAction::Move { .. } => (self.theme.move_color, action.description()),
-                crate::engine::FsAction::Copy { .. } => (self.theme.create_color, action.description()),
-                crate::engine::FsAction::Extract { .. } => (self.theme.move_color, action.description()),
-                crate::engine::FsAction::Compress { .. } => (self.theme.move_color, action.description()),
-                crate::engine::FsAction::ArchiveMismatch { .. } => (Color::Yellow, action.description()),
-                crate::engine::FsAction::ConvertArchive { .. } => (self.theme.move_color, action.description()),
-                crate::engine::FsAction::Delete { .. } => (self.theme.delete_color, action.description()),
+            let badge_color = match action {
+                crate::engine::FsAction::CreateFile { .. }
+                | crate::engine::FsAction::CreateDir { .. }
+                | crate::engine::FsAction::Copy { .. } => self.theme.create_color,
+                crate::engine::FsAction::Rename { .. } => self.theme.rename_color,
+                crate::engine::FsAction::Move { .. }
+                | crate::engine::FsAction::Extract { .. }
+                | crate::engine::FsAction::Compress { .. }
+                | crate::engine::FsAction::ConvertArchive { .. } => self.theme.move_color,
+                crate::engine::FsAction::ArchiveMismatch { .. } => Color::Yellow,
+                crate::engine::FsAction::Delete { .. } => self.theme.delete_color,
             };
+            let desc = action.description();
 
             let desc_chars = desc.chars().count();
             let max_w = box_w.saturating_sub(4);
@@ -834,7 +863,7 @@ impl Terminal {
             Print("┤")
         )?;
 
-        let footer_text = safe_truncate(" [y / Enter] Apply all changes     [n / Esc] Cancel ", box_w - 2);
+        let footer_text = safe_truncate(footer_raw, box_w - 2);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
@@ -1036,7 +1065,7 @@ impl Terminal {
             "  zk              Flash jump across visible screen",
             "  g. / gx / go    Dotfiles / xdg-open / open with program",
             "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
-            "  :w / :q / :q!   Commit changes / Quit / Force quit",
+            "  :d / :w / :q  Pending diff / Commit / Quit (:q! force)",
         ];
 
         queue!(

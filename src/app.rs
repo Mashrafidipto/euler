@@ -317,6 +317,10 @@ impl App {
                 let s = *scroll;
                 self.handle_confirm_modal(key, s, terminal)?;
             }
+            Mode::DiffModal { scroll } => {
+                let s = *scroll;
+                self.handle_diff_modal(key, s, terminal)?;
+            }
             Mode::ArchiveChoiceModal { selected, force } => {
                 let (sel, f) = (*selected, *force);
                 self.handle_archive_choice_modal(key, sel, f, terminal)?;
@@ -1052,6 +1056,18 @@ impl App {
         }
 
         match trimmed {
+            // :d / :diff to inspect pending filesystem changes without committing
+            "d" | "diff" => {
+                let plan = self.collect_all_diffs()?;
+                if plan.is_empty() {
+                    self.set_status("No pending changes across any directory");
+                    self.mode = Mode::Normal;
+                } else {
+                    self.pending_plan = Some(plan);
+                    self.mode = Mode::DiffModal { scroll: 0 };
+                }
+            }
+
             // :w to save changes (prompts on archive mismatch or deletions)
             "w" | "write" => {
                 let plan = self.collect_all_diffs()?;
@@ -1456,11 +1472,25 @@ impl App {
         Ok(())
     }
 
+    /// Clamp and advance modal scroll offset by `delta` lines within `self.pending_plan`.
+    fn scroll_plan_modal(&self, scroll: usize, delta: isize) -> usize {
+        let len = self.pending_plan.as_ref().map_or(0, |p| p.len());
+        if len == 0 {
+            return 0;
+        }
+        let max_scroll = len.saturating_sub(1);
+        if delta >= 0 {
+            scroll.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            scroll.saturating_sub(delta.unsigned_abs())
+        }
+    }
+
     /// Diff Confirmation Modal event dispatching.
     fn handle_confirm_modal(
         &mut self,
         key: KeyEvent,
-        mut scroll: usize,
+        scroll: usize,
         terminal: &mut Terminal,
     ) -> Result<()> {
         match key.code {
@@ -1481,15 +1511,68 @@ impl App {
                 self.mode = Mode::Normal;
             }
             KeyCode::Char('j') => {
-                if let Some(plan) = &self.pending_plan
-                    && scroll + 1 < plan.len() {
-                        scroll += 1;
-                        self.mode = Mode::ConfirmModal { scroll };
-                    }
+                self.mode = Mode::ConfirmModal {
+                    scroll: self.scroll_plan_modal(scroll, 1),
+                };
             }
             KeyCode::Char('k') => {
-                scroll = scroll.saturating_sub(1);
-                self.mode = Mode::ConfirmModal { scroll };
+                self.mode = Mode::ConfirmModal {
+                    scroll: self.scroll_plan_modal(scroll, -1),
+                };
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::ConfirmModal {
+                    scroll: self.scroll_plan_modal(scroll, 10),
+                };
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::ConfirmModal {
+                    scroll: self.scroll_plan_modal(scroll, -10),
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Pending Diff Preview Modal (`:d` / `:diff`) event dispatching.
+    fn handle_diff_modal(
+        &mut self,
+        key: KeyEvent,
+        scroll: usize,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                self.pending_plan = None;
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('w') => {
+                if let Some(plan) = self.pending_plan.take() {
+                    self.commit_or_prompt_plan(plan, false, false, Some(terminal))?;
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Char('j') => {
+                self.mode = Mode::DiffModal {
+                    scroll: self.scroll_plan_modal(scroll, 1),
+                };
+            }
+            KeyCode::Char('k') => {
+                self.mode = Mode::DiffModal {
+                    scroll: self.scroll_plan_modal(scroll, -1),
+                };
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::DiffModal {
+                    scroll: self.scroll_plan_modal(scroll, 10),
+                };
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mode = Mode::DiffModal {
+                    scroll: self.scroll_plan_modal(scroll, -10),
+                };
             }
             _ => {}
         }
@@ -3545,6 +3628,63 @@ mod tests {
         assert!(app.text_clipboard.is_none());
         assert_eq!(app.clipboard.len(), 2);
         assert!(app.active_buffer().lines.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_colon_diff_shows_pending_changes_and_closes_or_applies() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_colon_diff_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("old.txt"), "hello").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1. Clean workspace -> :d reports no pending changes and stays in Normal mode
+        app.execute_colon_command("d", &mut term).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.pending_plan.is_none());
+        let msg = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
+        assert!(msg.contains("No pending changes"), "Got: {}", msg);
+
+        // 2. Rename old.txt -> new.txt and add extra.txt -> :d opens DiffModal with 2 pending actions
+        app.active_buffer_mut().lines[0].text = "new.txt".to_string();
+        let mut created = crate::buffer::BufferLine::new_empty();
+        created.text = "extra.txt".to_string();
+        app.active_buffer_mut().lines.push(created);
+
+        app.execute_colon_command("d", &mut term).unwrap();
+        assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
+        assert_eq!(app.pending_plan.as_ref().map(|p| p.len()), Some(2));
+
+        // Scroll down/up inside DiffModal
+        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('j')), 0, &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::DiffModal { scroll: 1 });
+        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('k')), 1, &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
+
+        // Closing DiffModal with 'q' preserves uncommitted edits without touching disk
+        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('q')), 0, &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.pending_plan.is_none());
+        assert!(temp_dir.join("old.txt").exists());
+        assert!(!temp_dir.join("new.txt").exists());
+
+        // 3. Open :diff alias and apply via 'w'
+        app.execute_colon_command("diff", &mut term).unwrap();
+        assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
+        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('w')), 0, &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!temp_dir.join("old.txt").exists());
+        assert!(temp_dir.join("new.txt").exists());
+        assert!(temp_dir.join("extra.txt").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

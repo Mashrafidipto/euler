@@ -44,6 +44,9 @@ pub enum Mode {
     /// Diff Confirmation Modal: review pending changes across directories before writing to disk.
     ConfirmModal { scroll: usize },
 
+    /// Pending Diff Preview Modal (:d): inspect pending changes across directories without committing.
+    DiffModal { scroll: usize },
+
     /// Archive Format Mismatch Modal: warn and choose Convert (1), Wrap (2), or Rename (r).
     ArchiveChoiceModal { selected: usize, force: bool },
 
@@ -66,6 +69,7 @@ impl Mode {
             Mode::Flash { .. } => "FLASH",
             Mode::OpenWith { .. } => "OPEN WITH",
             Mode::ConfirmModal { .. } => "CONFIRM",
+            Mode::DiffModal { .. } => "DIFF",
             Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
             Mode::HelpModal { .. } => "HELP",
         }

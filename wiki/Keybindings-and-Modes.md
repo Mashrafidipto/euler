@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 10 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `Visual` (char-wise `v` & line-wise `V`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ArchiveChoiceModal`, and `HelpModal`.
+Euler implements 11 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `Visual` (char-wise `v` & line-wise `V`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `DiffModal`, `ArchiveChoiceModal`, and `HelpModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -94,6 +94,7 @@ Type characters to incrementally filter all visible columns; continuation charac
 
 | Command | Action |
 | :--- | :--- |
+| `:d` / `:diff` | Preview all pending filesystem changes across dirty columns without writing to disk |
 | `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` if deletions exist and `confirm_diff: true` |
 | `:w!` | Force commit all changes across all dirty columns without confirmation |
 | `:q` / `:quit` | Quit Euler (blocked with status warning if any column is dirty) |
@@ -108,8 +109,9 @@ Type characters to incrementally filter all visible columns; continuation charac
 
 ---
 
-## Confirm, Archive Choice & Help Modals
+## Diff, Confirm, Archive Choice & Help Modals
 
-- **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` scrolls the action list.
+- **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
+- **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** `Esc`, `q`, or `<Enter>` closes the modal.

@@ -36,7 +36,7 @@ src/
 │   └── undo.rs           # UndoAction (revert / reapply)
 ├── input/
 │   ├── mod.rs
-│   ├── mode.rs           # Mode enum (10 interactive modes) and FlashMatch
+│   ├── mode.rs           # Mode enum (11 interactive modes) and FlashMatch
 │   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, visual range helpers
 └── ui/
     ├── mod.rs
