@@ -17,6 +17,7 @@ pub const HELP: &str = r#"Euler: A buffer-centric TUI file manager inspired by o
 
 Usage:
     euler [PATH] or el [PATH]   Open directory (default: current directory)
+    euler --new [PATH]          Allow launching a nested Euler inside a subshell
     euler -h, --help            Show this help message
     euler -v, --version         Show version
 
@@ -41,28 +42,71 @@ Keybindings (Normal Mode):
     :q, :q!             Quit / Force quit
 "#;
 
-pub fn run() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Launch {
+        path: Option<PathBuf>,
+        allow_nested: bool,
+    },
+}
 
-    if args.len() > 1 {
-        match args[1].as_str() {
-            "-h" | "--help" => {
-                println!("{}", HELP);
-                return Ok(());
-            }
-            "-v" | "--version" => {
-                println!("Euler version {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
+fn parse_cli_args(args: &[String]) -> CliAction {
+    let mut allow_nested = false;
+    let mut path: Option<PathBuf> = None;
+
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => return CliAction::Help,
+            "-v" | "--version" => return CliAction::Version,
+            "--new" => allow_nested = true,
+            _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => {}
         }
     }
 
-    let target_dir = if args.len() > 1 {
-        PathBuf::from(&args[1])
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    CliAction::Launch { path, allow_nested }
+}
+
+/// Return a user-facing guard message when `EULER_LEVEL > 0` and `--new` was not passed.
+fn nesting_guard_message(euler_level: Option<&str>, allow_nested: bool) -> Option<String> {
+    if allow_nested {
+        return None;
+    }
+    let level = euler_level
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)?;
+    Some(format!(
+        "Already inside Euler (level {}). Press Ctrl-D or type 'exit' to resume (or pass --new to nest).",
+        level
+    ))
+}
+
+pub fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    let (target_dir, allow_nested) = match parse_cli_args(&args) {
+        CliAction::Help => {
+            println!("{}", HELP);
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("Euler version {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Launch { path, allow_nested } => {
+            let dir = path
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            (dir, allow_nested)
+        }
     };
+
+    let env_level = std::env::var("EULER_LEVEL").ok();
+    if let Some(msg) = nesting_guard_message(env_level.as_deref(), allow_nested) {
+        eprintln!("{}", msg);
+        return Ok(());
+    }
 
     let (config, config_warning) = Config::load_with_warning();
     let mut terminal = Terminal::init()?;
@@ -78,4 +122,37 @@ pub fn run() -> Result<()> {
 
     terminal.restore()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cli_args_and_nesting_guard() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(parse_cli_args(&s(&["el", "--help"])), CliAction::Help);
+        assert_eq!(parse_cli_args(&s(&["el", "-v"])), CliAction::Version);
+        assert_eq!(
+            parse_cli_args(&s(&["el", "--new", "/tmp"])),
+            CliAction::Launch {
+                path: Some(PathBuf::from("/tmp")),
+                allow_nested: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["el", "/tmp"])),
+            CliAction::Launch {
+                path: Some(PathBuf::from("/tmp")),
+                allow_nested: false,
+            }
+        );
+
+        assert_eq!(nesting_guard_message(None, false), None);
+        assert_eq!(nesting_guard_message(Some("0"), false), None);
+        assert_eq!(nesting_guard_message(Some("1"), true), None);
+        let msg = nesting_guard_message(Some("2"), false).unwrap();
+        assert!(msg.contains("Already inside Euler (level 2)"));
+    }
 }

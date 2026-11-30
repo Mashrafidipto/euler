@@ -1560,8 +1560,15 @@ impl App {
 
         terminal.suspend()?;
 
+        let current_level: usize = std::env::var("EULER_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let next_level = current_level + 1;
+
         let mut cmd = Command::new(&shell);
-        cmd.current_dir(&cwd);
+        cmd.current_dir(&cwd)
+            .env("EULER_LEVEL", next_level.to_string());
         if let Some(script) = shell_cmd {
             cmd.arg("-c").arg(script);
         }
@@ -2514,10 +2521,14 @@ mod tests {
         let mut app = App::new(&temp_dir, config).unwrap();
         let mut term = Terminal::headless();
 
-        // Successful shell command creates a file in active dir and reloads buffer
-        app.execute_colon_command("!touch created_by_shell.txt", &mut term)
+        // Successful shell command creates a file in active dir, sets EULER_LEVEL, and reloads buffer
+        app.execute_colon_command("!touch created_by_shell.txt; echo $EULER_LEVEL > level.txt", &mut term)
             .unwrap();
         assert!(temp_dir.join("created_by_shell.txt").exists());
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("level.txt")).unwrap().trim(),
+            "1"
+        );
         assert!(app
             .active_buffer()
             .lines
