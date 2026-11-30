@@ -280,7 +280,24 @@ impl FsPlan {
         };
 
         self.actions[idx] = replacement;
+        if !self.has_archive_mismatches() {
+            let current = std::mem::take(&mut self.actions);
+            if let Ok(reordered) = finalize_plan_actions(current.clone()) {
+                self.actions = reordered.actions;
+            } else {
+                self.actions = current;
+            }
+        }
         true
+    }
+}
+
+/// Construct a `Rename` (same parent) or `Move` (different parent) action.
+fn make_transfer_action(from: PathBuf, to: PathBuf) -> FsAction {
+    if from.parent() == to.parent() {
+        FsAction::Rename { from, to }
+    } else {
+        FsAction::Move { from, to }
     }
 }
 
@@ -432,58 +449,90 @@ pub fn compute_diff(
         }
     }
 
-    // 4. Cycle & chain ordering in Renames (e.g. A <-> B, A -> B -> C)
-    let ordered_renames = resolve_rename_cycles(renames)?;
-
-    // 5. Build final ordered action list using shared plan ordering
+    // 4. Build final ordered action list using shared cycle + dependency ordering
     let mut combined = deletes;
-    combined.extend(ordered_renames);
+    combined.extend(renames);
     combined.extend(non_renames);
 
     finalize_plan_actions(combined)
 }
 
-/// Reconcile cross-column/combined actions: validate no duplicate destinations and
-/// order deletions vs moves/creates safely.
-pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
-    let mut deletes = Vec::new();
-    let mut create_dirs = Vec::new();
-    let mut renames = Vec::new();
-    let mut moves = Vec::new();
-    let mut copies = Vec::new();
-    let mut extracts = Vec::new();
-    let mut compresses = Vec::new();
-    let mut mismatches = Vec::new();
-    let mut converts = Vec::new();
-    let mut create_files = Vec::new();
+/// An atomic execution unit used during dependency-ordered plan construction.
+struct PlanUnit {
+    actions: Vec<FsAction>,
+    writes: Vec<PathBuf>,
+    vacates: Vec<PathBuf>,
+    reads: Vec<PathBuf>,
+    deletes: Vec<PathBuf>,
+    transfer_edges: Vec<(PathBuf, PathBuf)>,
+    is_create_dir: bool,
+    rank: u8,
+    orig_idx: usize,
+}
 
-    for action in actions {
-        match action {
-            FsAction::Delete { .. } => deletes.push(action),
-            FsAction::CreateDir { .. } => create_dirs.push(action),
-            FsAction::Rename { .. } => renames.push(action),
-            FsAction::Move { .. } => moves.push(action),
-            FsAction::Copy { .. } => copies.push(action),
-            FsAction::Extract { .. } => extracts.push(action),
-            FsAction::Compress { .. } => compresses.push(action),
-            FsAction::ArchiveMismatch { .. } => mismatches.push(action),
-            FsAction::ConvertArchive { .. } => converts.push(action),
-            FsAction::CreateFile { .. } => create_files.push(action),
+impl PlanUnit {
+    fn from_single(action: FsAction, orig_idx: usize) -> Self {
+        let writes = action.target_path().map(Path::to_path_buf).into_iter().collect();
+        let vacates = action
+            .vacated_source()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        let reads = action.read_source().map(Path::to_path_buf).into_iter().collect();
+        let deletes = match &action {
+            FsAction::Delete { path, .. } => vec![path.clone()],
+            _ => Vec::new(),
+        };
+        let transfer_edges = match &action {
+            FsAction::Rename { from, to } | FsAction::Move { from, to } => {
+                vec![(from.clone(), to.clone())]
+            }
+            _ => Vec::new(),
+        };
+        let is_create_dir = matches!(action, FsAction::CreateDir { .. });
+        let rank = action_rank(&action);
+
+        Self {
+            actions: vec![action],
+            writes,
+            vacates,
+            reads,
+            deletes,
+            transfer_edges,
+            is_create_dir,
+            rank,
+            orig_idx,
         }
     }
 
+    fn all_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.writes
+            .iter()
+            .chain(self.reads.iter())
+            .chain(self.deletes.iter())
+    }
+}
+
+fn action_rank(action: &FsAction) -> u8 {
+    match action {
+        FsAction::Delete { .. } => 0,
+        FsAction::CreateDir { .. } => 1,
+        FsAction::Rename { .. } => 2,
+        FsAction::Move { .. } => 3,
+        FsAction::Copy { .. } => 4,
+        FsAction::Extract { .. } => 5,
+        FsAction::Compress { .. } => 6,
+        FsAction::ArchiveMismatch { .. } => 7,
+        FsAction::ConvertArchive { .. } => 8,
+        FsAction::CreateFile { .. } => 9,
+    }
+}
+
+/// Reconcile cross-column/combined actions: validate no duplicate destinations,
+/// stage rename/move cycles safely, and sort actions topologically by filesystem dependencies.
+pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
-    for action in create_dirs
-        .iter()
-        .chain(renames.iter())
-        .chain(moves.iter())
-        .chain(copies.iter())
-        .chain(extracts.iter())
-        .chain(compresses.iter())
-        .chain(mismatches.iter())
-        .chain(converts.iter())
-        .chain(create_files.iter())
-    {
+    for action in &actions {
         if let Some(target) = action.target_path()
             && !seen_targets.insert(target.to_path_buf())
         {
@@ -494,116 +543,83 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         }
     }
 
-    // Any Delete that is an ancestor of a Move/Rename/Copy/Extract/Compress/Convert/Mismatch source
-    // must execute AFTER those operations read/vacate it; all other Deletes execute first.
-    let read_or_move_sources: Vec<PathBuf> = renames
-        .iter()
-        .chain(moves.iter())
-        .chain(copies.iter())
-        .chain(extracts.iter())
-        .chain(compresses.iter())
-        .chain(mismatches.iter())
-        .chain(converts.iter())
-        .filter_map(|a| a.read_source().map(Path::to_path_buf))
-        .collect();
+    let mut transfers: Vec<(usize, PathBuf, PathBuf, FsAction)> = Vec::new();
+    let mut units: Vec<PlanUnit> = Vec::new();
 
-    let (post_deletes, pre_deletes): (Vec<_>, Vec<_>) = deletes.into_iter().partition(|a| {
-        if let FsAction::Delete { path, .. } = a {
-            read_or_move_sources.iter().any(|src| src.starts_with(path))
-        } else {
-            false
+    for (idx, action) in actions.into_iter().enumerate() {
+        match &action {
+            FsAction::Rename { from, to } | FsAction::Move { from, to } => {
+                transfers.push((idx, from.clone(), to.clone(), action));
+            }
+            _ => units.push(PlanUnit::from_single(action, idx)),
         }
-    });
+    }
 
-    // Creates targeting a path freed by a post_delete must run after post_deletes
-    let post_delete_paths: HashSet<PathBuf> = post_deletes
-        .iter()
-        .filter_map(|a| match a {
-            FsAction::Delete { path, .. } => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
+    units.extend(build_transfer_units(transfers));
 
-    let (deferred_dirs, immediate_dirs): (Vec<_>, Vec<_>) = create_dirs.into_iter().partition(|a| {
-        if let FsAction::CreateDir { path } = a {
-            post_delete_paths.iter().any(|del| path.starts_with(del))
-        } else {
-            false
-        }
-    });
-
-    let mut ordered = Vec::new();
-    ordered.extend(pre_deletes);
-    ordered.extend(immediate_dirs);
-    ordered.extend(renames);
-    ordered.extend(moves);
-    ordered.extend(copies);
-    ordered.extend(extracts);
-    ordered.extend(compresses);
-    ordered.extend(mismatches);
-    ordered.extend(converts);
-    ordered.extend(post_deletes);
-    ordered.extend(deferred_dirs);
-    ordered.extend(create_files);
-
+    let ordered = topological_order_units(units);
     Ok(FsPlan { actions: ordered })
 }
 
-/// Order non-cyclic rename chains in reverse dependency order and break rename cycles
-/// (such as A -> B and B -> A) using unique temporary filenames.
-fn resolve_rename_cycles(renames: Vec<FsAction>) -> Result<Vec<FsAction>> {
-    let mut result = Vec::new();
-    let mut rename_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+/// Convert `Rename` and `Move` edges into execution units, staging pure cycles
+/// (such as `A -> B` and `B -> A`, including cross-directory moves) through a unique temporary path.
+fn build_transfer_units(transfers: Vec<(usize, PathBuf, PathBuf, FsAction)>) -> Vec<PlanUnit> {
+    let mut units = Vec::new();
+    let mut transfer_map: BTreeMap<PathBuf, (PathBuf, usize, FsAction)> = BTreeMap::new();
     let mut in_degree: HashMap<PathBuf, usize> = HashMap::new();
 
-    for r in &renames {
-        if let FsAction::Rename { from, to } = r {
-            rename_map.insert(from.clone(), to.clone());
-            in_degree.entry(from.clone()).or_insert(0);
-            *in_degree.entry(to.clone()).or_insert(0) += 1;
+    for (idx, from, to, action) in transfers {
+        if transfer_map.contains_key(&from) {
+            units.push(PlanUnit::from_single(action, idx));
+            continue;
         }
+        transfer_map.insert(from.clone(), (to.clone(), idx, action));
+        in_degree.entry(from).or_insert(0);
+        *in_degree.entry(to).or_insert(0) += 1;
     }
 
     let mut visited: HashSet<PathBuf> = HashSet::new();
 
-    // 1. Process non-cyclic chains starting from nodes with in-degree 0 in reverse order
-    let starts: Vec<PathBuf> = rename_map
+    // 1. Non-cyclic edges starting from in-degree 0 nodes become individual units;
+    //    DAG dependency edges will order chains (B -> C before A -> B) safely.
+    let starts: Vec<PathBuf> = transfer_map
         .keys()
         .filter(|k| in_degree.get(*k).copied().unwrap_or(0) == 0)
         .cloned()
         .collect();
 
     for start in starts {
-        let mut chain_edges = Vec::new();
         let mut curr = start;
         while !visited.contains(&curr) {
-            let Some(next) = rename_map.get(&curr).cloned() else {
+            let Some((next, idx, action)) = transfer_map.get(&curr).cloned() else {
                 break;
             };
-            visited.insert(curr.clone());
-            chain_edges.push(FsAction::Rename {
-                from: curr,
-                to: next.clone(),
-            });
+            visited.insert(curr);
+            units.push(PlanUnit::from_single(action, idx));
             curr = next;
         }
-        result.extend(chain_edges.into_iter().rev());
     }
 
-    // 2. Process remaining nodes (pure cycles) using a temporary staging path
-    let remaining: Vec<PathBuf> = rename_map.keys().cloned().collect();
+    // 2. Remaining unvisited nodes form pure directed cycles -> stage atomically through temp path
+    let remaining: Vec<PathBuf> = transfer_map.keys().cloned().collect();
     for start in remaining {
         if visited.contains(&start) {
             continue;
         }
 
         let mut chain = Vec::new();
+        let mut min_idx = usize::MAX;
+        let mut has_move = false;
         let mut curr = start.clone();
         while !visited.contains(&curr) {
-            let Some(next) = rename_map.get(&curr).cloned() else {
+            let Some((next, idx, action)) = transfer_map.get(&curr).cloned() else {
                 break;
             };
             visited.insert(curr.clone());
+            min_idx = min_idx.min(idx);
+            if matches!(action, FsAction::Move { .. }) {
+                has_move = true;
+            }
             chain.push(curr);
             curr = next;
         }
@@ -621,37 +637,159 @@ fn resolve_rename_cycles(renames: Vec<FsAction>) -> Result<Vec<FsAction>> {
                 counter += 1;
             }
 
-            // Stage chain[0] -> tmp, shift chain[len-1] -> chain[0], ..., chain[1] -> chain[2],
-            // then tmp -> chain[1].
-            result.push(FsAction::Rename {
-                from: chain[0].clone(),
-                to: temp_path.clone(),
-            });
+            let mut staged_actions = Vec::with_capacity(chain.len() + 1);
+            staged_actions.push(make_transfer_action(chain[0].clone(), temp_path.clone()));
 
+            let mut transfer_edges = Vec::with_capacity(chain.len());
             for i in (1..chain.len()).rev() {
                 let next_idx = (i + 1) % chain.len();
-                result.push(FsAction::Rename {
-                    from: chain[i].clone(),
-                    to: chain[next_idx].clone(),
-                });
+                staged_actions.push(make_transfer_action(
+                    chain[i].clone(),
+                    chain[next_idx].clone(),
+                ));
+            }
+            for i in 0..chain.len() {
+                let next_idx = (i + 1) % chain.len();
+                transfer_edges.push((chain[i].clone(), chain[next_idx].clone()));
             }
 
-            result.push(FsAction::Rename {
-                from: temp_path,
-                to: chain[1].clone(),
+            staged_actions.push(make_transfer_action(temp_path, chain[1].clone()));
+
+            units.push(PlanUnit {
+                actions: staged_actions,
+                writes: chain.clone(),
+                vacates: chain.clone(),
+                reads: chain,
+                deletes: Vec::new(),
+                transfer_edges,
+                is_create_dir: false,
+                rank: if has_move { 3 } else { 2 },
+                orig_idx: min_idx,
             });
         } else {
-            // Fallback for any degenerate non-cycle edge
-            for i in (0..chain.len()).rev() {
-                if let Some(to) = rename_map.get(&chain[i]) {
-                    result.push(FsAction::Rename {
-                        from: chain[i].clone(),
-                        to: to.clone(),
-                    });
+            for node in chain {
+                if let Some((_, idx, action)) = transfer_map.get(&node).cloned() {
+                    units.push(PlanUnit::from_single(action, idx));
                 }
             }
         }
     }
 
-    Ok(result)
+    units
+}
+
+/// Order execution units using Kahn's topological sort with `(rank, orig_idx)` priority.
+fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
+    let n = units.len();
+    if n <= 1 {
+        return units.into_iter().flat_map(|u| u.actions).collect();
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<usize> = vec![0; n];
+
+    let mut add_edge = |from: usize, to: usize| {
+        if from != to && !adj[from].contains(&to) {
+            adj[from].push(to);
+            in_deg[to] += 1;
+        }
+    };
+
+    let transfer_srcs: HashSet<PathBuf> = units
+        .iter()
+        .flat_map(|u| u.transfer_edges.iter().map(|(src, _)| src.clone()))
+        .collect();
+
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+
+            // 1. Vacating a path must happen before writing to that path (or inside a deleted dir)
+            for vac in &units[i].vacates {
+                for w in &units[j].writes {
+                    let writes_under_deleted = units[i].deletes.contains(vac)
+                        && w.starts_with(vac)
+                        && !units[j].reads.iter().any(|r| r.starts_with(vac));
+                    if w == vac || writes_under_deleted {
+                        add_edge(i, j);
+                    }
+                }
+            }
+
+            // 2. Reading from (or deleting inside) a directory must happen before deleting that directory
+            for del in &units[j].deletes {
+                if units[i].reads.iter().any(|r| r.starts_with(del))
+                    || units[i]
+                        .deletes
+                        .iter()
+                        .any(|d| d != del && d.starts_with(del))
+                {
+                    add_edge(i, j);
+                }
+            }
+
+            // 3. Operations strictly inside a renamed/moved source directory must run BEFORE that
+            //    directory is moved; fresh writes strictly inside a non-vacated destination run AFTER.
+            for (src, dst) in &units[j].transfer_edges {
+                let touches_src = units[i].all_paths().any(|p| p != src && p.starts_with(src));
+                if touches_src {
+                    add_edge(i, j);
+                } else if !transfer_srcs.contains(dst)
+                    && !units[i].reads.iter().any(|r| r != dst && r.starts_with(dst))
+                    && !units[i]
+                        .deletes
+                        .iter()
+                        .any(|d| d != dst && d.starts_with(dst))
+                    && units[i].writes.iter().any(|w| w != dst && w.starts_with(dst))
+                {
+                    add_edge(j, i);
+                }
+            }
+
+            // 4. Parent CreateDir must run before writes strictly inside it
+            if units[i].is_create_dir {
+                for dir in &units[i].writes {
+                    if units[j].writes.iter().any(|w| w != dir && w.starts_with(dir)) {
+                        add_edge(i, j);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut emitted = vec![false; n];
+    let mut ordered_units = Vec::with_capacity(n);
+
+    while ordered_units.len() < n {
+        // Pick ready unit (in_deg == 0) with lowest (rank, orig_idx); fall back to lowest
+        // remaining unit if a contradictory cycle exists.
+        let next_idx = (0..n)
+            .filter(|&i| !emitted[i] && in_deg[i] == 0)
+            .min_by_key(|&i| (units[i].rank, units[i].orig_idx))
+            .or_else(|| {
+                (0..n)
+                    .filter(|&i| !emitted[i])
+                    .min_by_key(|&i| (units[i].rank, units[i].orig_idx))
+            });
+
+        let Some(u) = next_idx else {
+            break;
+        };
+        emitted[u] = true;
+        ordered_units.push(u);
+        for &v in &adj[u] {
+            in_deg[v] = in_deg[v].saturating_sub(1);
+        }
+    }
+
+    let mut unit_opts: Vec<Option<PlanUnit>> = units.into_iter().map(Some).collect();
+    let mut ordered_actions = Vec::new();
+    for u in ordered_units {
+        if let Some(unit) = unit_opts[u].take() {
+            ordered_actions.extend(unit.actions);
+        }
+    }
+    ordered_actions
 }

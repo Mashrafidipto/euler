@@ -256,3 +256,88 @@ fn test_clearing_existing_line_text_detects_deletion() {
         }]
     );
 }
+
+#[test]
+fn test_cross_directory_move_cycles_chains_and_parent_child_ordering() {
+    use euler::engine::finalize_plan_actions;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_cross_move_order_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let dir_a = temp_dir.join("dir_a");
+    let dir_b = temp_dir.join("dir_b");
+    let dir_c = temp_dir.join("dir_c");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_c).unwrap();
+
+    // 1. Cross-directory swap: dir_a/x.txt <-> dir_b/x.txt, plus chain dir_b/m.txt -> dir_c/m.txt and dir_a/m.txt -> dir_b/m.txt
+    fs::write(dir_a.join("x.txt"), "from_a").unwrap();
+    fs::write(dir_b.join("x.txt"), "from_b").unwrap();
+    fs::write(dir_a.join("m.txt"), "m_a").unwrap();
+    fs::write(dir_b.join("m.txt"), "m_b").unwrap();
+
+    let plan = finalize_plan_actions(vec![
+        FsAction::Move {
+            from: dir_a.join("x.txt"),
+            to: dir_b.join("x.txt"),
+        },
+        FsAction::Move {
+            from: dir_b.join("x.txt"),
+            to: dir_a.join("x.txt"),
+        },
+        FsAction::Move {
+            from: dir_a.join("m.txt"),
+            to: dir_b.join("m.txt"),
+        },
+        FsAction::Move {
+            from: dir_b.join("m.txt"),
+            to: dir_c.join("m.txt"),
+        },
+    ])
+    .unwrap();
+    execute_plan(&plan, false).unwrap();
+
+    assert_eq!(fs::read_to_string(dir_a.join("x.txt")).unwrap(), "from_b");
+    assert_eq!(fs::read_to_string(dir_b.join("x.txt")).unwrap(), "from_a");
+    assert!(!dir_a.join("m.txt").exists());
+    assert_eq!(fs::read_to_string(dir_b.join("m.txt")).unwrap(), "m_a");
+    assert_eq!(fs::read_to_string(dir_c.join("m.txt")).unwrap(), "m_b");
+
+    // 2. Parent directory rename alongside child rename/move/create inside that directory
+    fs::write(dir_a.join("inner.txt"), "inner_data").unwrap();
+    fs::write(dir_a.join("extract_me.txt"), "moving_out").unwrap();
+
+    let plan2 = finalize_plan_actions(vec![
+        FsAction::Rename {
+            from: dir_a.clone(),
+            to: temp_dir.join("dir_a_renamed"),
+        },
+        FsAction::Rename {
+            from: dir_a.join("inner.txt"),
+            to: dir_a.join("inner_renamed.txt"),
+        },
+        FsAction::Move {
+            from: dir_a.join("extract_me.txt"),
+            to: temp_dir.join("extracted.txt"),
+        },
+        FsAction::CreateFile {
+            path: dir_a.join("brand_new.txt"),
+        },
+    ])
+    .unwrap();
+    execute_plan(&plan2, false).unwrap();
+
+    assert!(!dir_a.exists());
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("dir_a_renamed/inner_renamed.txt")).unwrap(),
+        "inner_data"
+    );
+    assert!(temp_dir.join("dir_a_renamed/brand_new.txt").exists());
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("extracted.txt")).unwrap(),
+        "moving_out"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
