@@ -13,7 +13,7 @@ use crate::input::{
 use crate::ui::Terminal;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -33,6 +33,7 @@ pub struct ClipboardItem {
 pub enum GlobalUndoEntry {
     BufferEdit {
         columns: Vec<DirectoryBuffer>,
+        stashed_buffers: BTreeMap<PathBuf, DirectoryBuffer>,
         active_col: usize,
         view_offset: usize,
         clipboard: Vec<ClipboardItem>,
@@ -47,6 +48,9 @@ pub enum GlobalUndoEntry {
 pub struct App {
     /// Active directory columns open side-by-side (up to 4 in a row like mini.files).
     pub columns: Vec<DirectoryBuffer>,
+
+    /// Dirty directory buffers closed/replaced during navigation, preserved in memory until `:w`.
+    pub stashed_buffers: BTreeMap<PathBuf, DirectoryBuffer>,
 
     /// Index of the currently focused column (0 <= active_col < columns.len()).
     pub active_col: usize,
@@ -77,6 +81,7 @@ impl App {
         let (opener_tx, opener_rx) = mpsc::channel();
         let mut app = Self {
             columns: vec![root_buffer],
+            stashed_buffers: BTreeMap::new(),
             active_col: 0,
             view_offset: 0,
             config,
@@ -125,6 +130,30 @@ impl App {
         self.status_msg.as_ref().map(|(msg, _)| msg.clone())
     }
 
+    /// Preserve a modified buffer in [`Self::stashed_buffers`] before closing or replacing its pane.
+    fn stash_if_dirty(&mut self, buf: DirectoryBuffer) {
+        if buf.is_dirty() {
+            self.stashed_buffers.insert(buf.current_dir.clone(), buf);
+        } else {
+            self.stashed_buffers.remove(&buf.current_dir);
+        }
+    }
+
+    /// Restore a stashed dirty buffer for `path` if present, or load a fresh [`DirectoryBuffer`] from disk.
+    fn load_or_unstash_buffer(&mut self, path: &Path) -> Result<DirectoryBuffer> {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(buf) = self.stashed_buffers.remove(&canon) {
+            return Ok(buf);
+        }
+        DirectoryBuffer::load(&canon, self.config.show_hidden, self.config.natural_sort)
+    }
+
+    /// Count all dirty directory buffers across visible panes and stashed background buffers.
+    fn dirty_dir_count(&self) -> usize {
+        self.columns.iter().filter(|c| c.is_dirty()).count()
+            + self.stashed_buffers.values().filter(|c| c.is_dirty()).count()
+    }
+
     /// Ensure the column to the right shows the directory under the active cursor.
     fn ensure_child_preview(&mut self) {
         if self.active_col >= self.columns.len() {
@@ -151,36 +180,23 @@ impl App {
         };
 
         if let Some(child_path) = child_path_opt
-            && child_path.is_dir() {
-                let next_col = self.active_col + 1;
-                if next_col < self.columns.len() {
-                    // Update next column if its path changed and it's not modified
-                    if self.columns[next_col].current_dir != child_path
-                        && !self.columns[next_col].is_dirty()
-                        && let Ok(buf) = DirectoryBuffer::load(
-                            &child_path,
-                            self.config.show_hidden,
-                            self.config.natural_sort,
-                        ) {
-                            self.columns[next_col] = buf;
-                            // Clean up stale grandchild columns if not modified
-                            if next_col + 1 < self.columns.len()
-                                && !self.columns[next_col + 1].is_dirty()
-                            {
-                                self.columns.truncate(next_col + 1);
-                            }
-                        }
-                } else {
-                    // Open as new adjacent column (even beyond 4 so the 4-col viewport can slide right)
-                    if let Ok(buf) = DirectoryBuffer::load(
-                        &child_path,
-                        self.config.show_hidden,
-                        self.config.natural_sort,
-                    ) {
-                        self.columns.push(buf);
+            && child_path.is_dir()
+        {
+            let next_col = self.active_col + 1;
+            if next_col < self.columns.len() {
+                if self.columns[next_col].current_dir != child_path
+                    && let Ok(buf) = self.load_or_unstash_buffer(&child_path)
+                {
+                    let removed: Vec<DirectoryBuffer> = self.columns.drain(next_col..).collect();
+                    for old in removed {
+                        self.stash_if_dirty(old);
                     }
+                    self.columns.push(buf);
                 }
+            } else if let Ok(buf) = self.load_or_unstash_buffer(&child_path) {
+                self.columns.push(buf);
             }
+        }
         self.adjust_viewport_for_active_col();
         // Note: When cursor is on a file (child_path_opt is None), do NOT close
         // or truncate adjacent columns. Keep open folders viewable side-by-side.
@@ -234,6 +250,7 @@ impl App {
 
             if needs_render {
                 terminal.cursorline = self.config.cursorline;
+                let stashed_dirty = self.stashed_buffers.values().filter(|c| c.is_dirty()).count();
                 terminal.render(
                     &mut self.columns,
                     self.active_col,
@@ -241,6 +258,7 @@ impl App {
                     &self.mode,
                     self.pending_plan.as_ref(),
                     status_msg.as_deref(),
+                    stashed_dirty,
                 )?;
                 needs_render = false;
             }
@@ -375,11 +393,7 @@ impl App {
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
 
-                        if let Ok(mut parent_buf) = DirectoryBuffer::load(
-                            &parent_path,
-                            self.config.show_hidden,
-                            self.config.natural_sort,
-                        ) {
+                        if let Ok(mut parent_buf) = self.load_or_unstash_buffer(&parent_path) {
                             // Position cursor in parent onto the folder we just came from
                             if let Some(pos) = parent_buf
                                 .lines
@@ -1025,12 +1039,13 @@ impl App {
         Ok(())
     }
 
-    /// Collect diffs from ALL modified open directories and compute combined plan.
+    /// Collect diffs from ALL modified open and stashed directories and compute combined plan.
     fn collect_all_diffs(&self) -> Result<FsPlan> {
         let mut combined_actions = Vec::new();
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
-        for col in &self.columns {
-            if col.is_dirty() {
+        for col in self.columns.iter().chain(self.stashed_buffers.values()) {
+            if seen_dirs.insert(col.current_dir.clone()) && col.is_dirty() {
                 let plan = compute_diff(&col.current_dir, &col.baseline, &col.lines)?;
                 combined_actions.extend(plan.actions);
             }
@@ -1115,7 +1130,7 @@ impl App {
 
             // :q to quit
             "q" | "quit" => {
-                let dirty_count = self.columns.iter().filter(|c| c.is_dirty()).count();
+                let dirty_count = self.dirty_dir_count();
                 if dirty_count > 0 {
                     self.set_status(format!(
                         "{} directories have unsaved edits! Use :w to save or :q! to force quit.",
@@ -1774,31 +1789,22 @@ impl App {
         self.ensure_child_preview();
     }
 
-    /// Focus or load the child directory column on the right.
+    /// Focus or load the child directory column on the right, stashing any closed dirty panes.
     fn enter_child_dir(&mut self, target_path: &Path) {
         let next_col = self.active_col + 1;
         if next_col < self.columns.len() && self.columns[next_col].current_dir == target_path {
             self.active_col += 1;
             self.ensure_child_preview();
-        } else if next_col < self.columns.len()
-            && self.columns[next_col..].iter().any(|c| c.is_dirty())
-        {
-            self.set_status(
-                "Error: open sub-column has unsaved edits! Save (:w) or discard (:e) first.",
-            );
         } else {
-            match DirectoryBuffer::load(
-                target_path,
-                self.config.show_hidden,
-                self.config.natural_sort,
-            ) {
+            match self.load_or_unstash_buffer(target_path) {
                 Ok(buf) => {
                     if next_col < self.columns.len() {
-                        self.columns[next_col] = buf;
-                        self.columns.truncate(next_col + 1);
-                    } else {
-                        self.columns.push(buf);
+                        let removed: Vec<DirectoryBuffer> = self.columns.drain(next_col..).collect();
+                        for old in removed {
+                            self.stash_if_dirty(old);
+                        }
                     }
+                    self.columns.push(buf);
                     self.active_col += 1;
                     self.ensure_child_preview();
                 }
@@ -1813,16 +1819,17 @@ impl App {
         }
     }
 
-    /// Save current global state (all columns, focus, viewport, clipboard) onto the global undo timeline.
+    /// Save current global state (all columns, stashed buffers, focus, viewport, clipboard) onto the global undo timeline.
     fn push_undo_snapshot(&mut self) {
         self.undo_history.push(self.capture_buffer_snapshot());
         self.redo_history.clear();
     }
 
-    /// Capture a full snapshot of columns, viewport focus, and clipboards as a [`GlobalUndoEntry::BufferEdit`].
+    /// Capture a full snapshot of columns, stashed buffers, viewport focus, and clipboards as a [`GlobalUndoEntry::BufferEdit`].
     fn capture_buffer_snapshot(&self) -> GlobalUndoEntry {
         GlobalUndoEntry::BufferEdit {
             columns: self.columns.clone(),
+            stashed_buffers: self.stashed_buffers.clone(),
             active_col: self.active_col,
             view_offset: self.view_offset,
             clipboard: self.clipboard.clone(),
@@ -1835,6 +1842,7 @@ impl App {
         let current = self.capture_buffer_snapshot();
         if let GlobalUndoEntry::BufferEdit {
             columns,
+            stashed_buffers,
             active_col,
             view_offset,
             clipboard,
@@ -1842,6 +1850,7 @@ impl App {
         } = entry
         {
             self.columns = columns;
+            self.stashed_buffers = stashed_buffers;
             self.active_col = active_col;
             self.view_offset = view_offset;
             self.clipboard = clipboard;
@@ -1930,6 +1939,7 @@ impl App {
             self.redo_history.clear();
         }
 
+        self.stashed_buffers.clear();
         self.reload_columns_after_fs_change();
         self.set_status(format!(
             "Successfully applied {} changes across directories",
@@ -2537,6 +2547,7 @@ mod tests {
         let (opener_tx, opener_rx) = mpsc::channel();
         let mut app = App {
             columns: vec![buf_a, buf_b],
+            stashed_buffers: BTreeMap::new(),
             active_col: 0,
             view_offset: 0,
             config,
@@ -3857,41 +3868,49 @@ mod tests {
     }
 
     #[test]
-    fn test_dirty_subcolumn_guard_and_modifier_input_filtering() {
+    fn test_dirty_subcolumn_stashes_on_switch_and_modifier_input_filtering() {
         let temp_dir =
-            std::env::temp_dir().join(format!("euler_guard_mod_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("euler_stash_mod_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         let dir_a = temp_dir.join("dir_a");
         let dir_b = temp_dir.join("dir_b");
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
         fs::write(dir_a.join("inside.txt"), "hello").unwrap();
+        fs::write(dir_a.join("trash_me.txt"), "bye").unwrap();
 
-        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let config = Config {
+            trash_deletes: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, config).unwrap();
         let mut term = Terminal::headless();
 
-        // Open dir_a in col 1 and dirty it
+        // Open dir_a in col 1, rename inside.txt and delete trash_me.txt
         app.columns[0].cursor_row = 0; // dir_a
         app.ensure_child_preview();
         app.active_col = 1;
         app.active_buffer_mut().lines[0].text = "renamed.txt".to_string();
+        app.active_buffer_mut().cursor_row = 1;
+        let _ = app.active_buffer_mut().delete_line(); // deletes trash_me.txt
         assert!(app.columns[1].is_dirty());
 
-        // Returning to col 0 and re-entering dir_a works, whereas switching into dir_b is blocked
+        // Switching to dir_b via enter_child_dir succeeds, closes dir_a pane, and preserves edits in memory
+        app.active_col = 0;
+        app.enter_child_dir(&dir_b);
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.columns[1].current_dir, dir_b);
+        assert_eq!(app.dirty_dir_count(), 1);
+        assert!(app.stashed_buffers.contains_key(&dir_a));
+
+        // Re-entering dir_a restores the exact dirty buffer
         app.active_col = 0;
         app.enter_child_dir(&dir_a);
         assert_eq!(app.active_col, 1);
-
-        app.active_col = 0;
-        app.enter_child_dir(&dir_b);
-        assert_eq!(app.active_col, 0);
-        assert_eq!(app.columns[1].current_dir, dir_a);
-        assert!(app.columns[1].is_dirty());
-        let status = app.status_msg.as_ref().map(|(m, _)| m.as_str()).unwrap_or("");
-        assert!(status.starts_with("Error:"), "Expected dirty warning, got: {}", status);
+        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+        assert!(!app.stashed_buffers.contains_key(&dir_a));
 
         // Ctrl-c / Alt-x in Insert mode must not insert characters into filename
-        app.active_col = 1;
         app.mode = Mode::Insert;
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut term)
             .unwrap();
@@ -3905,6 +3924,14 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL), &mut term)
             .unwrap();
         assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+
+        // Switch back to dir_b again and commit :w! from dir_b — stashed dir_a changes still apply!
+        app.active_col = 0;
+        app.enter_child_dir(&dir_b);
+        app.execute_colon_command("w!", &mut term).unwrap();
+        assert!(dir_a.join("renamed.txt").exists());
+        assert!(!dir_a.join("trash_me.txt").exists());
+        assert_eq!(app.dirty_dir_count(), 0);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

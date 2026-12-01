@@ -101,6 +101,7 @@ impl Terminal {
     }
 
     /// Render multi-column view (up to 4 directories in a row like mini.files).
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         columns: &mut [DirectoryBuffer],
@@ -109,6 +110,7 @@ impl Terminal {
         mode: &Mode,
         pending_plan: Option<&FsPlan>,
         status_msg: Option<&str>,
+        stashed_dirty: usize,
     ) -> Result<()> {
         let (width, height) = self.size();
         if (width, height) != self.last_size {
@@ -127,7 +129,7 @@ impl Terminal {
 
         let active_buf = &columns[active_col];
         let active_dir = active_buf.current_dir.clone();
-        let total_dirty: usize = columns.iter().filter(|c| c.is_dirty()).count();
+        let total_dirty: usize = columns.iter().filter(|c| c.is_dirty()).count() + stashed_dirty;
 
         // 1. Draw Global Top Header
         self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
