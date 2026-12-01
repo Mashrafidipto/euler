@@ -59,7 +59,7 @@ Inside `euler::run()`:
    - Looks in `$XDG_CONFIG_HOME/euler/config.yaml` (or `~/.config/euler/config.yaml`, falling back to `config.yml`).
    - Empty or comment-only files return `Config::default()`.
    - Missing keys fall back to defaults via `#[serde(default)]`.
-   - `default_editor` defaults to `$EDITOR`, then `$VISUAL`, then `""` (empty means `l` falls back to `config.opener`, i.e., `xdg-open`).
+   - `default_editor` (also accepts YAML alias `editor`; empty/`null` values fall back to `$EDITOR`, then `$VISUAL`, then `""` where `l` uses `config.opener`, i.e., `xdg-open`).
    - Invalid YAML never crashes startup; instead `config_warning` is shown in the bottom status bar.
 4. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
 5. **Initial load (`App::new`):** Loads the target directory into `columns[0]` and immediately calls `ensure_child_preview()` so if row 0 is a subdirectory, `columns[1]` opens automatically.
@@ -196,7 +196,7 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 ## 8. Symlinks, External Openers & Subshells
 
 - **Symlink resolution (`App::resolve_selected_target`):** Checks `fs::symlink_metadata`. If the entry is a symlink, calls `fs::canonicalize` so `l`, `<Enter>`, `gx`, and `go` open the original target (and `ensure_child_preview` previews symlinked directories). Broken/cyclic symlinks read the raw link via `fs::read_link` and show `Error: cannot open link '<name>' -> '<target>': ...`.
-- **Detached openers (`spawn_detached_program`):** `<Enter>`, `gx`, `go` (GUI apps), and `l` (when `default_editor` is empty or missing) spawn with null stdin/stdout and piped stderr on a background waiter thread that reports non-zero exit errors back via `opener_tx` → `opener_rx`.
+- **Detached openers (`spawn_detached_program`):** `<Enter>`, `gx`, `go` (GUI apps), and `l` (when `default_editor` / `$EDITOR` / `$VISUAL` are all empty) spawn with null stdin/stdout and piped stderr on a background waiter thread that reports non-zero exit errors back via `opener_tx` → `opener_rx`. Explicitly configured editors expand `~/`, resolve `"neovim"` → `"nvim"` if needed, and report an error status if still missing instead of falling back silently to `xdg-open`.
 - **Interactive programs & subshells (`launch_terminal_program`, `run_in_terminal_shell`):** Call `terminal.suspend()`, inherit stdio, run the program/shell, and call `terminal.resume()`. Subshells (`gt`, `:sh`, `:!`, `:!<cmd>`) set `current_dir` to the active column and increment `EULER_LEVEL`.
 
 ---

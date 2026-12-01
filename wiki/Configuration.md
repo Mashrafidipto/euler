@@ -42,13 +42,14 @@ cursorline: true
 
 ## Default Editor Resolution
 
-When `config.yaml` omits `default_editor` (or uses `Config::default()`):
+When `config.yaml` omits `default_editor` (or leaves `default_editor` empty/`null`; the YAML alias `editor` is also accepted):
 1. Checks `$EDITOR` (ignoring empty/whitespace-only values).
 2. Falls back to `$VISUAL` (ignoring empty/whitespace-only values).
 3. Defaults to `""` (empty string) — **not** a hardcoded editor.
 
-When opening a file with `l`:
-- If `default_editor` is empty, or if spawning its binary fails with `NotFound`, Euler automatically falls back to `config.opener` (`xdg-open`).
+When opening a file (or `.`) with `l`:
+- If `default_editor` resolves to empty, Euler falls back to `config.opener` (`xdg-open`).
+- When an editor is configured, Euler expands leading `~/`, checks `$PATH` (plus `~/.local/share/bob/nvim-bin`, `~/.local/bin`, `~/.cargo/bin`), maps `"neovim"` to `"nvim"` if no `neovim` executable exists, and shows an explicit `Error:` status if the binary still cannot be found instead of silently opening `xdg-open`.
 
 ---
 

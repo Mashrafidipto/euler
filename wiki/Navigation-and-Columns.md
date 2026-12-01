@@ -39,13 +39,13 @@ When opening an item via `l`, `<Enter>`, `gx`, or `go`:
 
 | Key | On `.` (Current Directory) | On Child Directory (or Symlink to Dir) | On File (or Symlink to File) |
 | :--- | :--- | :--- | :--- |
-| **`l`** | Opens `current_dir` in `config.default_editor` (falls back to `config.opener`) | Enters child column | Opens resolved file in `config.default_editor`; falls back to `config.opener` (`xdg-open`) if unset or binary not found |
+| **`l`** | Opens `current_dir` in `config.default_editor` (falls back to `config.opener` if unset) | Enters child column | Opens resolved file in `config.default_editor` (resolving `~/`, `"neovim"` → `"nvim"`); falls back to `config.opener` if unset, or shows an error if missing |
 | **`<Enter>`** | Opens `current_dir` with `config.opener` (`xdg-open`) detached | Enters child column | Opens resolved file with `config.opener` (`xdg-open`) detached |
 | **`gx`** | Opens `current_dir` with `config.opener` | Opens resolved dir with `config.opener` | Opens resolved file with `config.opener` (`xdg-open`) detached |
 | **`go`** | Prompts `Open with: ` and opens `current_dir` | Prompts `Open with: ` and opens resolved dir in specified program | Prompts `Open with: ` and opens resolved file in specified program |
 
 ### Terminal vs. GUI Detection in `go`
-`App::is_terminal_program` suspends the TUI for interactive terminal programs (matching the configured `default_editor` binary or `vi`, `vim`, `nvim`, `nano`, `micro`, `hx`, `helix`, `kak`, `pico`, `joe`, `ed`, `less`, `more`, `view`, `man`) and spawns all other programs detached with asynchronous error reporting over `opener_tx`/`opener_rx`.
+`App::is_terminal_program` suspends the TUI for interactive terminal programs (matching the configured `default_editor` binary or `vi`, `vim`, `nvim`, `neovim`, `nano`, `micro`, `hx`, `helix`, `kak`, `pico`, `joe`, `ed`, `less`, `more`, `view`, `man`) and spawns all other programs detached with asynchronous error reporting over `opener_tx`/`opener_rx`.
 
 ---
 

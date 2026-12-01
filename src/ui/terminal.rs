@@ -21,6 +21,7 @@ pub struct Terminal {
     stdout: BufWriter<Stdout>,
     pub theme: Theme,
     is_active: bool,
+    is_headless: bool,
     pub cursorline: bool,
     last_size: (u16, u16),
 }
@@ -40,6 +41,7 @@ impl Terminal {
             stdout,
             theme: Theme::default(),
             is_active: true,
+            is_headless: false,
             cursorline: true,
             last_size: size,
         })
@@ -52,6 +54,7 @@ impl Terminal {
             stdout: BufWriter::new(stdout()),
             theme: Theme::default(),
             is_active: false,
+            is_headless: true,
             cursorline: true,
             last_size: (80, 24),
         }
@@ -64,6 +67,9 @@ impl Terminal {
 
     /// Suspend terminal raw mode and alternate screen to yield control to an external CLI tool.
     pub fn suspend(&mut self) -> Result<()> {
+        if self.is_headless {
+            return Ok(());
+        }
         if self.is_active {
             self.is_active = false;
             let _ = disable_raw_mode();
@@ -75,6 +81,9 @@ impl Terminal {
 
     /// Resume terminal raw mode and alternate screen after an external tool exits.
     pub fn resume(&mut self) -> Result<()> {
+        if self.is_headless {
+            return Ok(());
+        }
         if !self.is_active {
             enable_raw_mode()?;
             execute!(self.stdout, EnterAlternateScreen, Hide, Clear(ClearType::All))?;

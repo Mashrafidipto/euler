@@ -20,6 +20,57 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(|| "xdg-open".to_string()))
 }
 
+/// Resolve an effective editor command from `configured`, falling back to
+/// `$EDITOR` then `$VISUAL` whenever the configured value is empty or whitespace-only.
+pub(crate) fn resolve_editor_with_env(
+    configured: &str,
+    editor_env: Option<&str>,
+    visual_env: Option<&str>,
+) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+
+    editor_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| visual_env.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Read the fallback editor command from `$EDITOR` then `$VISUAL`.
+fn env_default_editor() -> String {
+    resolve_editor_with_env(
+        "",
+        std::env::var("EDITOR").ok().as_deref(),
+        std::env::var("VISUAL").ok().as_deref(),
+    )
+}
+
+/// Normalize a YAML config mapping so an `editor` key populates `default_editor`
+/// whenever `default_editor` is omitted, null, or blank.
+fn normalize_editor_alias(val: &mut serde_yaml::Value) {
+    let Some(map) = val.as_mapping_mut() else {
+        return;
+    };
+    let editor_key = serde_yaml::Value::String("editor".to_string());
+    let default_key = serde_yaml::Value::String("default_editor".to_string());
+    let editor_val = map.remove(&editor_key);
+    let has_non_empty_default = matches!(
+        map.get(&default_key),
+        Some(serde_yaml::Value::String(s)) if !s.trim().is_empty()
+    );
+
+    if !has_non_empty_default
+        && let Some(serde_yaml::Value::String(s)) = editor_val
+        && !s.trim().is_empty()
+    {
+        map.insert(default_key, serde_yaml::Value::String(s));
+    }
+}
+
 /// Runtime configuration loaded from `config.yaml` with environment and sensible defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -36,9 +87,9 @@ pub struct Config {
     /// Whether to sort filenames using natural sorting (e.g. "2.txt" before "10.txt").
     pub natural_sort: bool,
 
-    /// Default command for opening files in terminal (e.g. "nvim", "vim", "nano").
-    /// When empty, Euler falls back to `opener` (`xdg-open`).
-    #[serde(deserialize_with = "deserialize_null_default")]
+    /// Default command for opening files in terminal (e.g. "nvim", "neovim", "vim", "nano").
+    /// Also accepts YAML alias `editor`; empty or null falls back to `$EDITOR` -> `$VISUAL` -> `opener`.
+    #[serde(alias = "editor", deserialize_with = "deserialize_null_default")]
     pub default_editor: String,
 
     /// System opener command for `gx` (e.g. "xdg-open", "open").
@@ -55,22 +106,12 @@ pub struct Config {
 impl Default for Config {
     /// Build default settings, resolving `default_editor` from `$EDITOR`, then `$VISUAL`, or `""`.
     fn default() -> Self {
-        let editor = std::env::var("EDITOR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("VISUAL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_default();
-
         Self {
             show_hidden: true,
             confirm_diff: true,
             trash_deletes: true,
             natural_sort: true,
-            default_editor: editor,
+            default_editor: env_default_editor(),
             opener: "xdg-open".to_string(),
             disable_arrow_keys: true,
             cursorline: true, // enabled by default
@@ -88,14 +129,28 @@ impl Config {
             return Ok(Self::default());
         }
 
-        let val: serde_yaml::Value = serde_yaml::from_str(&content)
+        let mut val: serde_yaml::Value = serde_yaml::from_str(&content)
             .map_err(|e| format!("Error: invalid YAML in '{}': {}", path.display(), e))?;
         if val.is_null() {
             return Ok(Self::default());
         }
 
-        serde_yaml::from_value::<Config>(val)
-            .map_err(|e| format!("Error: invalid config '{}': {}", path.display(), e))
+        normalize_editor_alias(&mut val);
+
+        let mut cfg = serde_yaml::from_value::<Config>(val)
+            .map_err(|e| format!("Error: invalid config '{}': {}", path.display(), e))?;
+        cfg.default_editor = resolve_editor_with_env(
+            &cfg.default_editor,
+            std::env::var("EDITOR").ok().as_deref(),
+            std::env::var("VISUAL").ok().as_deref(),
+        );
+        let trimmed_opener = cfg.opener.trim();
+        cfg.opener = if trimmed_opener.is_empty() {
+            "xdg-open".to_string()
+        } else {
+            trimmed_opener.to_string()
+        };
+        Ok(cfg)
     }
 
     /// Load config from `$XDG_CONFIG_HOME/euler/config.yaml` (or `~/.config/euler/config.yaml`),
@@ -189,8 +244,49 @@ mod tests {
 
         fs::write(&cfg_path, "default_editor:\nopener:\n").unwrap();
         let cfg2 = Config::load_from_path(&cfg_path).unwrap();
-        assert_eq!(cfg2.default_editor, "");
+        assert_eq!(cfg2.default_editor, Config::default().default_editor);
         assert_eq!(cfg2.opener, "xdg-open");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_editor_alias_and_env_resolution() {
+        let temp_dir = std::env::temp_dir().join(format!("euler_cfg_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let cfg_path = temp_dir.join("config.yaml");
+
+        // 1. `editor:` YAML alias populates `default_editor`
+        fs::write(&cfg_path, "editor: neovim\n").unwrap();
+        let cfg_alias = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(cfg_alias.default_editor, "neovim");
+
+        // 2. Empty `default_editor` + `editor:` in same file prefers `editor:` cleanly without duplicate-field error
+        fs::write(&cfg_path, "default_editor: \"\"\neditor: \" nvim --clean \"\n").unwrap();
+        let cfg_both = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(cfg_both.default_editor, "nvim --clean");
+
+        // 3. Explicit non-empty `default_editor` overrides `editor`
+        fs::write(&cfg_path, "default_editor: hx\neditor: neovim\n").unwrap();
+        let cfg_override = Config::load_from_path(&cfg_path).unwrap();
+        assert_eq!(cfg_override.default_editor, "hx");
+
+        // 4. Empty/whitespace configured editor falls back cleanly to $EDITOR -> $VISUAL
+        assert_eq!(
+            resolve_editor_with_env("", Some("nvim"), Some("nano")),
+            "nvim"
+        );
+        assert_eq!(
+            resolve_editor_with_env("   ", Some("  "), Some("neovim")),
+            "neovim"
+        );
+        assert_eq!(
+            resolve_editor_with_env("vim", Some("nvim"), Some("nano")),
+            "vim"
+        );
+        assert_eq!(resolve_editor_with_env("   ", None, None), "");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

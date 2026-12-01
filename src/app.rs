@@ -14,6 +14,9 @@ use crate::ui::Terminal;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -2364,24 +2367,34 @@ impl App {
         Ok(())
     }
 
-    /// Open a file in the user's terminal $EDITOR, falling back to `xdg-open` if none is configured.
+    /// Open a file (or `.`) in the user's configured editor, falling back to `opener`
+    /// only when no editor is configured (`default_editor` / `$EDITOR` / `$VISUAL` are empty).
     fn open_in_editor(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
-        let parts: Vec<String> = self
-            .config
-            .default_editor
-            .split_whitespace()
-            .map(String::from)
-            .collect();
+        let parts = split_command_words(&self.config.default_editor);
 
         let Some((bin, args)) = parts.split_first() else {
             self.open_path_with_system_opener(path);
             return Ok(());
         };
 
-        if !self.launch_terminal_program(bin, args, path, terminal, true)? {
-            self.open_path_with_system_opener(path);
-        }
-        Ok(())
+        let home = resolve_home_dir();
+        let path_env = std::env::var_os("PATH");
+        let Some(resolved_bin) =
+            resolve_command_bin(bin, home.as_deref(), path_env.as_deref())
+        else {
+            let hint = if bin.eq_ignore_ascii_case("neovim") {
+                " (also tried 'nvim')"
+            } else {
+                ""
+            };
+            self.set_status(format!(
+                "Error: configured editor '{}'{} was not found (check default_editor / $EDITOR)",
+                bin, hint
+            ));
+            return Ok(());
+        };
+
+        self.launch_terminal_program(&resolved_bin, args, path, terminal)
     }
 
     /// Open item with system opener (e.g. xdg-open for Enter / 'gx'), reporting errors on failure.
@@ -2404,15 +2417,20 @@ impl App {
             return Ok(());
         };
 
-        let parts: Vec<String> = program_cmd.split_whitespace().map(String::from).collect();
+        let parts = split_command_words(program_cmd);
         let Some((bin, args)) = parts.split_first() else {
             return Ok(());
         };
 
-        if self.is_terminal_program(bin) {
-            self.launch_terminal_program(bin, args, &target, terminal, false)?;
+        let home = resolve_home_dir();
+        let path_env = std::env::var_os("PATH");
+        let launch_bin = resolve_command_bin(bin, home.as_deref(), path_env.as_deref())
+            .unwrap_or_else(|| expand_tilde(bin, home.as_deref()));
+
+        if self.is_terminal_program(&launch_bin) || self.is_terminal_program(bin) {
+            self.launch_terminal_program(&launch_bin, args, &target, terminal)?;
         } else {
-            self.spawn_detached_program(bin, args, &target);
+            self.spawn_detached_program(&launch_bin, args, &target);
         }
         Ok(())
     }
@@ -2422,21 +2440,23 @@ impl App {
         let bin_name = Path::new(bin)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(bin);
+            .unwrap_or(bin)
+            .to_ascii_lowercase();
 
-        let configured_editor = self
-            .config
-            .default_editor
-            .split_whitespace()
-            .next()
+        let configured_words = split_command_words(&self.config.default_editor);
+        let configured_editor = configured_words
+            .first()
             .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
-            .unwrap_or("");
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
 
         (!configured_editor.is_empty() && bin_name == configured_editor)
+            || (configured_editor == "neovim" && bin_name == "nvim")
             || matches!(
-                bin_name,
+                bin_name.as_str(),
                 "vi" | "vim"
                     | "nvim"
+                    | "neovim"
                     | "nano"
                     | "micro"
                     | "hx"
@@ -2453,15 +2473,13 @@ impl App {
     }
 
     /// Suspend TUI, run an interactive terminal program with inherited stdio, and resume cleanly.
-    /// Returns `Ok(false)` when `fallback_on_not_found` is true and the binary was not found.
     fn launch_terminal_program(
         &mut self,
         bin: &str,
         args: &[String],
         path: &Path,
         terminal: &mut Terminal,
-        fallback_on_not_found: bool,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         terminal.suspend()?;
 
         let mut cmd = Command::new(bin);
@@ -2479,9 +2497,6 @@ impl App {
             Ok(s) if !s.success() => {
                 self.set_status(format!("Error: '{}' exited with {}", bin, s));
             }
-            Err(e) if fallback_on_not_found && e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(false);
-            }
             Err(e) => {
                 self.set_status(format!("Error: failed to run '{}': {}", bin, e));
             }
@@ -2496,18 +2511,19 @@ impl App {
             }
         }
 
-        Ok(true)
+        Ok(())
     }
 
     /// Parse a command string and launch the target item detached in background.
     fn launch_detached_from_cmd(&mut self, cmd_str: &str, default_bin: &str, target: &Path) {
-        let parts: Vec<String> = cmd_str.split_whitespace().map(String::from).collect();
-        let (bin, args) = match parts.split_first() {
-            Some((b, a)) => (b.as_str(), a),
-            None => (default_bin, &[][..]),
+        let parts = split_command_words(cmd_str);
+        let home = resolve_home_dir();
+        let (bin, args): (String, &[String]) = match parts.split_first() {
+            Some((b, a)) => (expand_tilde(b, home.as_deref()), a),
+            None => (default_bin.to_string(), &[][..]),
         };
 
-        self.spawn_detached_program(bin, args, target);
+        self.spawn_detached_program(&bin, args, target);
     }
 
     /// Spawn a program detached in background and report stderr/non-zero failures asynchronously.
@@ -2547,6 +2563,157 @@ impl App {
             }
         }
     }
+}
+
+/// Split a shell-like command string into executable tokens, respecting quotes and escapes.
+fn split_command_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in cmd.chars() {
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(q) => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\\' => {
+                    escaped = true;
+                    in_token = true;
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        words.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if escaped {
+        current.push('\\');
+        in_token = true;
+    }
+    if in_token {
+        words.push(current);
+    }
+
+    words
+}
+
+/// Expand a leading `~` or `~/` path segment against `home_dir`.
+fn expand_tilde(token: &str, home_dir: Option<&Path>) -> String {
+    let Some(home) = home_dir else {
+        return token.to_string();
+    };
+    if token == "~" {
+        home.to_string_lossy().into_owned()
+    } else if let Some(rest) = token.strip_prefix("~/") {
+        home.join(rest).to_string_lossy().into_owned()
+    } else {
+        token.to_string()
+    }
+}
+
+/// Return the user's home directory from `$HOME` when set and non-empty.
+fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Return `true` when `path` points to a regular executable file (following symlinks).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve an editor/program binary by expanding `~/`, checking `$PATH` and standard user bin
+/// folders, and mapping `"neovim"` to `"nvim"` when no `neovim` binary exists.
+fn resolve_command_bin(
+    bin: &str,
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<String> {
+    let expanded = expand_tilde(bin, home_dir);
+    if expanded.contains('/') {
+        return is_executable_file(Path::new(&expanded)).then_some(expanded);
+    }
+
+    let mut candidates = vec![expanded.as_str()];
+    if expanded.eq_ignore_ascii_case("neovim") {
+        candidates.push("nvim");
+    }
+
+    for candidate in &candidates {
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                let full = dir.join(candidate);
+                if is_executable_file(&full) {
+                    return Some(full.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        if let Some(home) = home_dir {
+            let user_bin_dirs = [
+                home.join(".local/share/bob/nvim-bin"),
+                home.join(".local/bin"),
+                home.join(".cargo/bin"),
+            ];
+            for dir in &user_bin_dirs {
+                let full = dir.join(candidate);
+                if is_executable_file(&full) {
+                    return Some(full.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -4130,6 +4297,147 @@ mod tests {
         assert!(app.undo().unwrap());
         assert!(!app.active_buffer().is_dirty());
         assert!(app.collect_all_diffs().unwrap().actions.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_editor_command_resolution_and_l_no_silent_xdg_fallback() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_editor_fix_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let fake_home = temp_dir.join("home");
+        let bob_bin = fake_home.join(".local/share/bob/nvim-bin");
+        let path_dir = temp_dir.join("path_bin");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&bob_bin).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        let sample_file = work_dir.join("hello.txt");
+        fs::write(&sample_file, "hello").unwrap();
+
+        let mark_executable = |p: &Path| {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        // 1. "neovim" resolves cleanly to ~/.local/share/bob/nvim-bin/nvim when `neovim` is absent
+        let bob_nvim = bob_bin.join("nvim");
+        let editor_log = temp_dir.join("editor_opened.log");
+        let opener_log = temp_dir.join("opener_opened.log");
+        fs::write(
+            &bob_nvim,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                editor_log.display()
+            ),
+        )
+        .unwrap();
+        mark_executable(&bob_nvim);
+
+        let resolved_bob =
+            resolve_command_bin("neovim", Some(&fake_home), Some(path_dir.as_os_str()));
+        assert_eq!(resolved_bob, Some(bob_nvim.to_string_lossy().into_owned()));
+
+        // Quoted command + flags split cleanly and ~/ expands
+        assert_eq!(
+            split_command_words("'nvim' --clean \"arg with space\""),
+            vec!["nvim", "--clean", "arg with space"]
+        );
+        assert_eq!(
+            resolve_command_bin("~/.local/share/bob/nvim-bin/nvim", Some(&fake_home), None),
+            Some(bob_nvim.to_string_lossy().into_owned())
+        );
+
+        // If a binary genuinely named `neovim` exists in PATH, prefer it directly
+        let exact_neovim = path_dir.join("neovim");
+        fs::write(&exact_neovim, "#!/bin/sh\nexit 0\n").unwrap();
+        mark_executable(&exact_neovim);
+        let resolved_exact =
+            resolve_command_bin("neovim", Some(&fake_home), Some(path_dir.as_os_str()));
+        assert_eq!(
+            resolved_exact,
+            Some(exact_neovim.to_string_lossy().into_owned())
+        );
+
+        // Trap opener script to verify `l` does NOT fall back to xdg-open when an editor is set
+        let trap_opener = temp_dir.join("trap_opener.sh");
+        fs::write(
+            &trap_opener,
+            format!(
+                "#!/bin/sh\nprintf 'OPENER:%s\\n' \"$*\" > '{}'\n",
+                opener_log.display()
+            ),
+        )
+        .unwrap();
+        mark_executable(&trap_opener);
+
+        // 2. Pressing `l` with configured editor launches editor (never xdg-open), including on `.`
+        let mut term = Terminal::headless();
+        let config_editor = Config {
+            default_editor: format!("'{}' --flag", bob_nvim.display()),
+            opener: trap_opener.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(&work_dir, config_editor).unwrap();
+        assert!(app.is_terminal_program("neovim"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&editor_log).unwrap().trim(),
+            format!("--flag {}", sample_file.canonicalize().unwrap().display())
+        );
+        assert!(!opener_log.exists());
+
+        // Also test `l` on `.` opens work_dir in the configured editor
+        app.active_buffer_mut().cursor_row = 0;
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&editor_log).unwrap().trim(),
+            format!("--flag {}", work_dir.canonicalize().unwrap().display())
+        );
+        assert!(!opener_log.exists());
+
+        // 3. Explicit missing editor reports clear Error status instead of silently opening xdg-open
+        let config_missing = Config {
+            default_editor: "nonexistent_neovim_bin_xyz".to_string(),
+            opener: trap_opener.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app_missing = App::new(&work_dir, config_missing).unwrap();
+        app_missing
+            .handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        let msg = app_missing
+            .status_msg
+            .as_ref()
+            .map(|(m, _)| m.as_str())
+            .unwrap_or("");
+        assert!(msg.starts_with("Error:"), "Expected Error status, got: {}", msg);
+        assert!(!opener_log.exists());
+
+        // 4. Empty default_editor legitimately falls back to `opener`
+        let config_empty = Config {
+            default_editor: "".to_string(),
+            opener: trap_opener.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app_empty = App::new(&work_dir, config_empty).unwrap();
+        app_empty
+            .handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        // Wait briefly for detached opener thread or check file creation
+        for _ in 0..40 {
+            if opener_log.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(opener_log.exists(), "Expected empty default_editor to invoke opener");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
