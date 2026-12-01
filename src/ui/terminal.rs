@@ -133,7 +133,7 @@ impl Terminal {
         self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
 
         // 2. Draw Multi-Column Panes (Up to 4 directories side-by-side)
-        let (active_col_x, active_h_scroll) = self.draw_columns(
+        let (active_col_x, active_prefix_cols, active_h_scroll) = self.draw_columns(
             columns,
             active_col,
             view_offset,
@@ -194,38 +194,46 @@ impl Terminal {
             _ => {}
         }
 
-        // Hardware cursor positioning for Insert / Command / Search modes
+        // Hardware cursor positioning for Insert / Command / Search / Flash / OpenWith modes
         match mode {
             Mode::Insert => {
                 let active = &columns[active_col];
-                let line_num_width = 4;
-                let prefix_width = 3;
-                let visible_col_offset = active.cursor_col.saturating_sub(active_h_scroll);
-                let cursor_x = active_col_x + line_num_width + prefix_width + visible_col_offset as u16;
-                let cursor_y = content_start_row + 1 + (active.cursor_row.saturating_sub(active.scroll_offset)) as u16;
+                let visible_chars = active
+                    .lines
+                    .get(active.cursor_row)
+                    .map(|l| {
+                        let chars: Vec<char> = l.text.chars().collect();
+                        chars[active_h_scroll.min(chars.len())..active.cursor_col.min(chars.len())]
+                            .iter()
+                            .map(|&c| char_display_width(sanitize_display_char(c)))
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0);
+                let cursor_x = (active_col_x as usize + active_prefix_cols + visible_chars)
+                    .min(width.saturating_sub(1) as usize) as u16;
+                let cursor_y =
+                    content_start_row + 1 + (active.cursor_row.saturating_sub(active.scroll_offset)) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cursor_y))?;
             }
             Mode::Command { input } => {
-                queue!(self.stdout, Show, MoveTo(1 + input.chars().count() as u16, cmd_row))?;
+                let cursor_x = (1 + str_display_width(input)).min(width.saturating_sub(1) as usize) as u16;
+                queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::Search { input } => {
-                queue!(self.stdout, Show, MoveTo(1 + input.chars().count() as u16, cmd_row))?;
+                let cursor_x = (1 + str_display_width(input)).min(width.saturating_sub(1) as usize) as u16;
+                queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::Flash { input, .. } => {
-                let prompt_len = "⚡ Flash: ".chars().count();
-                queue!(
-                    self.stdout,
-                    Show,
-                    MoveTo((prompt_len + input.chars().count() + 1) as u16, cmd_row)
-                )?;
+                let prompt_len = "Flash: ".len();
+                let cursor_x = (prompt_len + str_display_width(input))
+                    .min(width.saturating_sub(1) as usize) as u16;
+                queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::OpenWith { input } => {
-                let prompt_len = "Open with: ".chars().count();
-                queue!(
-                    self.stdout,
-                    Show,
-                    MoveTo((prompt_len + input.chars().count()) as u16, cmd_row)
-                )?;
+                let prompt_len = "Open with: ".len();
+                let cursor_x = (prompt_len + str_display_width(input))
+                    .min(width.saturating_sub(1) as usize) as u16;
+                queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             _ => {
                 queue!(self.stdout, Hide)?;
@@ -262,17 +270,20 @@ impl Terminal {
         let title = format!(" 📁 {}{}", active_dir.display(), dirty_str);
         let pane_info = format!("Pane {}/{} ", active_col + 1, total_cols);
 
-        let title_chars = title.chars().count();
-        let pane_chars = pane_info.chars().count();
-        let space = (width as usize).saturating_sub(title_chars + pane_chars);
-        let full = format!("{}{}{}", title, " ".repeat(space), pane_info);
+        let w = width as usize;
+        let pane_cols = str_display_width(&pane_info);
+        let max_title_cols = w.saturating_sub(pane_cols + 1);
+        let truncated_title = safe_truncate(&title, max_title_cols);
+        let title_cols = str_display_width(truncated_title);
+        let space = w.saturating_sub(title_cols + pane_cols);
+        let full = format!("{}{}{}", truncated_title, " ".repeat(space), pane_info);
 
-        queue!(self.stdout, Print(safe_truncate(&full, width as usize)), ResetColor)?;
+        queue!(self.stdout, Print(safe_pad_truncate(&full, w)), ResetColor)?;
         Ok(())
     }
 
     /// Render directory panes side-by-side in columns (up to 4 columns in a row).
-    /// Returns `(active_screen_x, active_h_scroll)`.
+    /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_columns(
         &mut self,
@@ -283,7 +294,7 @@ impl Terminal {
         width: u16,
         start_row: u16,
         content_height: usize,
-    ) -> Result<(u16, usize)> {
+    ) -> Result<(u16, usize, usize)> {
         let max_visible_cols = 4.min(columns.len());
         let max_start = columns.len().saturating_sub(max_visible_cols);
         let visible_start = view_offset.min(max_start);
@@ -291,13 +302,19 @@ impl Terminal {
         let num_visible = visible_end - visible_start;
 
         let total_sep_width = (num_visible as u16).saturating_sub(1);
-        let col_width = (width.saturating_sub(total_sep_width)) / (num_visible as u16);
+        let base_col_width = (width.saturating_sub(total_sep_width)) / (num_visible as u16);
 
         let mut active_screen_x = 0;
+        let mut active_prefix_cols = 7;
         let mut active_h_scroll = 0;
 
         for (v_idx, col_idx) in (visible_start..visible_end).enumerate() {
-            let col_x = v_idx as u16 * (col_width + 1);
+            let col_x = v_idx as u16 * (base_col_width + 1);
+            let col_width = if v_idx + 1 == num_visible {
+                width.saturating_sub(col_x)
+            } else {
+                base_col_width
+            };
             let is_active = col_idx == active_col;
 
             if is_active {
@@ -392,6 +409,7 @@ impl Terminal {
                     is_active && is_cursor_row && self.cursorline && visual_sel.is_none();
 
                 let line_num_str = format!("{:>3} ", line_idx + 1);
+                let line_num_cols = line_num_str.len();
                 if apply_cursorline {
                     queue!(
                         self.stdout,
@@ -442,7 +460,7 @@ impl Terminal {
                     queue!(self.stdout, SetForegroundColor(item_color), Print(icon))?;
                 }
 
-                let prefix_cols = 4 + 3;
+                let prefix_cols = line_num_cols + str_display_width(icon);
                 let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
                 let h_scroll = if is_active
                     && is_cursor_row
@@ -450,9 +468,13 @@ impl Terminal {
                     && buf.cursor_col >= max_text_cols
                 {
                     let offset = buf.cursor_col + 1 - max_text_cols;
+                    active_prefix_cols = prefix_cols;
                     active_h_scroll = offset;
                     offset
                 } else {
+                    if is_active && is_cursor_row {
+                        active_prefix_cols = prefix_cols;
+                    }
                     0
                 };
                 let flash_on_line: Vec<&FlashMatch> = match mode {
@@ -494,7 +516,7 @@ impl Terminal {
             }
         }
 
-        Ok((active_screen_x, active_h_scroll))
+        Ok((active_screen_x, active_prefix_cols, active_h_scroll))
     }
 
     /// Unified character-by-character renderer for buffer lines across Normal, Visual, Flash, and inactive panes.
@@ -525,7 +547,7 @@ impl Terminal {
             && is_cursor_row
             && matches!(mode, Mode::Normal | Mode::Visual { .. });
 
-        let mut printed = 0usize;
+        let mut printed_cols = 0usize;
 
         if chars.is_empty() {
             if show_block_cursor && max_text_cols > 0 {
@@ -538,10 +560,11 @@ impl Terminal {
                     SetAttribute(Attribute::Reset),
                     ResetColor
                 )?;
-                printed = 1;
+                printed_cols = 1;
             }
         } else {
-            for (c_idx, &ch) in chars.iter().enumerate().skip(h_scroll).take(max_text_cols) {
+            for (c_idx, &raw_ch) in chars.iter().enumerate().skip(h_scroll) {
+                let ch = sanitize_display_char(raw_ch);
                 // Flash jump label badge takes highest visual priority at char_col + match_len
                 let label_here = flash_matches.iter().find_map(|m| {
                     let lbl = m.label?;
@@ -552,6 +575,14 @@ impl Terminal {
                     };
                     (c_idx == badge_pos).then_some(lbl)
                 });
+                let ch_w = if label_here.is_some() {
+                    1
+                } else {
+                    char_display_width(ch)
+                };
+                if printed_cols + ch_w > max_text_cols {
+                    break;
+                }
                 let in_flash_match = flash_matches
                     .iter()
                     .any(|m| c_idx >= m.char_col && c_idx < m.char_col + m.match_len);
@@ -613,11 +644,11 @@ impl Terminal {
                         ResetColor
                     )?;
                 }
-                printed += 1;
+                printed_cols += ch_w;
             }
         }
 
-        let pad = max_text_cols.saturating_sub(printed);
+        let pad = max_text_cols.saturating_sub(printed_cols);
         if pad > 0 {
             if visual_line_wise {
                 queue!(
@@ -671,7 +702,8 @@ impl Terminal {
             SetForegroundColor(Color::White)
         )?;
 
-        let mode_tag = format!(" {} ", mode.name());
+        let w = width as usize;
+        let mode_tag = safe_truncate(&format!(" {} ", mode.name()), w).to_string();
         queue!(
             self.stdout,
             SetBackgroundColor(mode_bg),
@@ -685,18 +717,26 @@ impl Terminal {
         let col_info = format!(" Column {}/{} ", active_col + 1, total_cols);
         let pos_info = format!(" Ln {}, Col {} ", active_buffer.cursor_row + 1, active_buffer.cursor_col + 1);
 
-        let used = mode_tag.len() + item_info.len() + col_info.len() + pos_info.len();
-        let spacer_len = (width as usize).saturating_sub(used);
-        let spacer = " ".repeat(spacer_len);
-
-        queue!(
-            self.stdout,
-            Print(item_info),
-            Print(col_info),
-            Print(spacer),
-            Print(pos_info),
-            ResetColor
-        )?;
+        let used_prefix = str_display_width(&mode_tag);
+        let remaining = w.saturating_sub(used_prefix);
+        let right_full = format!("{}{}{}", item_info, col_info, pos_info);
+        if str_display_width(&right_full) <= remaining {
+            let spacer_len = remaining - str_display_width(&right_full);
+            queue!(
+                self.stdout,
+                Print(item_info),
+                Print(col_info),
+                Print(" ".repeat(spacer_len)),
+                Print(pos_info),
+                ResetColor
+            )?;
+        } else {
+            queue!(
+                self.stdout,
+                Print(safe_pad_truncate(&right_full, remaining)),
+                ResetColor
+            )?;
+        }
 
         Ok(())
     }
@@ -711,37 +751,44 @@ impl Terminal {
     ) -> Result<()> {
         queue!(self.stdout, MoveTo(0, row))?;
 
+        let w = width as usize;
         let mut printed_len = 0;
         match mode {
             Mode::Command { input } => {
+                let shown = safe_truncate(input, w.saturating_sub(1));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
                     Print(":"),
                     SetForegroundColor(Color::White),
-                    Print(input),
+                    Print(shown),
                     ResetColor
                 )?;
-                printed_len = 1 + input.chars().count();
+                printed_len = 1 + str_display_width(shown);
             }
             Mode::Search { input } => {
+                let shown = safe_truncate(input, w.saturating_sub(1));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
                     Print("/"),
                     SetForegroundColor(Color::White),
-                    Print(input),
+                    Print(shown),
                     ResetColor
                 )?;
-                printed_len = 1 + input.chars().count();
+                printed_len = 1 + str_display_width(shown);
             }
             Mode::Flash { input, matches } => {
-                let prompt = "⚡ Flash: ";
-                let info = if input.is_empty() {
+                let prompt = "Flash: ";
+                let prompt_w = prompt.len();
+                let shown_input = safe_truncate(input, w.saturating_sub(prompt_w));
+                let input_w = str_display_width(shown_input);
+                let raw_info = if input.is_empty() {
                     String::new()
                 } else {
                     format!("  ({} matches)", matches.len())
                 };
+                let shown_info = safe_truncate(&raw_info, w.saturating_sub(prompt_w + input_w));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Magenta),
@@ -749,25 +796,25 @@ impl Terminal {
                     Print(prompt),
                     SetAttribute(Attribute::Reset),
                     SetForegroundColor(Color::White),
-                    Print(input),
+                    Print(shown_input),
                     SetForegroundColor(Color::DarkGrey),
-                    Print(&info),
+                    Print(shown_info),
                     ResetColor
                 )?;
-                printed_len =
-                    prompt.chars().count() + 1 + input.chars().count() + info.chars().count();
+                printed_len = prompt_w + input_w + str_display_width(shown_info);
             }
             Mode::OpenWith { input } => {
                 let prompt = "Open with: ";
+                let shown = safe_truncate(input, w.saturating_sub(prompt.len()));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
                     Print(prompt),
                     SetForegroundColor(Color::White),
-                    Print(input),
+                    Print(shown),
                     ResetColor
                 )?;
-                printed_len = prompt.chars().count() + input.chars().count();
+                printed_len = prompt.len() + str_display_width(shown);
             }
             _ => {
                 if let Some(msg) = status_msg {
@@ -778,19 +825,20 @@ impl Terminal {
                     if is_error {
                         queue!(self.stdout, SetAttribute(Attribute::Bold))?;
                     }
+                    let shown = safe_truncate(msg, w);
                     queue!(
                         self.stdout,
                         SetForegroundColor(color),
-                        Print(safe_truncate(msg, width as usize)),
+                        Print(shown),
                         SetAttribute(Attribute::Reset),
                         ResetColor
                     )?;
-                    printed_len = msg.chars().count().min(width as usize);
+                    printed_len = str_display_width(shown);
                 }
             }
         }
 
-        let pad = (width as usize).saturating_sub(printed_len);
+        let pad = w.saturating_sub(printed_len);
         if pad > 0 {
             queue!(self.stdout, Print(" ".repeat(pad)))?;
         }
@@ -849,10 +897,12 @@ impl Terminal {
             };
             let desc = action.description();
 
-            let desc_chars = desc.chars().count();
             let max_w = box_w.saturating_sub(4);
-            let truncated = if desc_chars > max_w {
-                format!("{}...", safe_truncate(&desc, max_w.saturating_sub(3)))
+            let truncated = if str_display_width(&desc) > max_w {
+                safe_pad_truncate(
+                    &format!("{}...", safe_truncate(&desc, max_w.saturating_sub(3))),
+                    max_w,
+                )
             } else {
                 safe_pad_truncate(&desc, max_w)
             };
@@ -1145,20 +1195,85 @@ impl Drop for Terminal {
     }
 }
 
-/// Safely truncate string to at most `max_chars` Unicode characters (avoiding byte-splitting panics).
-fn safe_truncate(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &s[..byte_idx],
-        None => s,
+/// Replace control characters (tabs, newlines, raw escapes) with a safe space for rendering.
+fn sanitize_display_char(c: char) -> char {
+    if c.is_control() { ' ' } else { c }
+}
+
+/// Approximate terminal cell width of a single Unicode character (0 for combining, 2 for wide/emoji, 1 otherwise).
+fn char_display_width(c: char) -> usize {
+    if c.is_control()
+        || matches!(
+            c as u32,
+            0x0300..=0x036F
+                | 0x1AB0..=0x1AFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200D
+                | 0x20D0..=0x20FF
+                | 0xFE00..=0xFE0F
+                | 0xFE20..=0xFE2F
+                | 0xFEFF
+        )
+    {
+        0
+    } else if matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE1F
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
     }
 }
 
-/// Safely format string to exact visual width with space padding or safe truncation.
+/// Compute the terminal column display width of `s`.
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Safely truncate string to at most `max_cols` terminal display columns (avoiding byte-splitting panics).
+fn safe_truncate(s: &str, max_cols: usize) -> &str {
+    let mut used = 0usize;
+    for (byte_idx, c) in s.char_indices() {
+        let w = char_display_width(c);
+        if used + w > max_cols {
+            return &s[..byte_idx];
+        }
+        used += w;
+    }
+    s
+}
+
+/// Safely format string to exact terminal display column width with space padding or safe truncation.
 fn safe_pad_truncate(s: &str, width: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count > width {
-        safe_truncate(s, width).to_string()
-    } else {
-        format!("{}{}", s, " ".repeat(width - char_count))
+    let truncated = safe_truncate(s, width);
+    let used = str_display_width(truncated);
+    format!("{}{}", truncated, " ".repeat(width.saturating_sub(used)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_display_width_padding_handles_emojis_without_overflow() {
+        let title = " 📂 my_folder";
+        let padded = safe_pad_truncate(title, 10);
+        assert_eq!(str_display_width(&padded), 10);
+
+        let header = " 📁 /home/user/projects";
+        let trunc = safe_truncate(header, 12);
+        assert!(str_display_width(trunc) <= 12);
     }
 }
