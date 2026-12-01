@@ -131,12 +131,31 @@ impl DirectoryBuffer {
         })
     }
 
-    /// Reload the current directory from disk, discarding uncommitted buffer edits.
+    /// Reload the current directory from disk, discarding uncommitted buffer edits
+    /// and keeping the cursor on the previously selected entry name if it still exists.
     pub fn reload(&mut self, show_hidden: bool, natural_sort: bool) -> Result<()> {
+        let selected_name = self
+            .current_line()
+            .map(|l| l.clean_name().to_string())
+            .filter(|n| !n.is_empty());
+
         let fresh = Self::load(&self.current_dir, show_hidden, natural_sort)?;
         self.baseline = fresh.baseline;
         self.lines = fresh.lines;
         self.next_id = fresh.next_id;
+
+        if let Some(name) = selected_name {
+            let top_component = name.split('/').next().unwrap_or(&name);
+            if let Some(pos) = self
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == name)
+                .or_else(|| self.lines.iter().position(|l| l.clean_name() == top_component))
+            {
+                self.cursor_row = pos;
+            }
+        }
+
         self.clamp_cursor_normal();
         Ok(())
     }

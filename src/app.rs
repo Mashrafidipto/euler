@@ -3935,4 +3935,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_cursor_stays_on_created_folder_after_save_and_sort() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_cursor_sort_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("beta.txt"), "b").unwrap();
+        fs::write(temp_dir.join("zeta.txt"), "z").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // Create "alpha_dir/" at the bottom of the buffer (index 2)
+        app.active_buffer_mut().cursor_row = 1; // zeta.txt
+        app.active_buffer_mut().insert_line_below();
+        for ch in "alpha_dir/".chars() {
+            app.active_buffer_mut().insert_char(ch);
+        }
+        app.active_buffer_mut().clamp_cursor_normal();
+        assert_eq!(app.active_buffer().cursor_row, 2);
+
+        // Save with :w -> "alpha_dir" sorts to index 0, and cursor must follow it!
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(temp_dir.join("alpha_dir").is_dir());
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "alpha_dir"
+        );
+        assert_eq!(app.active_buffer().cursor_row, 0);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }
