@@ -715,7 +715,12 @@ impl Terminal {
             SetForegroundColor(Color::White)
         )?;
 
-        let item_info = format!(" {} items ", active_buffer.lines.len());
+        let item_count = active_buffer
+            .lines
+            .iter()
+            .filter(|l| !l.is_current_dir)
+            .count();
+        let item_info = format!(" {} items ", item_count);
         let col_info = format!(" Column {}/{} ", active_col + 1, total_cols);
         let pos_info = format!(" Ln {}, Col {} ", active_buffer.cursor_row + 1, active_buffer.cursor_col + 1);
 

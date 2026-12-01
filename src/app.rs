@@ -164,7 +164,10 @@ impl App {
             let active = &self.columns[self.active_col];
             if let Some(line) = active.current_line() {
                 let name = line.clean_name();
-                if !name.is_empty() && (line.is_dir() || line.is_symlink()) {
+                if !line.is_current_dir
+                    && !name.is_empty()
+                    && (line.is_dir() || line.is_symlink())
+                {
                     let raw = active.current_dir.join(name);
                     if raw.is_dir() {
                         raw.canonicalize().ok().or(Some(raw))
@@ -429,6 +432,9 @@ impl App {
 
             // Delete character under cursor: 'x'
             KeyCode::Char('x') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_char_under();
             }
@@ -535,10 +541,16 @@ impl App {
 
             // Entering Insert Mode
             KeyCode::Char('i') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('a') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 if let Some(line) = self.active_buffer().current_line() {
                     let len = line.text.chars().count();
@@ -548,11 +560,17 @@ impl App {
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('I') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().cursor_col = 0;
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 if let Some(line) = self.active_buffer().current_line() {
                     self.active_buffer_mut().cursor_col = line.text.chars().count();
@@ -577,6 +595,9 @@ impl App {
                 {
                         match next.code {
                             KeyCode::Char('w') => {
+                                if self.reject_dot_mutation() {
+                                    return Ok(());
+                                }
                                 self.push_undo_snapshot();
                                 let cursor_col = self.active_buffer().cursor_col;
                                 if let Some(line) = self.active_buffer_mut().current_line_mut() {
@@ -591,6 +612,9 @@ impl App {
                                 self.mode = Mode::Insert;
                             }
                             KeyCode::Char('c') => {
+                                if self.reject_dot_mutation() {
+                                    return Ok(());
+                                }
                                 self.push_undo_snapshot();
                                 if let Some(line) = self.active_buffer_mut().current_line_mut() {
                                     line.text.clear();
@@ -603,6 +627,9 @@ impl App {
                     }
             }
             KeyCode::Char('C') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_to_end_of_line();
                 self.mode = Mode::Insert;
@@ -613,6 +640,9 @@ impl App {
                 if let Some(next) = Self::read_next_key_press()
                     && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('d') {
+                        if self.reject_dot_mutation() {
+                            return Ok(());
+                        }
                         self.push_undo_snapshot();
                         if let Some(deleted) = self.active_buffer_mut().delete_line() {
                             self.clipboard = vec![ClipboardItem {
@@ -625,6 +655,9 @@ impl App {
                     }
             }
             KeyCode::Char('D') => {
+                if self.reject_dot_mutation() {
+                    return Ok(());
+                }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_to_end_of_line();
             }
@@ -634,14 +667,19 @@ impl App {
                 if let Some(next) = Self::read_next_key_press()
                     && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('y')
-                        && let Some(line) = self.active_buffer().current_line() {
-                            self.clipboard = vec![ClipboardItem {
-                                line: line.clone(),
-                                is_cut: false,
-                            }];
-                            self.text_clipboard = None;
-                            self.set_status("Line yanked");
-                        }
+                {
+                    if self.reject_dot_mutation() {
+                        return Ok(());
+                    }
+                    if let Some(line) = self.active_buffer().current_line() {
+                        self.clipboard = vec![ClipboardItem {
+                            line: line.clone(),
+                            is_cut: false,
+                        }];
+                        self.text_clipboard = None;
+                        self.set_status("Line yanked");
+                    }
+                }
             }
             KeyCode::Char('p') => {
                 self.paste_clipboard(true);
@@ -685,6 +723,7 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && let KeyCode::Char(ch) = next.code
+                    && !self.reject_dot_mutation()
                     && self
                         .active_buffer()
                         .current_line()
@@ -918,6 +957,11 @@ impl App {
 
         // Single-line character-wise Visual mode edits/yanks the selected characters
         if !line_wise && low_row == high_row {
+            if self.active_buffer().lines[low_row].is_current_dir {
+                self.set_status("Cannot modify or yank '.' entry");
+                self.mode = Mode::Normal;
+                return;
+            }
             let line_len = self.active_buffer().lines[low_row].text.chars().count();
             let range = visual_char_range_for_row(
                 start_row,
@@ -958,26 +1002,35 @@ impl App {
             return;
         }
 
-        // Line-wise or multi-line Visual mode operates on whole directory entries
+        // Line-wise or multi-line Visual mode operates on whole directory entries (excluding `.`)
+        let target_rows: Vec<usize> = (low_row..=high_row)
+            .filter(|&r| !self.active_buffer().lines[r].is_current_dir)
+            .collect();
+        let Some(&first_row) = target_rows.first() else {
+            self.set_status("Cannot modify or yank '.' entry");
+            self.mode = Mode::Normal;
+            return;
+        };
+
         if is_yank {
-            self.clipboard = self.active_buffer().lines[low_row..=high_row]
+            self.clipboard = target_rows
                 .iter()
-                .map(|l| ClipboardItem {
-                    line: l.clone(),
+                .map(|&r| ClipboardItem {
+                    line: self.active_buffer().lines[r].clone(),
                     is_cut: false,
                 })
                 .collect();
             self.text_clipboard = None;
-            self.active_buffer_mut().cursor_row = low_row;
+            self.active_buffer_mut().cursor_row = first_row;
             self.active_buffer_mut().clamp_cursor_normal();
             self.set_status(format!("{} lines yanked", self.clipboard.len()));
             self.mode = Mode::Normal;
         } else {
             self.push_undo_snapshot();
             let mut deleted_items = Vec::new();
-            for _ in low_row..=high_row {
-                if low_row < self.active_buffer().lines.len() {
-                    let removed = self.active_buffer_mut().lines.remove(low_row);
+            for _ in 0..target_rows.len() {
+                if first_row < self.active_buffer().lines.len() {
+                    let removed = self.active_buffer_mut().lines.remove(first_row);
                     deleted_items.push(ClipboardItem {
                         line: removed,
                         is_cut: true,
@@ -990,13 +1043,13 @@ impl App {
             if is_change {
                 self.active_buffer_mut()
                     .lines
-                    .insert(low_row, BufferLine::new_empty());
-                self.active_buffer_mut().cursor_row = low_row;
+                    .insert(first_row, BufferLine::new_empty());
+                self.active_buffer_mut().cursor_row = first_row;
                 self.active_buffer_mut().cursor_col = 0;
                 self.mode = Mode::Insert;
             } else {
                 self.active_buffer_mut().cursor_row =
-                    low_row.min(self.active_buffer().lines.len().saturating_sub(1));
+                    first_row.min(self.active_buffer().lines.len().saturating_sub(1));
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
                 self.ensure_child_preview();
@@ -1327,6 +1380,9 @@ impl App {
         let mut results = Vec::new();
         for col_idx in self.visible_col_range() {
             for (row_idx, line) in self.columns[col_idx].lines.iter().enumerate() {
+                if line.is_current_dir {
+                    continue;
+                }
                 let chars: Vec<char> = line.text.chars().collect();
                 if chars.len() < query_lower.len() {
                     continue;
@@ -1763,10 +1819,34 @@ impl App {
         }
     }
 
-    /// Open directory on the right or open file with `$EDITOR` (`l`) or `xdg-open` (`Enter`).
+    /// Return `true` (and show a status warning) if the active cursor is on the synthetic `.` entry.
+    fn reject_dot_mutation(&mut self) -> bool {
+        if self
+            .active_buffer()
+            .current_line()
+            .is_some_and(|l| l.is_current_dir)
+        {
+            self.set_status("Cannot modify or yank '.' entry");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Open directory on the right or open file/`.` with `$EDITOR` (`l`) or `xdg-open` (`Enter`).
     fn open_selected_or_enter(&mut self, use_editor: bool, terminal: &mut Terminal) -> Result<()> {
+        let is_current_dir = self
+            .active_buffer()
+            .current_line()
+            .is_some_and(|l| l.is_current_dir);
         if let Some(target_path) = self.resolve_selected_target() {
-            if target_path.is_dir() {
+            if is_current_dir {
+                if use_editor {
+                    self.open_in_editor(&target_path, terminal)?;
+                } else {
+                    self.open_path_with_system_opener(&target_path);
+                }
+            } else if target_path.is_dir() {
                 self.enter_child_dir(&target_path);
             } else if use_editor {
                 self.open_in_editor(&target_path, terminal)?;
@@ -2009,7 +2089,7 @@ impl App {
     /// after (`after == true`, 'p') or before ('P') the cursor.
     fn paste_clipboard(&mut self, after: bool) {
         if let Some(inline_text) = self.text_clipboard.clone() {
-            if self.active_buffer().current_line().is_none() {
+            if self.active_buffer().current_line().is_none() || self.reject_dot_mutation() {
                 return;
             }
             self.push_undo_snapshot();
@@ -2039,9 +2119,16 @@ impl App {
 
         self.push_undo_snapshot();
         let items = self.clipboard.clone();
+        let min_before_idx = usize::from(
+            self.active_buffer()
+                .lines
+                .first()
+                .is_some_and(|l| l.is_current_dir),
+        );
         let mut before_insert_idx = self
             .active_buffer()
             .cursor_row
+            .max(min_before_idx)
             .min(self.active_buffer().lines.len());
 
         for (idx, item) in items.iter().enumerate() {
@@ -2156,10 +2243,19 @@ impl App {
     /// Symbolic links are resolved to their original target; broken or missing
     /// targets record an error status and return `None`.
     fn resolve_selected_target(&mut self) -> Option<PathBuf> {
-        let (raw_path, clean_name) = self.columns.get(self.active_col).and_then(|c| {
-            c.current_line()
-                .map(|l| (c.current_dir.join(l.clean_name()), l.clean_name().to_string()))
+        let (raw_path, clean_name, is_dot) = self.columns.get(self.active_col).and_then(|c| {
+            c.current_line().map(|l| {
+                (
+                    c.current_dir.join(l.clean_name()),
+                    l.clean_name().to_string(),
+                    l.is_current_dir,
+                )
+            })
         })?;
+
+        if is_dot {
+            return Some(self.columns[self.active_col].current_dir.clone());
+        }
 
         if clean_name.is_empty() {
             return None;
@@ -2665,24 +2761,24 @@ mod tests {
 
         let config = Config::default();
         let mut app = App::new(&temp_dir, config).unwrap();
-        // At start, cursor is at row 0 ("alpha.txt")
-        assert_eq!(app.active_buffer().cursor_row, 0);
+        // At start, cursor is at row 1 ("alpha.txt") below "." (row 0)
+        assert_eq!(app.active_buffer().cursor_row, 1);
 
-        // Next match 'n': advances to next match at row 1 ("alphabet.txt")
+        // Next match 'n': advances to next match at row 2 ("alphabet.txt")
+        app.jump_to_match("alpha", true);
+        assert_eq!(app.active_buffer().cursor_row, 2);
+
+        // Next match 'n' again: wraps around to row 1 ("alpha.txt")
         app.jump_to_match("alpha", true);
         assert_eq!(app.active_buffer().cursor_row, 1);
 
-        // Next match 'n' again: wraps around to row 0 ("alpha.txt")
-        app.jump_to_match("alpha", true);
-        assert_eq!(app.active_buffer().cursor_row, 0);
+        // Previous match 'N': moves backward to row 2 ("alphabet.txt")
+        app.jump_to_match("alpha", false);
+        assert_eq!(app.active_buffer().cursor_row, 2);
 
-        // Previous match 'N': moves backward to row 1 ("alphabet.txt")
+        // Previous match 'N' again: moves backward to row 1 ("alpha.txt")
         app.jump_to_match("alpha", false);
         assert_eq!(app.active_buffer().cursor_row, 1);
-
-        // Previous match 'N' again: moves backward to row 0 ("alpha.txt")
-        app.jump_to_match("alpha", false);
-        assert_eq!(app.active_buffer().cursor_row, 0);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -2715,34 +2811,35 @@ mod tests {
 
         // 2. Rename 'folder1' to 'folder2' in buffer
         app.push_undo_snapshot();
-        app.active_buffer_mut().lines[0].text = "folder2".to_string();
+        app.active_buffer_mut().lines[1].text = "folder2".to_string();
 
         // 3. Pressing undo ('u') first undoes ONLY the rename, NOT the delete!
         assert!(app.undo().unwrap());
-        assert_eq!(app.active_buffer().lines.len(), 1);
-        assert_eq!(app.active_buffer().lines[0].clean_name(), "folder1");
+        assert_eq!(app.active_buffer().lines.len(), 2);
+        assert_eq!(app.active_buffer().lines[1].clean_name(), "folder1");
 
         // 4. Pressing undo ('u') a second time undoes the delete!
         assert!(app.undo().unwrap());
-        assert_eq!(app.active_buffer().lines.len(), 2);
+        assert_eq!(app.active_buffer().lines.len(), 3);
 
         // 5. Redo rename? Actually 1st redo redoes delete, then redo rename or delete remaining line:
         assert!(app.redo().unwrap()); // Redoes dd
         app.push_undo_snapshot();
         let _ = app.active_buffer_mut().delete_line();
-        assert!(app.active_buffer().lines.is_empty());
-
-        // Pasting into an empty buffer with 'p' or 'P' must never panic
-        app.paste_clipboard(true);
         assert_eq!(app.active_buffer().lines.len(), 1);
-        assert_eq!(app.active_buffer().lines[0].clean_name(), "a_file.txt");
+        assert!(app.active_buffer().lines[0].is_current_dir);
+
+        // Pasting into a buffer containing only "." with 'p' or 'P' must never panic
+        app.paste_clipboard(true);
+        assert_eq!(app.active_buffer().lines.len(), 2);
+        assert_eq!(app.active_buffer().lines[1].clean_name(), "a_file.txt");
 
         // 6. Test renaming an open child column folder + apply_plan reloads safely
         app.reload_columns_after_fs_change();
-        app.active_buffer_mut().cursor_row = 1; // folder1
+        app.active_buffer_mut().cursor_row = 2; // folder1
         app.ensure_child_preview();
         assert_eq!(app.columns.len(), 2);
-        app.active_buffer_mut().lines[1].text = "folder_renamed".to_string();
+        app.active_buffer_mut().lines[2].text = "folder_renamed".to_string();
         let plan = app.collect_all_diffs().unwrap();
         app.apply_plan(plan).unwrap();
         assert!(temp_dir.join("folder_renamed").exists());
@@ -2890,35 +2987,36 @@ mod tests {
         // Step 2: Switch to Col 1 (sub) and paste 'note.txt'
         app.active_col = 1;
         app.paste_clipboard(true);
-        assert_eq!(app.columns[0].lines.len(), 1);
-        assert_eq!(app.columns[1].lines.len(), 1);
-        assert_eq!(app.columns[1].lines[0].clean_name(), "note.txt");
+        assert_eq!(app.columns[0].lines.len(), 2);
+        assert_eq!(app.columns[1].lines.len(), 2);
+        assert_eq!(app.columns[1].lines[1].clean_name(), "note.txt");
 
         // Step 3: Rename in Col 1 to 'moved_note.txt'
         app.push_undo_snapshot();
-        app.active_buffer_mut().lines[0].text = "moved_note.txt".to_string();
+        app.active_buffer_mut().lines[1].text = "moved_note.txt".to_string();
 
         // Still standing in Col 1: press 'u' 3 times — must undo everything across ALL columns chronologically!
         assert!(app.undo().unwrap()); // Undoes rename in Col 1
-        assert_eq!(app.columns[1].lines[0].clean_name(), "note.txt");
+        assert_eq!(app.columns[1].lines[1].clean_name(), "note.txt");
 
         assert!(app.undo().unwrap()); // Undoes paste in Col 1 (and restores clipboard cut item!)
-        assert!(app.columns[1].lines.is_empty());
+        assert_eq!(app.columns[1].lines.len(), 1);
+        assert!(app.columns[1].lines[0].is_current_dir);
         assert_eq!(app.clipboard.len(), 1);
         assert!(app.clipboard[0].is_cut);
 
         assert!(app.undo().unwrap()); // Undoes dd in Col 0 (jumps focus back to Col 0 and restores note.txt!)
         assert_eq!(app.active_col, 0);
-        assert_eq!(app.columns[0].lines.len(), 2);
+        assert_eq!(app.columns[0].lines.len(), 3);
 
         // Press Ctrl-r 3 times: global redo replays all steps across columns!
         assert!(app.redo().unwrap()); // Redoes dd in Col 0
-        assert_eq!(app.columns[0].lines.len(), 1);
+        assert_eq!(app.columns[0].lines.len(), 2);
         assert!(app.redo().unwrap()); // Redoes paste in Col 1
         assert_eq!(app.active_col, 1);
-        assert_eq!(app.columns[1].lines[0].clean_name(), "note.txt");
+        assert_eq!(app.columns[1].lines[1].clean_name(), "note.txt");
         assert!(app.redo().unwrap()); // Redoes rename in Col 1
-        assert_eq!(app.columns[1].lines[0].clean_name(), "moved_note.txt");
+        assert_eq!(app.columns[1].lines[1].clean_name(), "moved_note.txt");
 
         // Commit ':w', then test global undo & redo on disk!
         let plan = app.collect_all_diffs().unwrap();
@@ -3092,15 +3190,15 @@ mod tests {
         // Yank [a.txt, b.txt] and paste above c.txt with 'P' (after = false)
         app.clipboard = vec![
             ClipboardItem {
-                line: app.active_buffer().lines[0].clone(),
-                is_cut: false,
-            },
-            ClipboardItem {
                 line: app.active_buffer().lines[1].clone(),
                 is_cut: false,
             },
+            ClipboardItem {
+                line: app.active_buffer().lines[2].clone(),
+                is_cut: false,
+            },
         ];
-        app.active_buffer_mut().cursor_row = 2; // c.txt
+        app.active_buffer_mut().cursor_row = 3; // c.txt
         app.paste_clipboard(false);
 
         let names: Vec<&str> = app
@@ -3109,7 +3207,10 @@ mod tests {
             .iter()
             .map(|l| l.clean_name())
             .collect();
-        assert_eq!(names, vec!["a.txt", "b.txt", "a.txt", "b.txt", "c.txt"]);
+        assert_eq!(
+            names,
+            vec![".", "a.txt", "b.txt", "a.txt", "b.txt", "c.txt"]
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -3131,8 +3232,8 @@ mod tests {
         };
         let mut app = App::new(&temp_dir, config).unwrap();
 
-        // Open dir_a in col 1 (dir_a is row 0 in col 0)
-        app.columns[0].cursor_row = 0;
+        // Open dir_a in col 1 (dir_a is row 1 in col 0)
+        app.columns[0].cursor_row = 1;
         app.ensure_child_preview();
         assert_eq!(app.columns.len(), 2);
 
@@ -3314,7 +3415,7 @@ mod tests {
         app.ensure_child_preview();
         app.active_col = 1;
         app.paste_clipboard(true);
-        app.active_buffer_mut().lines[0].text = "bundle".to_string();
+        app.active_buffer_mut().lines[1].text = "bundle".to_string();
 
         let plan1 = app.collect_all_diffs().unwrap();
         app.apply_plan(plan1).unwrap();
@@ -3388,7 +3489,7 @@ mod tests {
         app.ensure_child_preview();
         app.active_col = 1;
         app.paste_clipboard(true);
-        app.active_buffer_mut().lines[0].text = "my_folder.zip".to_string();
+        app.active_buffer_mut().lines[1].text = "my_folder.zip".to_string();
 
         let plan1 = app.collect_all_diffs().unwrap();
         app.apply_plan(plan1).unwrap();
@@ -3433,7 +3534,7 @@ mod tests {
         app.columns[0].cursor_row = dst_pos2;
         app.ensure_child_preview();
         app.active_col = 1;
-        app.active_buffer_mut().lines[0].text = "folder_2".to_string();
+        app.active_buffer_mut().lines[1].text = "folder_2".to_string();
         let plan3 = app.collect_all_diffs().unwrap();
         assert!(matches!(plan3.actions[0], FsAction::Extract { .. }));
         app.apply_plan(plan3).unwrap();
@@ -3478,7 +3579,7 @@ mod tests {
         let mut term = Terminal::headless();
 
         // 1. Rename f1.tar.gz -> f1.zip triggers ArchiveChoiceModal warning
-        app.active_buffer_mut().lines[0].text = "f1.zip".to_string();
+        app.active_buffer_mut().lines[1].text = "f1.zip".to_string();
         app.execute_colon_command("w", &mut term).unwrap();
         assert!(matches!(app.mode, Mode::ArchiveChoiceModal { .. }));
 
@@ -3604,34 +3705,34 @@ mod tests {
         fs::write(sub_dir.join("other.txt"), "").unwrap();
 
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
-        // Enter child preview on alpha_dir (row 0) -> 2 visible columns
+        // Enter child preview on alpha_dir (row 1, below ".") -> 2 visible columns
         assert_eq!(app.columns.len(), 2);
-        assert_eq!(app.active_col, 0);
-        assert_eq!(app.active_buffer().cursor_row, 0);
-
-        // Forward search for "beta" jumps to col 0 row 1 ("beta_root.txt")
-        app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 0);
         assert_eq!(app.active_buffer().cursor_row, 1);
 
-        // Calling next ('n') advances across into visible col 1 row 0 ("beta_child.txt")
+        // Forward search for "beta" jumps to col 0 row 2 ("beta_root.txt")
+        app.jump_to_match("beta", true);
+        assert_eq!(app.active_col, 0);
+        assert_eq!(app.active_buffer().cursor_row, 2);
+
+        // Calling next ('n') advances across into visible col 1 row 1 ("beta_child.txt")
         app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 1);
-        assert_eq!(app.active_buffer().cursor_row, 0);
+        assert_eq!(app.active_buffer().cursor_row, 1);
         assert_eq!(
             app.active_buffer().current_line().unwrap().clean_name(),
             "beta_child.txt"
         );
 
-        // Calling next ('n') again wraps back to col 0 row 1
+        // Calling next ('n') again wraps back to col 0 row 2
         app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 0);
-        assert_eq!(app.active_buffer().cursor_row, 1);
+        assert_eq!(app.active_buffer().cursor_row, 2);
 
-        // Calling prev ('N') wraps backward into col 1 row 0
+        // Calling prev ('N') wraps backward into col 1 row 1
         app.jump_to_match("beta", false);
         assert_eq!(app.active_col, 1);
-        assert_eq!(app.active_buffer().cursor_row, 0);
+        assert_eq!(app.active_buffer().cursor_row, 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -3697,14 +3798,14 @@ mod tests {
 
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
         assert_eq!(
-            app.active_buffer().lines[0].clean_name(),
+            app.active_buffer().lines[1].clean_name(),
             "alpha_beta.txt"
         );
 
         // 1. Char-wise Visual yank of "alpha" (cols 0..=4) and inline paste after/before
-        app.active_buffer_mut().cursor_row = 0;
+        app.active_buffer_mut().cursor_row = 1;
         app.active_buffer_mut().cursor_col = 4;
-        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('y')), 0, 0, false)
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('y')), 1, 0, false)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.text_clipboard.as_deref(), Some("alpha"));
@@ -3713,34 +3814,35 @@ mod tests {
         // Move to 'b' (col 6) and paste 'p' (after 'b') -> "alpha_balphaeta.txt"
         app.active_buffer_mut().cursor_col = 6;
         app.paste_clipboard(true);
-        assert_eq!(app.active_buffer().lines[0].text, "alpha_balphaeta.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "alpha_balphaeta.txt");
 
         // Undo inline paste -> back to "alpha_beta.txt"
         assert!(app.undo().unwrap());
-        assert_eq!(app.active_buffer().lines[0].text, "alpha_beta.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "alpha_beta.txt");
 
         // 2. Char-wise Visual change ('c') on "beta" (cols 6..=9) enters Insert mode cleanly
         app.active_buffer_mut().cursor_col = 9;
-        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('c')), 0, 6, false)
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('c')), 1, 6, false)
             .unwrap();
         assert_eq!(app.mode, Mode::Insert);
         assert_eq!(app.text_clipboard.as_deref(), Some("beta"));
-        assert_eq!(app.active_buffer().lines[0].text, "alpha_.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "alpha_.txt");
         assert_eq!(app.active_buffer().cursor_col, 6);
 
         // Undo char-wise change -> restores "alpha_beta.txt"
         app.mode = Mode::Normal;
         assert!(app.undo().unwrap());
-        assert_eq!(app.active_buffer().lines[0].text, "alpha_beta.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "alpha_beta.txt");
 
         // 3. Char-wise selection spanning two rows OR Line-wise Visual mode deletes full lines
-        app.active_buffer_mut().cursor_row = 1;
-        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('d')), 0, 0, true)
+        app.active_buffer_mut().cursor_row = 2;
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('d')), 1, 0, true)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.text_clipboard.is_none());
         assert_eq!(app.clipboard.len(), 2);
-        assert!(app.active_buffer().lines.is_empty());
+        assert_eq!(app.active_buffer().lines.len(), 1);
+        assert!(app.active_buffer().lines[0].is_current_dir);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -3764,7 +3866,7 @@ mod tests {
         assert!(msg.contains("No pending changes"), "Got: {}", msg);
 
         // 2. Rename old.txt -> new.txt and add extra.txt -> :d opens DiffModal with 2 pending actions
-        app.active_buffer_mut().lines[0].text = "new.txt".to_string();
+        app.active_buffer_mut().lines[1].text = "new.txt".to_string();
         let mut created = crate::buffer::BufferLine::new_empty();
         created.text = "extra.txt".to_string();
         app.active_buffer_mut().lines.push(created);
@@ -3887,11 +3989,11 @@ mod tests {
         let mut term = Terminal::headless();
 
         // Open dir_a in col 1, rename inside.txt and delete trash_me.txt
-        app.columns[0].cursor_row = 0; // dir_a
+        app.columns[0].cursor_row = 1; // dir_a
         app.ensure_child_preview();
         app.active_col = 1;
-        app.active_buffer_mut().lines[0].text = "renamed.txt".to_string();
-        app.active_buffer_mut().cursor_row = 1;
+        app.active_buffer_mut().lines[1].text = "renamed.txt".to_string();
+        app.active_buffer_mut().cursor_row = 2;
         let _ = app.active_buffer_mut().delete_line(); // deletes trash_me.txt
         assert!(app.columns[1].is_dirty());
 
@@ -3907,7 +4009,7 @@ mod tests {
         app.active_col = 0;
         app.enter_child_dir(&dir_a);
         assert_eq!(app.active_col, 1);
-        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "renamed.txt");
         assert!(!app.stashed_buffers.contains_key(&dir_a));
 
         // Ctrl-c / Alt-x in Insert mode must not insert characters into filename
@@ -3916,14 +4018,14 @@ mod tests {
             .unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), &mut term)
             .unwrap();
-        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "renamed.txt");
 
         // Ctrl-x in Normal mode must not delete characters
         app.mode = Mode::Normal;
         app.active_buffer_mut().cursor_col = 0;
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL), &mut term)
             .unwrap();
-        assert_eq!(app.active_buffer().lines[0].text, "renamed.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "renamed.txt");
 
         // Switch back to dir_b again and commit :w! from dir_b — stashed dir_a changes still apply!
         app.active_col = 0;
@@ -3948,23 +4050,86 @@ mod tests {
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
         let mut term = Terminal::headless();
 
-        // Create "alpha_dir/" at the bottom of the buffer (index 2)
-        app.active_buffer_mut().cursor_row = 1; // zeta.txt
+        // Create "alpha_dir/" at the bottom of the buffer (index 3)
+        app.active_buffer_mut().cursor_row = 2; // zeta.txt
         app.active_buffer_mut().insert_line_below();
         for ch in "alpha_dir/".chars() {
             app.active_buffer_mut().insert_char(ch);
         }
         app.active_buffer_mut().clamp_cursor_normal();
-        assert_eq!(app.active_buffer().cursor_row, 2);
+        assert_eq!(app.active_buffer().cursor_row, 3);
 
-        // Save with :w -> "alpha_dir" sorts to index 0, and cursor must follow it!
+        // Save with :w -> "alpha_dir" sorts to index 1 (below "."), and cursor must follow it!
         app.execute_colon_command("w", &mut term).unwrap();
         assert!(temp_dir.join("alpha_dir").is_dir());
         assert_eq!(
             app.active_buffer().current_line().unwrap().clean_name(),
             "alpha_dir"
         );
-        assert_eq!(app.active_buffer().cursor_row, 0);
+        assert_eq!(app.active_buffer().cursor_row, 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_dot_entry_opens_current_dir_and_is_protected_from_edits() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_dot_entry_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let empty_dir = temp_dir.join("empty_sub");
+        let work_dir = temp_dir.join("work");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(work_dir.join("child_sub")).unwrap();
+        fs::write(work_dir.join("note.txt"), "hi").unwrap();
+
+        // 1. Even an empty directory contains "." at row 0 and places cursor on it.
+        let empty_app = App::new(&empty_dir, Config::default()).unwrap();
+        assert_eq!(empty_app.active_buffer().lines.len(), 1);
+        assert!(empty_app.active_buffer().lines[0].is_current_dir);
+        assert_eq!(empty_app.active_buffer().lines[0].clean_name(), ".");
+        assert_eq!(empty_app.active_buffer().cursor_row, 0);
+
+        // 2. Non-empty directory starts cursor on row 1 (first real entry) below ".".
+        let mut app = App::new(&work_dir, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+        assert!(app.active_buffer().lines[0].is_current_dir);
+        assert_eq!(app.active_buffer().cursor_row, 1);
+        assert_eq!(app.columns.len(), 2); // preview open for child_sub
+        assert!(app.columns[1].lines[0].is_current_dir);
+
+        // 3. Moving to "." does NOT open work_dir recursively in col 1 (keeps existing child_sub preview),
+        //    resolves target to current_dir, and blocks Normal/Insert/Visual edits cleanly.
+        app.active_buffer_mut().cursor_row = 0;
+        app.ensure_child_preview();
+        assert_eq!(app.columns.len(), 2);
+        assert_ne!(app.columns[1].current_dir, work_dir);
+        assert_eq!(app.resolve_selected_target(), Some(work_dir.clone()));
+        assert!(app.reject_dot_mutation());
+
+        let orig_len = app.active_buffer().lines.len();
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('D')), &mut term)
+            .unwrap();
+        assert!(app.active_buffer_mut().delete_line().is_none());
+        app.active_buffer_mut().insert_char('a');
+        assert_eq!(app.active_buffer().lines.len(), orig_len);
+        assert_eq!(app.active_buffer().lines[0].text, ".");
+
+        // Visual delete spanning 0..=1 must keep "." and only delete row 1.
+        app.active_buffer_mut().cursor_row = 1;
+        app.handle_visual_mode(KeyEvent::from(KeyCode::Char('d')), 0, 0, true)
+            .unwrap();
+        assert!(app.active_buffer().lines[0].is_current_dir);
+        assert_eq!(app.active_buffer().lines.len(), orig_len - 1);
+
+        // Undo Visual delete -> clean buffer with zero pending diffs.
+        assert!(app.undo().unwrap());
+        assert!(!app.active_buffer().is_dirty());
+        assert!(app.collect_all_diffs().unwrap().actions.is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -41,6 +41,26 @@ impl DirectoryBuffer {
         let mut baseline = BTreeMap::new();
         let mut next_id = 1;
 
+        let dir_meta = fs::metadata(&abs_path).ok();
+        #[cfg(unix)]
+        let dir_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            dir_meta
+                .as_ref()
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0o755)
+        };
+        #[cfg(not(unix))]
+        let dir_permissions = 0o755;
+
+        lines.push(BufferLine::current_dir_entry(ItemMeta {
+            file_type: FileType::Directory,
+            size: dir_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            permissions: dir_permissions,
+            modified: dir_meta.and_then(|m| m.modified().ok()),
+            symlink_target: None,
+        }));
+
         let mut entries: Vec<_> = fs::read_dir(&abs_path)
             .with_context(|| format!("Failed to read directory: {:?}", abs_path))?
             .flatten()
@@ -120,11 +140,13 @@ impl DirectoryBuffer {
             lines.push(BufferLine::from_disk(entry_id, file_name, path, meta));
         }
 
+        let initial_row = if lines.len() > 1 { 1 } else { 0 };
+
         Ok(Self {
             current_dir: abs_path,
             baseline,
             lines,
-            cursor_row: 0,
+            cursor_row: initial_row,
             cursor_col: 0,
             scroll_offset: 0,
             next_id,
@@ -161,12 +183,12 @@ impl DirectoryBuffer {
     }
 
     /// Check if the buffer has any uncommitted changes compared to the baseline.
-    /// Blank lines are ignored to stay consistent with `compute_diff`.
+    /// Blank lines and the synthetic `.` entry are ignored to stay consistent with `compute_diff`.
     pub fn is_dirty(&self) -> bool {
         let non_empty: Vec<&BufferLine> = self
             .lines
             .iter()
-            .filter(|l| !l.clean_name().is_empty())
+            .filter(|l| !l.is_current_dir && !l.clean_name().is_empty())
             .collect();
 
         if non_empty.len() != self.baseline.len() {
@@ -257,6 +279,9 @@ impl DirectoryBuffer {
             self.cursor_col = 0;
         }
         self.clamp_cursor();
+        if self.lines[self.cursor_row].is_current_dir {
+            return;
+        }
 
         let col = self.cursor_col;
         let line = &mut self.lines[self.cursor_row];
@@ -269,7 +294,11 @@ impl DirectoryBuffer {
 
     /// Delete character before cursor (Backspace).
     pub fn delete_char_before(&mut self) {
-        if self.cursor_col == 0 || self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.cursor_col == 0
+            || self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return;
         }
 
@@ -285,7 +314,10 @@ impl DirectoryBuffer {
 
     /// Delete character under cursor (Delete key or 'x' in Normal mode).
     pub fn delete_char_under(&mut self) {
-        if self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return;
         }
 
@@ -300,7 +332,11 @@ impl DirectoryBuffer {
 
     /// Delete previous word in current line (Ctrl-w in Insert mode).
     pub fn delete_word_before(&mut self) {
-        if self.cursor_col == 0 || self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.cursor_col == 0
+            || self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return;
         }
 
@@ -326,7 +362,11 @@ impl DirectoryBuffer {
 
     /// Clear from line start to cursor (Ctrl-u in Insert mode).
     pub fn clear_to_start(&mut self) {
-        if self.cursor_col == 0 || self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.cursor_col == 0
+            || self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return;
         }
 
@@ -350,17 +390,21 @@ impl DirectoryBuffer {
         self.cursor_col = 0;
     }
 
-    /// Insert empty line above current line (Vim 'O').
+    /// Insert empty line above current line (Vim 'O'), keeping any `.` entry at row 0.
     pub fn insert_line_above(&mut self) {
-        let insert_idx = self.cursor_row.min(self.lines.len());
+        let min_idx = usize::from(self.lines.first().is_some_and(|l| l.is_current_dir));
+        let insert_idx = self.cursor_row.max(min_idx).min(self.lines.len());
         self.lines.insert(insert_idx, BufferLine::new_empty());
         self.cursor_row = insert_idx;
         self.cursor_col = 0;
     }
 
-    /// Delete current line (Vim 'dd'). Returns the deleted line.
+    /// Delete current line (Vim 'dd'). Returns the deleted line (never deletes `.`).
     pub fn delete_line(&mut self) -> Option<BufferLine> {
-        if self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return None;
         }
 
@@ -374,7 +418,10 @@ impl DirectoryBuffer {
 
     /// Clear text from cursor to end of line (Vim 'D').
     pub fn delete_to_end_of_line(&mut self) {
-        if self.lines.is_empty() || self.cursor_row >= self.lines.len() {
+        if self.lines.is_empty()
+            || self.cursor_row >= self.lines.len()
+            || self.lines[self.cursor_row].is_current_dir
+        {
             return;
         }
 

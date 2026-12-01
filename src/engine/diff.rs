@@ -352,12 +352,12 @@ pub fn compute_diff(
     // 1. Detect Deletions: baseline EntryIds missing from non-empty live lines and active source_paths
     let active_ids: HashSet<EntryId> = lines
         .iter()
-        .filter(|l| !l.clean_name().is_empty())
+        .filter(|l| !l.is_current_dir && !l.clean_name().is_empty())
         .filter_map(|l| l.entry_id)
         .collect();
     let active_sources: HashSet<PathBuf> = lines
         .iter()
-        .filter(|l| !l.clean_name().is_empty())
+        .filter(|l| !l.is_current_dir && !l.clean_name().is_empty())
         .filter_map(|l| l.source_path.clone())
         .collect();
 
@@ -377,7 +377,7 @@ pub fn compute_diff(
 
     for line in lines {
         let text = line.clean_name();
-        if text.is_empty() {
+        if line.is_current_dir || text.is_empty() {
             continue;
         }
 

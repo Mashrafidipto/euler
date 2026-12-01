@@ -52,6 +52,9 @@ pub struct BufferLine {
 
     /// Original absolute filesystem path if this line was yanked/copied (`yy` + `p`).
     pub copy_source: Option<PathBuf>,
+
+    /// Whether this synthetic entry represents the current directory (`.`) at row 0.
+    pub is_current_dir: bool,
 }
 
 impl BufferLine {
@@ -63,6 +66,19 @@ impl BufferLine {
             meta: Some(meta),
             source_path: Some(source_path),
             copy_source: None,
+            is_current_dir: false,
+        }
+    }
+
+    /// Create the synthetic `.` entry representing the pane's current directory.
+    pub fn current_dir_entry(meta: ItemMeta) -> Self {
+        Self {
+            entry_id: None,
+            text: ".".to_string(),
+            meta: Some(meta),
+            source_path: None,
+            copy_source: None,
+            is_current_dir: true,
         }
     }
 
@@ -74,6 +90,7 @@ impl BufferLine {
             meta: None,
             source_path: None,
             copy_source: None,
+            is_current_dir: false,
         }
     }
 
