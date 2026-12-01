@@ -16,8 +16,8 @@ Euler implements 11 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | Key | Action |
 | :--- | :--- |
 | `h` | Move to parent / left directory column (loads parent dir if on leftmost column) |
-| `l` | Enter directory (or dir symlink) / open file (or file symlink target) in `default_editor` (falls back to `xdg-open`) |
-| `<Enter>` | Enter directory (or dir symlink) / open file (or file symlink target) with `opener` (`xdg-open`) |
+| `l` | Enter child directory (or dir symlink), or open file / `.` (current directory) in `default_editor` (falls back to `xdg-open`) |
+| `<Enter>` | Enter child directory (or dir symlink), or open file / `.` (current directory) with `opener` (`xdg-open`) |
 | `Ctrl-h` / `Ctrl-l` | Switch focus between visible columns without shifting `view_offset` |
 | `j` / `k` | Move cursor down / up (updates child directory preview) |
 | `w` / `e` / `b` | Jump word forward / to end of word / backward within filename |
@@ -87,7 +87,7 @@ Euler implements 11 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `Esc` | Return to Normal mode |
 
 ### Flash Mode (`zk`)
-Type characters to incrementally filter all visible columns; continuation characters of existing matches are excluded from labels so typing can keep narrowing matches while any highlighted label key jumps directly to that match (or press `<Enter>` for the first match / `Esc` to cancel).
+Type characters to incrementally filter all visible columns (`Flash: <query>`); continuation characters of existing matches are excluded from labels so typing can keep narrowing matches while any highlighted label key jumps directly to that match (or press `<Enter>` for the first match / `Esc` to cancel). Note: `.` current-directory rows are excluded from search/Flash targets and protected from text/line edits.
 
 ---
 

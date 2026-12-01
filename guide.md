@@ -80,9 +80,11 @@ How does Euler know whether editing a line means **rename**, **delete**, or **cr
   - `source_path: Option<PathBuf>` — Original absolute path on disk. Preserved across `dd` (cut) + `p` (paste) into another column so Euler generates `FsAction::Move` instead of `Delete + Create`.
   - `copy_source: Option<PathBuf>` — Original absolute path on disk set when pasting a `yy` (yanked) item, producing `FsAction::Copy` (or archive `Extract`/`Compress` with `remove_source: false`).
 
+  - `is_current_dir: bool` — Marks the pinned, read-only `.` current-directory entry at row `0` so you can open `current_dir` without leaving the pane (`<Enter>`, `l`, `gx`, `go`).
+
 ### Dirty Detection (`DirectoryBuffer::is_dirty`)
-A column displays `[+]` and counts as dirty whenever its live non-empty lines differ from `baseline`:
-- Blank lines (`clean_name().is_empty()`, e.g., pressing `o` then `Esc`) are ignored so they never trap `:q` when `:w` has nothing to commit.
+A column displays `[+]` and counts as dirty whenever its live non-empty real lines differ from `baseline`:
+- The `.` current-directory entry (`is_current_dir: true`) and blank lines (`clean_name().is_empty()`, e.g., pressing `o` then `Esc`) are ignored so they never trap `:q` when `:w` has nothing to commit.
 - Existing entries compare `line.clean_name() != original_name` (so adding only a trailing `/` to an existing folder name doesn't falsely mark it dirty).
 - Clearing an existing line's text (e.g., `cc` + `Esc`) leaves fewer non-empty lines than `baseline.len()`, so `is_dirty()` returns `true` and `compute_diff()` emits `FsAction::Delete`.
 
@@ -93,15 +95,16 @@ A column displays `[+]` and counts as dirty whenever its live non-empty lines di
 `App` keeps all open directories in `columns: Vec<DirectoryBuffer>`, with `active_col` (focused column) and `view_offset` (leftmost visible column out of `MAX_COLUMNS = 4`).
 
 1. **Previewing child folders (`ensure_child_preview`):**
-   - Whenever the cursor lands on a directory (or symlink pointing to a directory), `columns[active_col + 1]` is loaded with its contents—*unless* `columns[active_col + 1]` is dirty (uncommitted edits are never silently overwritten during cursor movement).
+   - Each pane starts on row `1` (the first real item below `.` at row `0`) when entries exist. Moving onto `.` leaves already-open right-hand columns visible.
+   - Whenever the cursor lands on a child directory (or symlink pointing to a directory), `columns[active_col + 1]` is loaded (or restored from `stashed_buffers` if dirty), stashing any dirty replaced columns on the right into `App::stashed_buffers`.
    - If the cursor lands on a file, already-open columns on the right stay visible side-by-side so you don't lose context.
 2. **Sliding window (`adjust_viewport_for_active_col`):**
    - With `<= 4` columns, `view_offset` is `0`.
    - When opening deeper than 4 columns, `view_offset` shifts right to keep the active column in visible slot 2 or 3 (1-indexed: column 2 or 3) whenever adjacent columns exist.
    - Moving back left with `h` shifts `view_offset` left once you hit the left edge of the window. At `active_col == 0`, `h` loads `current_dir.parent()` at index `0` and places the cursor on the folder you came from.
    - `Ctrl-h` / `Ctrl-l` move `active_col` directly across already-visible panes without altering `view_offset` or closing columns.
-3. **Dirty sub-column guard (`enter_child_dir`):**
-   - Pressing `l` or `<Enter>` on a folder enters `columns[active_col + 1]` if it already matches that folder; if switching to a *different* folder would discard unsaved edits in open sub-columns on the right, Euler blocks it with a status error until you `:w` or `:e`.
+3. **Background stashing of closed dirty panes (`stash_if_dirty` / `load_or_unstash_buffer`):**
+   - Switching away from or closing a dirty sub-column (e.g., pressing `h` then entering another folder with `l` or navigating elsewhere) never blocks or discards edits: dirty `DirectoryBuffer`s are moved into `App::stashed_buffers`, counted by `App::dirty_dir_count()`, and included in `:d`, `:w`, `:q`, and `GlobalUndoEntry::BufferEdit`. Re-entering that directory un-stashes the exact buffer.
 
 ---
 
@@ -136,13 +139,13 @@ All horizontal motion helpers live cleanly in [src/input/motions.rs](src/input/m
 
 `Terminal::render` writes ANSI cursor positioning and styling commands into a 64 KiB `BufWriter<Stdout>` and flushes once at the end of each frame:
 - **Screen layout:**
-  - Row `0`: Global header (`draw_global_header`) showing active path, total modified column count, and active pane index.
-  - Rows `1 .. height - 3`: Up to 4 visible columns (`draw_columns`), each with a 1-row folder title (`📂 name [+]`) and scrollable file list (`line_num + icon + text`), separated by `│`.
-  - Row `height - 2`: Status bar (`draw_status_bar`) with color-coded `Mode::name()`, item count, column index, and cursor row/col.
-  - Row `height - 1`: Command/search/flash/open-with prompt or status/error message (`draw_command_line`).
+  - Row `0`: Global header (`draw_global_header`) showing active path, total modified column count (visible + stashed), and active pane index, padded cleanly to terminal width.
+  - Rows `1 .. height - 3`: Up to 4 visible columns (`draw_columns`), each with a 1-row folder title (`📂 name [+]`) and scrollable file list (`line_num + icon + text`), separated by `│`, with the rightmost column expanding to consume any remainder terminal cells cleanly.
+  - Row `height - 2`: Status bar (`draw_status_bar`) with color-coded `Mode::name()`, real item count (excluding `.`), column index, and cursor row/col.
+  - Row `height - 1`: Command/search/flash (`Flash: ...`)/open-with prompt or status/error message (`draw_command_line`).
   - Overlays: Centered modals (`draw_plan_modal`, `draw_archive_choice_modal`, `draw_help_modal`).
 - **Active-line horizontal scroll:** When editing a filename wider than its column (`max_text_cols`), `draw_columns` computes `h_scroll` for the active cursor row and `draw_line_text` slices from `h_scroll`, keeping both the text and the hardware cursor (`Mode::Insert`) inside the column.
-- **Unicode safety:** `safe_truncate` and `safe_pad_truncate` slice on `char_indices()` so multi-byte UTF-8 filenames never panic.
+- **Display-width & Unicode safety:** `sanitize_display_char`, `char_display_width`, `str_display_width`, `safe_truncate`, and `safe_pad_truncate` clamp every rendered row strictly by terminal cell display width (neutralizing control characters and wide/ambiguous Unicode widths so nothing wraps onto the right screen edge).
 
 ---
 
@@ -185,8 +188,8 @@ When you run `:d` or `:w`:
 
 ### Step 5: Global Undo & Redo (`GlobalUndoEntry` & [src/engine/undo.rs](src/engine/undo.rs))
 Euler keeps a single chronological stack (`undo_history` / `redo_history`) across all columns:
-- **`GlobalUndoEntry::BufferEdit`:** Full snapshot `(columns, active_col, view_offset, clipboard, text_clipboard)` saved before every in-buffer edit. Pressing `u` restores the exact multi-column state and focus even if the edit happened in a different pane.
-- **`GlobalUndoEntry::FsCommit`:** Produced when `:w` commits to disk (clearing older uncommitted `BufferEdit` entries since those edits are now on disk). Stores `Vec<UndoAction>` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Trashed`). Pressing `u` calls `revert()` in reverse order; `Ctrl-r` calls `reapply()` in forward order, and `reload_columns_after_fs_change()` refreshes every open column cleanly.
+- **`GlobalUndoEntry::BufferEdit`:** Full snapshot `(columns, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` saved before every in-buffer edit. Pressing `u` restores the exact visible + stashed multi-column state and focus even if the edit happened in a different pane.
+- **`GlobalUndoEntry::FsCommit`:** Produced when `:w` commits to disk (clearing older uncommitted `BufferEdit` entries since those edits are now on disk). Stores `Vec<UndoAction>` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Trashed`). Pressing `u` calls `revert()` in reverse order; `Ctrl-r` calls `reapply()` in forward order, and `reload_columns_after_fs_change()` calls `DirectoryBuffer::reload()`, which keeps each cursor positioned on the previously selected/created item name even when natural sorting reorders it.
 
 ---
 

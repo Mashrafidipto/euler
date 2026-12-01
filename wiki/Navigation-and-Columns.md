@@ -10,10 +10,11 @@
 - Moving back left (`h`) slides `view_offset` left so the active cursor remains in column 2 whenever parent columns exist to the left.
 - **`Ctrl-h` / `Ctrl-l`** move focus across currently visible columns **without** altering `view_offset` or closing columns.
 
-### Child Preview Behavior (`ensure_child_preview`)
-- Moving the cursor onto a **directory** (or a **symbolic link pointing to a directory**) loads its contents into `columns[active_col + 1]`, replacing any stale non-dirty preview and truncating clean grandchild columns.
+### Child Preview & Dirty Pane Stashing (`ensure_child_preview` / `stashed_buffers`)
+- Every pane includes a read-only `.` entry (`is_current_dir`) pinned at row `0`; when a directory has other entries, the cursor starts on row `1` (the first real item). Moving onto `.` leaves already-open right-hand columns visible (it never opens `.` recursively into a child preview).
+- Moving the cursor onto a **directory** (or a **symbolic link pointing to a directory**) loads its contents into `columns[active_col + 1]` (or restores any stashed dirty `DirectoryBuffer` for that directory), replacing any stale non-dirty preview and truncating clean grandchild columns.
 - Moving the cursor onto a **regular file** (or a **file symlink**) leaves already-open right-hand columns visible side-by-side so you can keep viewing adjacent folders.
-- Navigating between columns **never forces a save**; dirty `DirectoryBuffer`s remain in memory across all columns until `:w`, `:e`, or `:q!`. If you try to enter (`l` / `<Enter>`) a *different* child directory while an open sub-column on the right has unsaved edits, Euler warns instead of discarding those edits (you can still re-enter the already-open dirty child column).
+- Navigating between columns or closing/switching child panes **never forces a save** or blocks navigation: whenever a dirty `DirectoryBuffer` is replaced or closed by moving away (e.g., navigating back with `h` and entering another folder with `l`, or moving focus), Euler stashes it in `App::stashed_buffers` and restores it intact when you re-open that directory. Unsaved edits across both visible and stashed panes remain included in the header's modified count, `:d`, `:w`, `:q`, and global undo/redo until `:w`, `:e`, or `:q!`.
 
 ### Moving Up to Parent (`h`)
 - If `active_col > 0`, `h` focuses `active_col - 1`.
@@ -36,12 +37,12 @@ When opening an item via `l`, `<Enter>`, `gx`, or `go`:
 
 ### Opening Actions
 
-| Key | On Directory (or Symlink to Dir) | On File (or Symlink to File) |
-| :--- | :--- | :--- |
-| **`l`** | Enters child column | Opens resolved file in `config.default_editor`; falls back to `config.opener` (`xdg-open`) if unset or binary not found |
-| **`<Enter>`** | Enters child column | Opens resolved file with `config.opener` (`xdg-open`) detached |
-| **`gx`** | Opens resolved dir with `config.opener` | Opens resolved file with `config.opener` (`xdg-open`) detached |
-| **`go`** | Prompts `Open with: ` and opens resolved dir in specified program | Prompts `Open with: ` and opens resolved file in specified program |
+| Key | On `.` (Current Directory) | On Child Directory (or Symlink to Dir) | On File (or Symlink to File) |
+| :--- | :--- | :--- | :--- |
+| **`l`** | Opens `current_dir` in `config.default_editor` (falls back to `config.opener`) | Enters child column | Opens resolved file in `config.default_editor`; falls back to `config.opener` (`xdg-open`) if unset or binary not found |
+| **`<Enter>`** | Opens `current_dir` with `config.opener` (`xdg-open`) detached | Enters child column | Opens resolved file with `config.opener` (`xdg-open`) detached |
+| **`gx`** | Opens `current_dir` with `config.opener` | Opens resolved dir with `config.opener` | Opens resolved file with `config.opener` (`xdg-open`) detached |
+| **`go`** | Prompts `Open with: ` and opens `current_dir` | Prompts `Open with: ` and opens resolved dir in specified program | Prompts `Open with: ` and opens resolved file in specified program |
 
 ### Terminal vs. GUI Detection in `go`
 `App::is_terminal_program` suspends the TUI for interactive terminal programs (matching the configured `default_editor` binary or `vi`, `vim`, `nvim`, `nano`, `micro`, `hx`, `helix`, `kak`, `pico`, `joe`, `ed`, `less`, `more`, `view`, `man`) and spawns all other programs detached with asynchronous error reporting over `opener_tx`/`opener_rx`.

@@ -21,3 +21,7 @@
 1. - [x] zk should act like the flash plugin in neovim.
 1. - [x] f search function should work in neovim. 
 1. - [x] change visual line mode to visual mode and make it work like in vim/nvim.
+1. - [x] There seems to be some poblem with the new implemented flash settings. When I run this I see a bunch of charactes appearing in the side. (Fixed: replaced ambiguous-width Flash prompt with `"Flash: "`, clamped column/header/status/modal rendering by terminal display width, and expanded rightmost column width to consume trailing cells cleanly)
+1. - [x] When I make a change like deleting a file I cann't close the plane without saving the changes. I don't want this behaviour. (Implemented: switching away from or closing a dirty child pane stashes its `DirectoryBuffer` in `stashed_buffers` so pending edits stay in memory until `:w`, `:e`, or `:q!`)
+1. - [x] When I create a folder ,the creted folder gets sorted and my cursor moves to a different file. I want the cursor to stay in the created file or folder. (Implemented: `DirectoryBuffer::reload` tracks the active line's cleaned name / top-level path component and keeps cursor focus on it after disk reload and sorting)
+1. - [x] When I am in a folder I can't sellect the folder to open. I should be able to sellect the folder without leaving the pane. (Implemented: read-only `.` current-directory entry pinned at row 0 of each pane; opening `.` via `<Enter>`, `l`, `gx`, or `go` opens the current folder directly)
