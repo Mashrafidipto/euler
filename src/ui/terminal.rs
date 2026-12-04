@@ -399,48 +399,14 @@ impl Terminal {
                 let chars: Vec<char> = line.text.chars().collect();
                 let is_cursor_row = line_idx == buf.cursor_row;
 
-                let visual_sel = match mode {
-                    Mode::Visual {
-                        start_row,
-                        start_col,
-                        line_wise,
-                    } if is_active => visual_char_range_for_row(
-                        *start_row,
-                        *start_col,
-                        buf.cursor_row,
-                        buf.cursor_col,
-                        *line_wise,
-                        line_idx,
-                        chars.len(),
-                    ),
-                    Mode::VisualBlock {
-                        start_row,
-                        start_col,
-                        target_col,
-                        dollar_end,
-                    } if is_active && !line.is_current_dir => visual_block_range_for_row(
-                        *start_row,
-                        *start_col,
-                        buf.cursor_row,
-                        *target_col,
-                        *dollar_end,
-                        line_idx,
-                        chars.len(),
-                    ),
-                    _ => None,
-                };
-                let visual_line_wise = match mode {
-                    Mode::Visual {
-                        start_row,
-                        line_wise,
-                        ..
-                    } => {
-                        is_active
-                            && (*line_wise || *start_row != buf.cursor_row)
-                            && visual_sel.is_some()
-                    }
-                    _ => false,
-                };
+                let (visual_sel, visual_line_wise) = compute_visual_selection(
+                    mode,
+                    buf,
+                    line_idx,
+                    chars.len(),
+                    is_active,
+                    line.is_current_dir,
+                );
 
                 let multi_cursor_col = if is_active {
                     match mode {
@@ -1316,6 +1282,58 @@ fn compute_h_scroll(
     start
 }
 
+/// Compute the highlighted visual selection range and whether line-wide padding should highlight.
+/// Always returns `(None, false)` for inactive panes or the synthetic `.` current-directory row.
+fn compute_visual_selection(
+    mode: &Mode,
+    buf: &DirectoryBuffer,
+    line_idx: usize,
+    line_len: usize,
+    is_active: bool,
+    is_current_dir: bool,
+) -> (Option<std::ops::Range<usize>>, bool) {
+    if !is_active || is_current_dir {
+        return (None, false);
+    }
+    match mode {
+        Mode::Visual {
+            start_row,
+            start_col,
+            line_wise,
+        } => {
+            let sel = visual_char_range_for_row(
+                *start_row,
+                *start_col,
+                buf.cursor_row,
+                buf.cursor_col,
+                *line_wise,
+                line_idx,
+                line_len,
+            );
+            let full_line = (*line_wise || *start_row != buf.cursor_row) && sel.is_some();
+            (sel, full_line)
+        }
+        Mode::VisualBlock {
+            start_row,
+            start_col,
+            target_col,
+            dollar_end,
+        } => {
+            let sel = visual_block_range_for_row(
+                *start_row,
+                *start_col,
+                buf.cursor_row,
+                *target_col,
+                *dollar_end,
+                line_idx,
+                line_len,
+            );
+            (sel, false)
+        }
+        _ => (None, false),
+    }
+}
+
 /// Replace control characters (tabs, newlines, raw escapes) with a safe space for rendering.
 fn sanitize_display_char(c: char) -> char {
     if c.is_control() { ' ' } else { c }
@@ -1417,5 +1435,25 @@ mod tests {
             .map(|&c| char_display_width(c))
             .sum();
         assert!(ins_before_w < 8);
+    }
+
+    #[test]
+    fn test_visual_selection_excludes_dot_entry() {
+        let mut buf = DirectoryBuffer::load(
+            &std::env::current_dir().unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+        buf.cursor_row = 0;
+        let mode = Mode::Visual {
+            start_row: 0,
+            start_col: 0,
+            line_wise: true,
+        };
+        assert_eq!(
+            compute_visual_selection(&mode, &buf, 0, 1, true, true),
+            (None, false)
+        );
     }
 }
