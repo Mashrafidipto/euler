@@ -26,6 +26,20 @@ pub enum Mode {
         line_wise: bool,
     },
 
+    /// Visual Block Mode (`Ctrl-v`): rectangular selection across rows and columns.
+    VisualBlock {
+        start_row: usize,
+        start_col: usize,
+        target_col: usize,
+        dollar_end: bool,
+    },
+
+    /// Multi-Cursor Insert Mode: simultaneous live editing across multiple `(row, col)` cursors.
+    MultiInsert {
+        cursors: Vec<(usize, usize)>,
+        primary_idx: usize,
+    },
+
     /// Command Mode: bottom command bar for `:w`, `:q`, etc.
     Command { input: String },
 
@@ -64,6 +78,8 @@ impl Mode {
             Mode::Visual {
                 line_wise: false, ..
             } => "VISUAL",
+            Mode::VisualBlock { .. } => "VISUAL BLOCK",
+            Mode::MultiInsert { .. } => "MULTI INSERT",
             Mode::Command { .. } => "COMMAND",
             Mode::Search { .. } => "SEARCH",
             Mode::Flash { .. } => "FLASH",

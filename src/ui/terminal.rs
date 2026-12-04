@@ -3,7 +3,9 @@
 use super::theme::Theme;
 use crate::buffer::DirectoryBuffer;
 use crate::engine::FsPlan;
-use crate::input::{visual_char_range_for_row, FlashMatch, Mode};
+use crate::input::{
+    visual_block_range_for_row, visual_char_range_for_row, FlashMatch, Mode,
+};
 use anyhow::Result;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -205,9 +207,9 @@ impl Terminal {
             _ => {}
         }
 
-        // Hardware cursor positioning for Insert / Command / Search / Flash / OpenWith modes
+        // Hardware cursor positioning for Insert / MultiInsert / Command / Search / Flash / OpenWith modes
         match mode {
-            Mode::Insert => {
+            Mode::Insert | Mode::MultiInsert { .. } => {
                 let active = &columns[active_col];
                 let visible_chars = active
                     .lines
@@ -405,6 +407,20 @@ impl Terminal {
                         line_idx,
                         chars.len(),
                     ),
+                    Mode::VisualBlock {
+                        start_row,
+                        start_col,
+                        target_col,
+                        dollar_end,
+                    } if is_active && !line.is_current_dir => visual_block_range_for_row(
+                        *start_row,
+                        *start_col,
+                        buf.cursor_row,
+                        *target_col,
+                        *dollar_end,
+                        line_idx,
+                        chars.len(),
+                    ),
                     _ => None,
                 };
                 let visual_line_wise = match mode {
@@ -412,12 +428,29 @@ impl Terminal {
                         start_row,
                         line_wise,
                         ..
-                    } => is_active && (*line_wise || *start_row != buf.cursor_row) && visual_sel.is_some(),
+                    } => {
+                        is_active
+                            && (*line_wise || *start_row != buf.cursor_row)
+                            && visual_sel.is_some()
+                    }
                     _ => false,
                 };
 
-                let apply_cursorline =
-                    is_active && is_cursor_row && self.cursorline && visual_sel.is_none();
+                let multi_cursor_col = if is_active {
+                    match mode {
+                        Mode::MultiInsert { cursors, .. } => {
+                            cursors.iter().find_map(|&(r, c)| (r == line_idx).then_some(c))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let apply_cursorline = is_active
+                    && self.cursorline
+                    && visual_sel.is_none()
+                    && (is_cursor_row || multi_cursor_col.is_some());
 
                 let line_num_str = format!("{:>3} ", line_idx + 1);
                 let line_num_cols = line_num_str.len();
@@ -505,6 +538,7 @@ impl Terminal {
                     apply_cursorline,
                     visual_sel,
                     visual_line_wise,
+                    multi_cursor_col,
                     &flash_on_line,
                     mode,
                     item_color,
@@ -530,7 +564,7 @@ impl Terminal {
         Ok((active_screen_x, active_prefix_cols, active_h_scroll))
     }
 
-    /// Unified character-by-character renderer for buffer lines across Normal, Visual, Flash, and inactive panes.
+    /// Unified character-by-character renderer for buffer lines across Normal, Visual, VisualBlock, MultiInsert, Flash, and inactive panes.
     #[allow(clippy::too_many_arguments)]
     fn draw_line_text(
         &mut self,
@@ -542,6 +576,7 @@ impl Terminal {
         apply_cursorline: bool,
         visual_sel: Option<std::ops::Range<usize>>,
         visual_line_wise: bool,
+        multi_cursor_col: Option<usize>,
         flash_matches: &[&FlashMatch],
         mode: &Mode,
         item_color: Color,
@@ -556,15 +591,20 @@ impl Terminal {
         };
         let show_block_cursor = is_active
             && is_cursor_row
-            && matches!(mode, Mode::Normal | Mode::Visual { .. });
+            && matches!(mode, Mode::Normal | Mode::Visual { .. } | Mode::VisualBlock { .. });
 
         let mut printed_cols = 0usize;
 
         if chars.is_empty() {
-            if show_block_cursor && max_text_cols > 0 {
+            if (show_block_cursor || multi_cursor_col == Some(0)) && max_text_cols > 0 {
+                let bg = if show_block_cursor {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                };
                 queue!(
                     self.stdout,
-                    SetBackgroundColor(Color::Yellow),
+                    SetBackgroundColor(bg),
                     SetForegroundColor(Color::Black),
                     SetAttribute(Attribute::Bold),
                     Print(" "),
@@ -599,6 +639,7 @@ impl Terminal {
                     .any(|m| c_idx >= m.char_col && c_idx < m.char_col + m.match_len);
                 let in_visual = visual_sel.as_ref().is_some_and(|r| r.contains(&c_idx));
                 let is_cursor_char = show_block_cursor && c_idx == cursor_col;
+                let is_secondary_cursor = !is_cursor_row && multi_cursor_col == Some(c_idx);
 
                 if let Some(lbl) = label_here {
                     queue!(
@@ -610,10 +651,15 @@ impl Terminal {
                         SetAttribute(Attribute::Reset),
                         ResetColor
                     )?;
-                } else if is_cursor_char {
+                } else if is_cursor_char || is_secondary_cursor {
+                    let bg = if is_cursor_char {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    };
                     queue!(
                         self.stdout,
-                        SetBackgroundColor(Color::Yellow),
+                        SetBackgroundColor(bg),
                         SetForegroundColor(Color::Black),
                         SetAttribute(Attribute::Bold),
                         Print(ch),
@@ -657,6 +703,23 @@ impl Terminal {
                 }
                 printed_cols += ch_w;
             }
+
+            if !is_cursor_row
+                && let Some(mc) = multi_cursor_col
+                && mc >= chars.len()
+                && printed_cols < max_text_cols
+            {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Green),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold),
+                    Print(" "),
+                    SetAttribute(Attribute::Reset),
+                    ResetColor
+                )?;
+                printed_cols += 1;
+            }
         }
 
         let pad = max_text_cols.saturating_sub(printed_cols);
@@ -694,8 +757,8 @@ impl Terminal {
     ) -> Result<()> {
         let (mode_bg, mode_fg) = match mode {
             Mode::Normal => (Color::Cyan, Color::Black),
-            Mode::Insert => (Color::Green, Color::Black),
-            Mode::Visual { .. } => (Color::Yellow, Color::Black),
+            Mode::Insert | Mode::MultiInsert { .. } => (Color::Green, Color::Black),
+            Mode::Visual { .. } | Mode::VisualBlock { .. } => (Color::Yellow, Color::Black),
             Mode::Command { .. } => (Color::Magenta, Color::Black),
             Mode::Search { .. } => (Color::Blue, Color::White),
             Mode::Flash { .. } => (Color::Magenta, Color::White),
