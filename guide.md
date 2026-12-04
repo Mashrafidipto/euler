@@ -38,10 +38,10 @@ At runtime, the program is a loop around three pieces:
                    ├── dispatch by self.mode (Normal / Insert / Visual / Command / ...)
                    ├── buffer edits mutate DirectoryBuffer (push GlobalUndoEntry::BufferEdit)
                    └── :w / :d ──► App::collect_all_diffs()
-                                     ├── compute_diff() per dirty column
+                                     ├── compute_diff_actions() per dirty column
                                      ├── cancel Delete matched by Move/Rename/Archive
-                                     ├── finalize_plan_actions() (cycles + DAG sort)
-                                     ├── optional ArchiveChoiceModal / ConfirmModal
+                                     ├── finalize_plan_actions() (collisions + cycles + DAG sort)
+                                     ├── optional DiffModal / ArchiveChoiceModal / ConfirmModal
                                      └── execute_plan_with_terminal() ──► GlobalUndoEntry::FsCommit
 ```
 
@@ -62,7 +62,7 @@ Inside `euler::run()`:
    - `default_editor` (also accepts YAML alias `editor`; empty/`null` values fall back to `$EDITOR`, then `$VISUAL`, then `""` where `l` uses `config.opener`, i.e., `xdg-open`).
    - Invalid YAML never crashes startup; instead `config_warning` is shown in the bottom status bar.
 4. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
-5. **Initial load (`App::new`):** Loads the target directory into `columns[0]` and immediately calls `ensure_child_preview()` so if row 0 is a subdirectory, `columns[1]` opens automatically.
+5. **Initial load (`App::new`):** Loads the target directory into `columns[0]` and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory (for example, when no files sort ahead of it), `columns[1]` opens automatically.
 
 ---
 
@@ -149,7 +149,7 @@ All horizontal motion, operator range, and visual range helpers live cleanly in 
   - Row `height - 2`: Status bar (`draw_status_bar`) with color-coded `Mode::name()`, real item count (excluding `.`), column index, and cursor row/col.
   - Row `height - 1`: Command/search/flash (`Flash: ...`)/open-with prompt or status/error message (`draw_command_line`).
   - Overlays: Centered modals (`draw_plan_modal`, `draw_archive_choice_modal`, `draw_help_modal`).
-- **Active-line horizontal scroll:** When editing a filename wider than its column (`max_text_cols`), `draw_columns` computes `h_scroll` for the active cursor row and `draw_line_text` slices from `h_scroll`, keeping both the text and the hardware cursor (`Mode::Insert`) inside the column.
+- **Active-line horizontal scroll:** When editing a filename wider than its column (`max_text_cols`), `draw_columns` computes `h_scroll` for the active cursor row and `draw_line_text` slices from `h_scroll`, keeping both the text and the hardware cursor (`Mode::Insert` / `Mode::MultiInsert`) inside the column.
 - **Display-width & Unicode safety:** `sanitize_display_char`, `char_display_width`, `str_display_width`, `safe_truncate`, and `safe_pad_truncate` clamp every rendered row strictly by terminal cell display width (neutralizing control characters and wide/ambiguous Unicode widths so nothing wraps onto the right screen edge).
 
 ---
@@ -216,10 +216,10 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 | [src/config.rs](src/config.rs) | YAML config loading (`~/.config/euler/config.yaml`) and defaults |
 | [src/app.rs](src/app.rs) | `App` controller, event loop, mode handlers, multi-column nav, global undo/redo, openers/subshells |
 | [src/buffer/line.rs](src/buffer/line.rs) | `EntryId`, `FileType`, `ItemMeta`, `BufferLine` |
-| [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading, natural sort, `is_dirty`, inline buffer mutations |
+| [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading (files before folders), natural sort, `is_dirty`, inline buffer mutations |
 | [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (13 modes) and `FlashMatch` |
-| [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, and Visual range helpers |
-| [src/engine/diff.rs](src/engine/diff.rs) | `FsAction`, `FsPlan`, `compute_diff`, cycle staging, topological ordering |
+| [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, Multicursor (`move_cursor_on_line`, `operator_motion_range`, `per_cursor_selection_range`), and Visual range helpers |
+| [src/engine/diff.rs](src/engine/diff.rs) | `FsAction`, `FsPlan`, `compute_diff_actions` / `compute_diff`, `finalize_plan_actions`, cycle staging, topological ordering |
 | [src/engine/executor.rs](src/engine/executor.rs) | Plan execution, `EXDEV` moves, recursive copy, XDG Trash |
 | [src/engine/archive.rs](src/engine/archive.rs) | Format detection, extract/compress/convert, interactive encrypted prompt |
 | [src/engine/undo.rs](src/engine/undo.rs) | `UndoAction` (`revert` / `reapply`) |

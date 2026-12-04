@@ -11,7 +11,7 @@
 - **`Ctrl-h` / `Ctrl-l`** move focus across currently visible columns **without** altering `view_offset` or closing columns.
 
 ### Child Preview & Dirty Pane Stashing (`ensure_child_preview` / `stashed_buffers`)
-- Every pane includes a read-only `.` entry (`is_current_dir`) pinned at row `0`; when a directory has other entries, the cursor starts on row `1` (the first real item). Moving onto `.` leaves already-open right-hand columns visible (it never opens `.` recursively into a child preview).
+- Every pane includes a read-only `.` entry (`is_current_dir`) pinned at row `0`, followed by files (and file/broken symlinks) sorted before folders (and directory symlinks); when a directory has entries, the cursor starts on row `1` (the first real item). Moving onto `.` leaves already-open right-hand columns visible (it never opens `.` recursively into a child preview).
 - Moving the cursor onto a **directory** (or a **symbolic link pointing to a directory**) loads its contents into `columns[active_col + 1]` (or restores any stashed dirty `DirectoryBuffer` for that directory), replacing any stale non-dirty preview and truncating clean grandchild columns.
 - Moving the cursor onto a **regular file** (or a **file symlink**) leaves already-open right-hand columns visible side-by-side so you can keep viewing adjacent folders.
 - Navigating between columns or closing/switching child panes **never forces a save** or blocks navigation: whenever a dirty `DirectoryBuffer` is replaced or closed by moving away (e.g., navigating back with `h` and entering another folder with `l`, or moving focus), Euler stashes it in `App::stashed_buffers` and restores it intact when you re-open that directory. Unsaved edits across both visible and stashed panes remain included in the header's modified count, `:d`, `:w`, `:q`, and global undo/redo until `:w`, `:e`, or `:q!`.
@@ -52,7 +52,7 @@ When opening an item via `l`, `<Enter>`, `gx`, or `go`:
 ## Terminal Subshell & Nesting Guard (`EULER_LEVEL`)
 
 - **`gt`, `:sh`, `:!`** suspend the TUI and launch an interactive `$SHELL` (falling back to `sh`) in the active column's directory.
-- **`:!<cmd>`** runs `<cmd>` via `$SHELL -c` in the active directory, waits for `<Enter>` so you can inspect output, and reloads clean columns on return.
+- **`:!<cmd>`** runs `<cmd>` via `$SHELL -c` in the active directory, waits for `<Enter>` so you can inspect output, and reloads clean columns and child previews (`reload_clean_columns`) on return.
 - **Nesting guard:** Every subshell spawned from Euler receives `EULER_LEVEL` (incremented from `0` to `1`, `2`, etc.). Running `euler` or `el` inside that subshell refuses to nest and prints:
   `Already inside Euler (level 1). Press Ctrl-D or type 'exit' to resume (or pass --new to nest).`
 - Exiting the subshell (`Ctrl-D` or `exit`) immediately resumes the sleeping Euler instance and refreshes clean columns. Passing **`--new`** (`el --new [PATH]`) overrides the guard if you intentionally want a nested session.

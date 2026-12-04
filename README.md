@@ -49,7 +49,7 @@ euler --help
 | `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
 | `/` / `n` / `N` / `zk` | Screen-wide search & `flash.nvim`-style jump labels across visible columns |
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
-| `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise / block multiline cursor select |
+| `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise Visual, or Multicursor |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
 | `:d` / `:w` / `:q` / `:!<cmd>` | Preview pending diff / save changes / quit / run shell command |
@@ -62,7 +62,7 @@ Optional YAML config at `~/.config/euler/config.yaml` (or `$XDG_CONFIG_HOME/eule
 show_hidden: true
 confirm_diff: true
 trash_deletes: true
-natural_sort: true
+natural_sort: true # files before folders, natural sort within each group
 default_editor: "nvim" # empty falls back to $EDITOR -> $VISUAL -> opener
 opener: "xdg-open"
 disable_arrow_keys: true
@@ -75,7 +75,7 @@ cursorline: true
 - **[Wiki Home](wiki/Home.md)** — Overview and quick start
 - **[Architecture](wiki/Architecture.md)** — Modules, event loop, and rendering pipeline
 - **[Navigation and Columns](wiki/Navigation-and-Columns.md)** — 4-column sliding viewport, symlinks, and openers
-- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 11 modes and `:commands`
+- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 13 modes and `:commands`
 - **[Diff, Execution, and Undo](wiki/Diff-Execution-and-Undo.md)** — `EntryId` diffing, cycle swaps, XDG Trash, and global undo/redo
 - **[Configuration](wiki/Configuration.md)** — Full `config.yaml` options, defaults, and theme
 - **[Planned Features](wiki/Planned-Features.md)** — Roadmap and design history

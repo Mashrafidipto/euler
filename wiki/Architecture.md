@@ -23,23 +23,23 @@ Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](h
 src/
 ├── main.rs               # `euler` binary entrypoint -> euler::run()
 ├── bin/el.rs             # `el` short-name binary entrypoint -> euler::run()
-├── lib.rs                # CLI arg parsing (-h, -v, [PATH]), Config/Terminal/App bootstrap
+├── lib.rs                # CLI arg parsing (-h, -v, --new, [PATH]), Config/Terminal/App bootstrap
 ├── app.rs                # App controller: multi-column state, input dispatch, undo/redo, openers
 ├── config.rs             # Config struct and YAML/XDG loader
 ├── buffer/
 │   ├── mod.rs
 │   ├── line.rs           # BufferLine, EntryId, FileType, ItemMeta
-│   └── dir_buffer.rs     # DirectoryBuffer: disk loading, baseline snapshot, dirty check, line edits
+│   └── dir_buffer.rs     # DirectoryBuffer: disk loading (files before folders), baseline snapshot, dirty check, line edits
 ├── engine/
 │   ├── mod.rs
 │   ├── archive.rs        # Archive format detection, extraction (with encrypted TTY prompt), compression
-│   ├── diff.rs           # compute_diff, FsAction, FsPlan, cycle staging & topological ordering
-│   ├── executor.rs       # execute_plan_with_terminal, EXDEV fallback, XDG Trash
+│   ├── diff.rs           # compute_diff_actions, finalize_plan_actions, FsAction, FsPlan, cycle staging & DAG sort
+│   ├── executor.rs       # execute_plan_with_terminal, PartialExecutionError rollback, EXDEV fallback, XDG Trash
 │   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Trashed)
 ├── input/
 │   ├── mod.rs
 │   ├── mode.rs           # Mode enum (13 interactive modes) and FlashMatch
-│   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, visual range helpers
+│   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, Multicursor & Visual range helpers
 └── ui/
     ├── mod.rs
     ├── terminal.rs       # Terminal raw-mode lifecycle & 64 KiB BufWriter rendering engine
@@ -58,15 +58,16 @@ src/
           │                                                                      │
           │                                                    mutates DirectoryBuffer / App
           ▼                                                                      │
-  App::collect_all_diffs (:w / :wq)                                              │
-          │  ├─ runs engine::compute_diff per dirty DirectoryBuffer              │
-          │  └─ cancels Delete when matched by cross-column Move/Rename          │
+  App::collect_all_diffs (:d / :w / :wq)                                         │
+          │  ├─ runs engine::compute_diff_actions per dirty DirectoryBuffer      │
+          │  ├─ cancels Delete matched by cross-column Move/Rename/Archive       │
+          │  └─ runs finalize_plan_actions (collisions, cycles, DAG sort)        │
           ▼                                                                      │
-  Mode::ConfirmModal (only when deletions exist & confirm_diff == true)          │
+  DiffModal (:d) / ArchiveChoiceModal / ConfirmModal (deletions & confirm_diff)  │
           │                                                                      │
           ▼                                                                      │
-  engine::execute_plan                                                           │
-          │  ├─ executes topologically ordered plan (staging cycles, subtrees, post-deletes)
+  engine::execute_plan_with_terminal                                             │
+          │  ├─ executes topologically ordered plan (or rolls back on error)     │
           │  └─ returns Vec<UndoAction> pushed to App::undo_history              │
           ▼                                                                      ▼
   Terminal::render (header, up to 4 DirectoryBuffers, status bar, command/error bar, modals)
@@ -80,4 +81,4 @@ In `App::run` ([src/app.rs](../src/app.rs)):
 - Rendering is **event-driven** (`needs_render` flag) rather than polling at a fixed frame rate.
 - Poll timeout is `60s` while idle, or `150ms` while a temporary status message is active (status messages expire after `4s`).
 - Detached external openers (`xdg-open`, GUI apps launched via `go`) run on a background waiter thread and send any non-zero exit status or `stderr` failure back to the UI loop over an `std::sync::mpsc` channel (`opener_tx` / `opener_rx`), which is drained before every render.
-- Interactive terminal programs (`$EDITOR`, `vim`, `nvim`, `less`, etc.) call `Terminal::suspend()`, run with inherited stdio, and restore raw mode + alternate screen via `Terminal::resume()`.
+- Interactive terminal programs (`$EDITOR`, `vim`, `nvim`, `less`, etc.) call `Terminal::suspend()`, run with inherited stdio, restore raw mode + alternate screen via `Terminal::resume()`, and call `App::reload_clean_columns()` to refresh clean panes and child previews.
