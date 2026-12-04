@@ -3,8 +3,8 @@
 use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
 use crate::engine::{
-    compute_diff, execute_plan_with_terminal, finalize_plan_actions, ArchiveResolutionChoice,
-    FsAction, FsPlan, UndoAction,
+    compute_diff_actions, execute_plan_with_terminal, finalize_plan_actions,
+    ArchiveResolutionChoice, FsAction, FsPlan, UndoAction,
 };
 use crate::input::{
     find_char_on_line, move_word_backward, move_word_end, move_word_forward,
@@ -1578,8 +1578,8 @@ impl App {
 
         for col in self.columns.iter().chain(self.stashed_buffers.values()) {
             if seen_dirs.insert(col.current_dir.clone()) && col.is_dirty() {
-                let plan = compute_diff(&col.current_dir, &col.baseline, &col.lines)?;
-                combined_actions.extend(plan.actions);
+                let actions = compute_diff_actions(&col.current_dir, &col.baseline, &col.lines)?;
+                combined_actions.extend(actions);
             }
         }
 

@@ -454,3 +454,47 @@ fn test_partial_execution_failure_rolls_back_completed_actions() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_cross_column_relative_move_into_vacated_target_succeeds() {
+    use euler::engine::{compute_diff_actions, finalize_plan_actions};
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_cross_vacate_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let dir_a = temp_dir.join("dir_a");
+    let dir_b = temp_dir.join("dir_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("file.txt"), "from_a").unwrap();
+    fs::write(dir_b.join("file.txt"), "from_b").unwrap();
+
+    let mut base_a = BTreeMap::new();
+    base_a.insert(EntryId(1), ("file.txt".to_string(), dummy_meta(FileType::File)));
+    let lines_a = vec![BufferLine::from_disk(
+        EntryId(1),
+        "../dir_b/file.txt".to_string(),
+        dir_a.join("file.txt"),
+        dummy_meta(FileType::File),
+    )];
+
+    let mut base_b = BTreeMap::new();
+    base_b.insert(EntryId(1), ("file.txt".to_string(), dummy_meta(FileType::File)));
+    let lines_b = vec![BufferLine::from_disk(
+        EntryId(1),
+        "file_old.txt".to_string(),
+        dir_b.join("file.txt"),
+        dummy_meta(FileType::File),
+    )];
+
+    let mut actions = compute_diff_actions(&dir_a, &base_a, &lines_a).unwrap();
+    actions.extend(compute_diff_actions(&dir_b, &base_b, &lines_b).unwrap());
+    let plan = finalize_plan_actions(actions).unwrap();
+    execute_plan(&plan, false).unwrap();
+
+    assert!(!dir_a.join("file.txt").exists());
+    assert_eq!(fs::read_to_string(dir_b.join("file.txt")).unwrap(), "from_a");
+    assert_eq!(fs::read_to_string(dir_b.join("file_old.txt")).unwrap(), "from_b");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

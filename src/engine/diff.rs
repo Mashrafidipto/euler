@@ -341,12 +341,35 @@ fn classify_transfer_action(from: PathBuf, to: PathBuf, raw_text: &str, is_copy:
     }
 }
 
-/// Compare the baseline snapshot against current buffer lines and generate a safe, ordered `FsPlan`.
-pub fn compute_diff(
+/// Normalize lexical `.` and `..` segments in `path` without requiring the target to exist on disk.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+            Component::RootDir | Component::Prefix(_) => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Compare the baseline snapshot against current buffer lines and generate raw [`FsAction`] items
+/// without checking cross-column disk collisions yet (call [`finalize_plan_actions`] after merging
+/// all modified directories).
+pub fn compute_diff_actions(
     current_dir: &Path,
     baseline: &BTreeMap<EntryId, (String, ItemMeta)>,
     lines: &[BufferLine],
-) -> Result<FsPlan> {
+) -> Result<Vec<FsAction>> {
     let mut deletes = Vec::new();
 
     // 1. Detect Deletions: baseline EntryIds missing from non-empty live lines and active source_paths
@@ -381,7 +404,7 @@ pub fn compute_diff(
             continue;
         }
 
-        let target_path = current_dir.join(text);
+        let target_path = normalize_lexical_path(&current_dir.join(text));
         let action_opt = if let Some(ref copy_from) = line.copy_source {
             Some(classify_transfer_action(
                 copy_from.clone(),
@@ -427,14 +450,6 @@ pub fn compute_diff(
         }
     }
 
-    // 3. Collision checks: verify no duplicate targets and no existing unvacated targets
-    let vacated_paths: HashSet<PathBuf> = deletes
-        .iter()
-        .chain(renames.iter())
-        .chain(non_renames.iter())
-        .filter_map(|a| a.vacated_source().map(Path::to_path_buf))
-        .collect();
-
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     for action in renames.iter().chain(non_renames.iter()) {
         let Some(target) = action.target_path() else {
@@ -446,20 +461,22 @@ pub fn compute_diff(
                 target
             );
         }
-        if target.symlink_metadata().is_ok() && !vacated_paths.contains(target) {
-            bail!(
-                "Collision detected: Destination already exists: {:?}",
-                target
-            );
-        }
     }
 
-    // 4. Build final ordered action list using shared cycle + dependency ordering
     let mut combined = deletes;
     combined.extend(renames);
     combined.extend(non_renames);
+    Ok(combined)
+}
 
-    finalize_plan_actions(combined)
+/// Compare the baseline snapshot against current buffer lines and generate a safe, ordered `FsPlan`.
+pub fn compute_diff(
+    current_dir: &Path,
+    baseline: &BTreeMap<EntryId, (String, ItemMeta)>,
+    lines: &[BufferLine],
+) -> Result<FsPlan> {
+    let actions = compute_diff_actions(current_dir, baseline, lines)?;
+    finalize_plan_actions(actions)
 }
 
 /// An atomic execution unit used during dependency-ordered plan construction.
@@ -536,18 +553,32 @@ fn action_rank(action: &FsAction) -> u8 {
     }
 }
 
-/// Reconcile cross-column/combined actions: validate no duplicate destinations,
-/// stage rename/move cycles safely, and sort actions topologically by filesystem dependencies.
+/// Reconcile cross-column/combined actions: validate global destination uniqueness and
+/// unvacated disk collisions, stage rename/move cycles safely, and sort topologically.
 pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
+    let vacated_paths: Vec<PathBuf> = actions
+        .iter()
+        .filter_map(|a| a.vacated_source().map(normalize_lexical_path))
+        .collect();
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     for action in &actions {
-        if let Some(target) = action.target_path()
-            && !seen_targets.insert(target.to_path_buf())
-        {
-            bail!(
-                "Collision detected: Multiple entries target the same destination: {:?}",
-                target
-            );
+        if let Some(target) = action.target_path() {
+            let norm_target = normalize_lexical_path(target);
+            if !seen_targets.insert(norm_target.clone()) {
+                bail!(
+                    "Collision detected: Multiple entries target the same destination: {:?}",
+                    target
+                );
+            }
+            let is_vacated = vacated_paths
+                .iter()
+                .any(|v| norm_target == *v || norm_target.starts_with(v));
+            if target.symlink_metadata().is_ok() && !is_vacated {
+                bail!(
+                    "Collision detected: Destination already exists: {:?}",
+                    target
+                );
+            }
         }
     }
 
