@@ -49,7 +49,7 @@ euler --help
 | `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
 | `/` / `n` / `N` / `zk` | Screen-wide search & `flash.nvim`-style jump labels across visible columns |
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
-| `dd` / `yy` / `p` / `v` / `V` | Cut, yank, paste, or char-wise / line-wise Visual select |
+| `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise / block multiline cursor select |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
 | `:d` / `:w` / `:q` / `:!<cmd>` | Preview pending diff / save changes / quit / run shell command |
