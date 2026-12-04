@@ -2488,7 +2488,25 @@ impl App {
         terminal: Option<&mut Terminal>,
     ) -> Result<()> {
         let count = plan.len();
-        let undo_batch = execute_plan_with_terminal(&plan, self.config.trash_deletes, terminal)?;
+        let undo_batch = match execute_plan_with_terminal(&plan, self.config.trash_deletes, terminal)
+        {
+            Ok(batch) => batch,
+            Err(err) => {
+                if let Some(partial) = err.downcast_ref::<crate::engine::PartialExecutionError>()
+                    && !partial.remaining_undo.is_empty()
+                {
+                    self.undo_history
+                        .retain(|e| matches!(e, GlobalUndoEntry::FsCommit { .. }));
+                    self.undo_history.push(GlobalUndoEntry::FsCommit {
+                        actions: partial.remaining_undo.clone(),
+                    });
+                    self.redo_history.clear();
+                    self.stashed_buffers.clear();
+                    self.reload_columns_after_fs_change();
+                }
+                return Err(err);
+            }
+        };
         if !undo_batch.is_empty() {
             // Materialized uncommitted buffer edits are now represented by this FsCommit
             self.undo_history

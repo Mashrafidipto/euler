@@ -9,5 +9,5 @@ pub use archive::ArchiveFormat;
 pub use diff::{
     compute_diff, finalize_plan_actions, ArchiveResolutionChoice, FsAction, FsPlan,
 };
-pub use executor::{execute_plan, execute_plan_with_terminal};
+pub use executor::{execute_plan, execute_plan_with_terminal, PartialExecutionError};
 pub use undo::UndoAction;

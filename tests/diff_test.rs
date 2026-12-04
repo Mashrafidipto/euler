@@ -414,3 +414,43 @@ fn test_copy_symlink_to_dir_and_copy_redo_preserve_contents() {
     let _ = finalize_plan_actions(vec![]);
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_partial_execution_failure_rolls_back_completed_actions() {
+    use euler::engine::FsPlan;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_partial_rollback_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    fs::write(temp_dir.join("orig.txt"), "keep_me").unwrap();
+
+    let created_file = temp_dir.join("created_step1.txt");
+    let renamed_to = temp_dir.join("moved_step2.txt");
+    let plan = FsPlan {
+        actions: vec![
+            FsAction::CreateFile {
+                path: created_file.clone(),
+            },
+            FsAction::Rename {
+                from: temp_dir.join("orig.txt"),
+                to: renamed_to.clone(),
+            },
+            // Step 3 fails (source missing) -> steps 1 and 2 must roll back cleanly
+            FsAction::Rename {
+                from: temp_dir.join("does_not_exist.txt"),
+                to: temp_dir.join("never.txt"),
+            },
+        ],
+    };
+
+    assert!(execute_plan(&plan, false).is_err());
+    assert!(!created_file.exists(), "created file should be rolled back");
+    assert!(!renamed_to.exists(), "renamed destination should be rolled back");
+    assert_eq!(
+        fs::read_to_string(temp_dir.join("orig.txt")).unwrap(),
+        "keep_me"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

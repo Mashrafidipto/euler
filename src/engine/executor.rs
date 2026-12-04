@@ -8,13 +8,29 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Error returned when a plan fails partway through and automatic rollback could not revert every completed step.
+#[derive(Debug)]
+pub struct PartialExecutionError {
+    pub message: String,
+    pub remaining_undo: Vec<UndoAction>,
+}
+
+impl std::fmt::Display for PartialExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PartialExecutionError {}
+
 /// Execute all actions in the given plan without an interactive terminal.
 pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction>> {
     execute_plan_with_terminal(plan, trash_deletes, None)
 }
 
 /// Execute all actions in the given plan, optionally suspending `terminal` for interactive
-/// password prompts (e.g. encrypted archives).
+/// password prompts (e.g. encrypted archives). If any step fails partway through, previously
+/// completed steps are automatically rolled back in reverse order.
 pub fn execute_plan_with_terminal(
     plan: &FsPlan,
     trash_deletes: bool,
@@ -23,108 +39,137 @@ pub fn execute_plan_with_terminal(
     let mut undo_log = Vec::new();
 
     for action in &plan.actions {
-        match action {
-            FsAction::CreateDir { path } => {
-                if !path.exists() {
-                    fs::create_dir_all(path)
-                        .with_context(|| format!("Failed to create directory: {:?}", path))?;
-                    undo_log.push(UndoAction::CreatedDir(path.clone()));
+        if let Err(err) =
+            execute_single_action(action, trash_deletes, terminal.as_deref_mut(), &mut undo_log)
+        {
+            let mut un_reverted = Vec::new();
+            for done in undo_log.into_iter().rev() {
+                if done.revert().is_err() {
+                    un_reverted.push(done);
                 }
             }
+            un_reverted.reverse();
 
-            FsAction::CreateFile { path } => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("Failed to create parent dirs for: {:?}", path))?;
-                }
-                fs::File::create(path)
-                    .with_context(|| format!("Failed to create file: {:?}", path))?;
-                undo_log.push(UndoAction::CreatedFile(path.clone()));
+            if un_reverted.is_empty() {
+                return Err(err.context("Rolled back completed changes after execution error"));
             }
-
-            FsAction::Rename { from, to } | FsAction::Move { from, to } => {
-                move_path_safe(from, to)
-                    .with_context(|| format!("Failed to move {:?} to {:?}", from, to))?;
-                undo_log.push(UndoAction::Renamed {
-                    from: from.clone(),
-                    to: to.clone(),
-                });
+            return Err(PartialExecutionError {
+                message: format!(
+                    "{} (automatic rollback left {} un-reverted steps)",
+                    err,
+                    un_reverted.len()
+                ),
+                remaining_undo: un_reverted,
             }
-
-            FsAction::Copy { from, to, is_dir } => {
-                copy_path_safe(from, to, *is_dir)
-                    .with_context(|| format!("Failed to copy {:?} to {:?}", from, to))?;
-                let actual_is_dir = fs::symlink_metadata(to)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(*is_dir);
-                undo_log.push(UndoAction::Copied {
-                    from: from.clone(),
-                    to: to.clone(),
-                    is_dir: actual_is_dir,
-                });
-            }
-
-            FsAction::Extract {
-                archive,
-                dest_dir,
-                format,
-                remove_source,
-            } => {
-                extract_archive(archive, dest_dir, *format, terminal.as_deref_mut())?;
-                undo_log.push(UndoAction::CreatedDir(dest_dir.clone()));
-                if *remove_source {
-                    remove_path_with_undo(archive, false, trash_deletes, &mut undo_log)?;
-                }
-            }
-
-            FsAction::Compress {
-                source,
-                archive,
-                format,
-                remove_source,
-            } => {
-                compress_to_archive(source, archive, *format)?;
-                undo_log.push(UndoAction::CreatedFile(archive.clone()));
-                if *remove_source {
-                    remove_path_with_undo(source, source.is_dir(), trash_deletes, &mut undo_log)?;
-                }
-            }
-
-            FsAction::ArchiveMismatch { from, to, .. } => {
-                bail!(
-                    "Unresolved archive format change {:?} -> {:?}",
-                    from,
-                    to
-                );
-            }
-
-            FsAction::ConvertArchive {
-                from,
-                to,
-                from_format,
-                to_format,
-                remove_source,
-            } => {
-                convert_archive(
-                    from,
-                    to,
-                    *from_format,
-                    *to_format,
-                    terminal.as_deref_mut(),
-                )?;
-                undo_log.push(UndoAction::CreatedFile(to.clone()));
-                if *remove_source {
-                    remove_path_with_undo(from, false, trash_deletes, &mut undo_log)?;
-                }
-            }
-
-            FsAction::Delete { path, is_dir } => {
-                remove_path_with_undo(path, *is_dir, trash_deletes, &mut undo_log)?;
-            }
+            .into());
         }
     }
 
     Ok(undo_log)
+}
+
+/// Execute one [`FsAction`] and record its reversible [`UndoAction`] entries into `undo_log`.
+fn execute_single_action(
+    action: &FsAction,
+    trash_deletes: bool,
+    terminal: Option<&mut Terminal>,
+    undo_log: &mut Vec<UndoAction>,
+) -> Result<()> {
+    match action {
+        FsAction::CreateDir { path } => {
+            if !path.exists() {
+                fs::create_dir_all(path)
+                    .with_context(|| format!("Failed to create directory: {:?}", path))?;
+                undo_log.push(UndoAction::CreatedDir(path.clone()));
+            }
+        }
+
+        FsAction::CreateFile { path } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create parent dirs for: {:?}", path))?;
+            }
+            fs::File::create(path)
+                .with_context(|| format!("Failed to create file: {:?}", path))?;
+            undo_log.push(UndoAction::CreatedFile(path.clone()));
+        }
+
+        FsAction::Rename { from, to } | FsAction::Move { from, to } => {
+            move_path_safe(from, to)
+                .with_context(|| format!("Failed to move {:?} to {:?}", from, to))?;
+            undo_log.push(UndoAction::Renamed {
+                from: from.clone(),
+                to: to.clone(),
+            });
+        }
+
+        FsAction::Copy { from, to, is_dir } => {
+            copy_path_safe(from, to, *is_dir)
+                .with_context(|| format!("Failed to copy {:?} to {:?}", from, to))?;
+            let actual_is_dir = fs::symlink_metadata(to)
+                .map(|m| m.is_dir())
+                .unwrap_or(*is_dir);
+            undo_log.push(UndoAction::Copied {
+                from: from.clone(),
+                to: to.clone(),
+                is_dir: actual_is_dir,
+            });
+        }
+
+        FsAction::Extract {
+            archive,
+            dest_dir,
+            format,
+            remove_source,
+        } => {
+            extract_archive(archive, dest_dir, *format, terminal)?;
+            undo_log.push(UndoAction::CreatedDir(dest_dir.clone()));
+            if *remove_source {
+                remove_path_with_undo(archive, false, trash_deletes, undo_log)?;
+            }
+        }
+
+        FsAction::Compress {
+            source,
+            archive,
+            format,
+            remove_source,
+        } => {
+            compress_to_archive(source, archive, *format)?;
+            undo_log.push(UndoAction::CreatedFile(archive.clone()));
+            if *remove_source {
+                remove_path_with_undo(source, source.is_dir(), trash_deletes, undo_log)?;
+            }
+        }
+
+        FsAction::ArchiveMismatch { from, to, .. } => {
+            bail!(
+                "Unresolved archive format change {:?} -> {:?}",
+                from,
+                to
+            );
+        }
+
+        FsAction::ConvertArchive {
+            from,
+            to,
+            from_format,
+            to_format,
+            remove_source,
+        } => {
+            convert_archive(from, to, *from_format, *to_format, terminal)?;
+            undo_log.push(UndoAction::CreatedFile(to.clone()));
+            if *remove_source {
+                remove_path_with_undo(from, false, trash_deletes, undo_log)?;
+            }
+        }
+
+        FsAction::Delete { path, is_dir } => {
+            remove_path_with_undo(path, *is_dir, trash_deletes, undo_log)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Remove or trash `path`, appending `UndoAction::Trashed` when moved to XDG Trash.
