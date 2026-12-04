@@ -122,9 +122,9 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
    - `v` starts char-wise selection on a single row (`d`/`x`/`c`/`s`/`y` operate on the exact character slice and store into `text_clipboard` for inline `p`/`P`).
    - `V`—or extending `v` across multiple rows—highlights whole directory lines and operates on whole `BufferLine` entries into `clipboard`.
    - `o` swaps anchor and cursor ends; `v`/`V`/`Ctrl-v` switches modes cleanly (`l` never opens files/dirs in selection modes).
-4. **`VisualBlock`**: Started by `Ctrl-v` (`Mode::VisualBlock { start_row, start_col, target_col, dollar_end }`):
-   - Selects a rectangular column span computed by `visual_block_range_for_row` (preserving `target_col` across short middle lines, clamping to end-of-line on shorter filenames, and excluding `.`).
-   - Supports `d`/`x` (block delete), `r<ch>` (block char replace), and `I`/`A`/`c`/`s` (transitions into live `MultiInsert`, with `$` + `A` anchoring at each line's own end).
+4. **`Multicursor`**: Started by `Ctrl-v` (`Mode::Multicursor { anchor_row, cursors, primary_idx, dollar_end, target_col }`):
+   - Tracks an independent `(row, col, sel_anchor)` cursor on each non-`.` row in the span so horizontal motions (`w`, `e`, `b`, `0`, `$`, `h`, `l`, `f`/`F`/`t`/`T`, `;`/`,`) advance every cursor independently according to its own filename without leaving a selection rectangle.
+   - Supports Vim insert/edit operators across all cursors simultaneously: `i`/`a` (at/after each cursor), `I`/`A` (start/end of each line), `x`/`s`/`r<ch>`/`D`/`C`/`dd`/`cc`, motion-based `d<motion>`/`c<motion>` (`dw`, `de`, `cw`, `ct.`, etc.), plus `v` to toggle per-cursor visual selection (`o` swaps ends).
 5. **`MultiInsert`**: Live simultaneous multiline cursor editing (`Mode::MultiInsert { cursors, primary_idx }`):
    - Every typed char, `Backspace`, `Delete`, `Ctrl-w`, and `Ctrl-u` applies immediately across all tracked `(row, col)` cursors via `DirectoryBuffer`'s `*_at` helpers; `Esc` or `Enter` exits cleanly to `Normal`, and a single `u` reverts the whole session.
 6. **`Command`**: Parses `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:e`/`:edit`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
@@ -136,7 +136,7 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
 12. **`ArchiveChoiceModal`**: Shown when renaming/copying an archive into a *different* archive format (e.g. `.tar.gz` → `.zip`), letting you pick `[1]` Convert, `[2]` Wrap, or `[r]` Plain rename/copy.
 13. **`HelpModal`**: Scrollable keybinding cheatsheet (`:h`/`:help`).
 
-All horizontal motion and visual range helpers live cleanly in [src/input/motions.rs](src/input/motions.rs) (`move_word_forward`, `move_word_end`, `move_word_backward`, `word_change_end`, `find_char_on_line`, `visual_char_range_for_row`, `visual_block_range_for_row`).
+All horizontal motion, operator range, and visual range helpers live cleanly in [src/input/motions.rs](src/input/motions.rs) (`move_cursor_on_line`, `move_word_forward`, `move_word_end`, `move_word_backward`, `word_change_end`, `find_char_on_line`, `operator_motion_range`, `visual_char_range_for_row`, `per_cursor_selection_range`).
 
 ---
 

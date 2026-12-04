@@ -7,9 +7,9 @@ use crate::engine::{
     ArchiveResolutionChoice, FsAction, FsPlan, UndoAction,
 };
 use crate::input::{
-    find_char_on_line, move_word_backward, move_word_end, move_word_forward,
-    visual_block_range_for_row, visual_char_range_for_row, word_change_end, CharFind,
-    CharFindKind, FlashMatch, Mode,
+    move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
+    visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FlashMatch, LineMotion,
+    Mode,
 };
 use crate::ui::Terminal;
 use anyhow::Result;
@@ -333,14 +333,21 @@ impl App {
                 let (sr, sc, lw) = (*start_row, *start_col, *line_wise);
                 self.handle_visual_mode(key, sr, sc, lw)?;
             }
-            Mode::VisualBlock {
-                start_row,
-                start_col,
-                target_col,
+            Mode::Multicursor {
+                anchor_row,
+                cursors,
+                primary_idx,
                 dollar_end,
+                target_col,
             } => {
-                let (sr, sc, tc, de) = (*start_row, *start_col, *target_col, *dollar_end);
-                self.handle_visual_block_mode(key, sr, sc, tc, de)?;
+                let (ar, cur, pi, de, tc) = (
+                    *anchor_row,
+                    cursors.clone(),
+                    *primary_idx,
+                    *dollar_end,
+                    *target_col,
+                );
+                self.handle_multicursor_mode(key, ar, cur, pi, de, tc)?;
             }
             Mode::Command { input } => {
                 let input_str = input.clone();
@@ -709,15 +716,11 @@ impl App {
                 self.paste_clipboard(false);
             }
 
-            // Visual Modes: 'Ctrl-v' (block / multiline cursor), 'v' (char-wise), 'V' (line-wise)
+            // Visual & Multicursor Modes: 'Ctrl-v' (multicursor), 'v' (char-wise), 'V' (line-wise)
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let buf = self.active_buffer();
-                self.mode = Mode::VisualBlock {
-                    start_row: buf.cursor_row,
-                    start_col: buf.cursor_col,
-                    target_col: buf.cursor_col,
-                    dollar_end: false,
-                };
+                let (ar, tc) = (buf.cursor_row, buf.cursor_col);
+                self.enter_multicursor(ar, tc);
             }
             KeyCode::Char('v')
                 if !key
@@ -995,12 +998,7 @@ impl App {
             }
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let col = self.active_buffer().cursor_col;
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col: col,
-                    dollar_end: false,
-                };
+                self.enter_multicursor(start_row, col);
             }
             KeyCode::Char('v') => {
                 if !line_wise {
@@ -1070,169 +1068,611 @@ impl App {
         Ok(())
     }
 
-    /// Visual Block Mode (`Ctrl-v`) event dispatching for rectangular selection and multiline cursor ops.
-    fn handle_visual_block_mode(
+    /// Multicursor Mode (`Ctrl-v`): simultaneous independent cursors across rows, with optional
+    /// per-cursor visual selection (`v`) and Vim motions/operators.
+    fn handle_multicursor_mode(
         &mut self,
         key: KeyEvent,
-        mut start_row: usize,
-        mut start_col: usize,
-        mut target_col: usize,
+        mut anchor_row: usize,
+        mut cursors: Vec<(usize, usize, Option<usize>)>,
+        mut primary_idx: usize,
         mut dollar_end: bool,
+        mut target_col: usize,
     ) -> Result<()> {
         if self.apply_selection_vertical_motion(key) {
-            let max_c = self
-                .active_buffer()
-                .current_line()
-                .map(|l| l.text.chars().count().saturating_sub(1))
-                .unwrap_or(0);
-            self.active_buffer_mut().cursor_col = if dollar_end {
-                max_c
-            } else {
-                target_col.min(max_c)
+            let (new_cursors, new_primary) =
+                self.sync_multicursor_rows(anchor_row, &cursors, dollar_end, target_col);
+            let cur_row = self.active_buffer().cursor_row;
+            if let Some(&(p_row, p_col, _)) = new_cursors.get(new_primary)
+                && p_row == cur_row
+            {
+                self.active_buffer_mut().cursor_col = p_col;
+            }
+            self.mode = Mode::Multicursor {
+                anchor_row,
+                cursors: new_cursors,
+                primary_idx: new_primary,
+                dollar_end,
+                target_col,
             };
             return Ok(());
         }
+
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
         match key.code {
             KeyCode::Esc => {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
+                return Ok(());
             }
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
+                return Ok(());
             }
-            KeyCode::Char('v') => {
-                self.mode = Mode::Visual {
-                    start_row,
-                    start_col,
-                    line_wise: false,
-                };
+            KeyCode::Char('v') if !has_ctrl_alt => {
+                if !cursors.is_empty() {
+                    let any_selected = cursors.iter().any(|(_, _, a)| a.is_some());
+                    for (_, col, sel_anchor) in &mut cursors {
+                        *sel_anchor = if any_selected { None } else { Some(*col) };
+                    }
+                }
             }
-            KeyCode::Char('V') => {
+            KeyCode::Char('V') if !has_ctrl_alt => {
                 self.mode = Mode::Visual {
-                    start_row,
-                    start_col,
+                    start_row: anchor_row,
+                    start_col: target_col,
                     line_wise: true,
                 };
+                return Ok(());
             }
-            KeyCode::Char('o') => {
-                std::mem::swap(&mut start_row, &mut self.active_buffer_mut().cursor_row);
-                std::mem::swap(&mut start_col, &mut target_col);
-                let max_c = self
-                    .active_buffer()
-                    .current_line()
-                    .map(|l| l.text.chars().count().saturating_sub(1))
-                    .unwrap_or(0);
-                self.active_buffer_mut().cursor_col = target_col.min(max_c);
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col,
-                    dollar_end,
-                };
+            KeyCode::Char('o') if !has_ctrl_alt => {
+                let mut cur_row = self.active_buffer().cursor_row;
+                std::mem::swap(&mut anchor_row, &mut cur_row);
+                self.active_buffer_mut().cursor_row = cur_row;
+                let any_selected = cursors.iter().any(|(_, _, a)| a.is_some());
+                if any_selected {
+                    for (_, col, sel_anchor) in &mut cursors {
+                        if let Some(a) = sel_anchor {
+                            std::mem::swap(col, a);
+                        }
+                    }
+                }
+                if let Some(idx) = cursors.iter().position(|&(r, _, _)| r == cur_row) {
+                    primary_idx = idx;
+                }
+                self.sync_primary_multicursor(&cursors, primary_idx, &mut target_col);
             }
-            KeyCode::Char('h')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let next = self.active_buffer().cursor_col.saturating_sub(1);
-                self.active_buffer_mut().cursor_col = next;
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col: next,
-                    dollar_end: false,
-                };
-            }
-            KeyCode::Char('l')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                let max_c = self
-                    .active_buffer()
-                    .current_line()
-                    .map(|l| l.text.chars().count().saturating_sub(1))
-                    .unwrap_or(0);
-                let next = (self.active_buffer().cursor_col + 1).min(max_c);
-                self.active_buffer_mut().cursor_col = next;
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col: next,
-                    dollar_end: false,
-                };
-            }
-            KeyCode::Char('$') => {
-                self.apply_horizontal_motion(KeyCode::Char('$'));
-                let end_c = self.active_buffer().cursor_col;
-                dollar_end = true;
-                target_col = end_c;
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col,
-                    dollar_end,
-                };
-            }
-            code @ (KeyCode::Char('w')
+            code @ (KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char('w')
             | KeyCode::Char('b')
             | KeyCode::Char('e')
             | KeyCode::Char('0')
+            | KeyCode::Char('$')
             | KeyCode::Char('f')
             | KeyCode::Char('F')
             | KeyCode::Char('t')
             | KeyCode::Char('T')
             | KeyCode::Char(';')
-            | KeyCode::Char(',')) => {
-                self.apply_horizontal_motion(code);
-                let col = self.active_buffer().cursor_col;
-                self.mode = Mode::VisualBlock {
-                    start_row,
-                    start_col,
-                    target_col: col,
-                    dollar_end: false,
-                };
-            }
-            KeyCode::Char('r')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            | KeyCode::Char(','))
+                if !has_ctrl_alt =>
             {
+                if let Some(motion) = self.read_line_motion(code, true) {
+                    self.apply_multicursor_line_motion(
+                        motion,
+                        &mut cursors,
+                        primary_idx,
+                        &mut dollar_end,
+                        &mut target_col,
+                    );
+                }
+            }
+            KeyCode::Char('r') if !has_ctrl_alt => {
                 if let Some(next) = Self::read_next_key_press()
                     && !next
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && let KeyCode::Char(repl) = next.code
                 {
-                    self.apply_visual_block_replace(
-                        start_row,
-                        start_col,
+                    self.apply_multicursor_replace(
+                        anchor_row,
+                        cursors,
+                        primary_idx,
                         target_col,
-                        dollar_end,
                         repl,
                     );
+                    return Ok(());
                 }
             }
-            op @ (KeyCode::Char('I')
-            | KeyCode::Char('A')
-            | KeyCode::Char('c')
-            | KeyCode::Char('s')
-            | KeyCode::Char('d')
-            | KeyCode::Char('x')) => {
-                self.apply_visual_block_operator(
-                    op,
-                    start_row,
-                    start_col,
-                    target_col,
-                    dollar_end,
+            op @ (KeyCode::Char('i')
+            | KeyCode::Char('a')
+            | KeyCode::Char('I')
+            | KeyCode::Char('A'))
+                if !has_ctrl_alt =>
+            {
+                self.apply_multicursor_insert_entry(op, &cursors, primary_idx);
+                return Ok(());
+            }
+            op @ (KeyCode::Char('x') | KeyCode::Char('s')) if !has_ctrl_alt => {
+                let is_change = op == KeyCode::Char('s');
+                let any_selected = cursors.iter().any(|(_, _, a)| a.is_some());
+                self.apply_multicursor_range_edit(
+                    anchor_row,
+                    &mut cursors,
+                    primary_idx,
+                    &mut target_col,
+                    is_change,
+                    |text, col, sel_anchor| {
+                        if any_selected {
+                            sel_anchor.map(|a| {
+                                let r = per_cursor_selection_range(
+                                    a,
+                                    col,
+                                    text.chars().count(),
+                                );
+                                (r.start, r.end)
+                            })
+                        } else {
+                            Some((col, col + 1))
+                        }
+                    },
                 );
+                return Ok(());
+            }
+            op @ (KeyCode::Char('D') | KeyCode::Char('C')) if !has_ctrl_alt => {
+                let is_change = op == KeyCode::Char('C');
+                self.apply_multicursor_range_edit(
+                    anchor_row,
+                    &mut cursors,
+                    primary_idx,
+                    &mut target_col,
+                    is_change,
+                    |_text, col, sel_anchor| {
+                        let start = sel_anchor.map_or(col, |a| a.min(col));
+                        Some((start, usize::MAX))
+                    },
+                );
+                return Ok(());
+            }
+            op @ (KeyCode::Char('d') | KeyCode::Char('c')) if !has_ctrl_alt => {
+                let is_change = op == KeyCode::Char('c');
+                if cursors.is_empty() {
+                    self.set_status("Cannot modify '.' entry");
+                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.mode = Mode::Normal;
+                    return Ok(());
+                }
+                if cursors.iter().any(|(_, _, a)| a.is_some()) {
+                    self.apply_multicursor_range_edit(
+                        anchor_row,
+                        &mut cursors,
+                        primary_idx,
+                        &mut target_col,
+                        is_change,
+                        |text, col, sel_anchor| {
+                            sel_anchor.map(|a| {
+                                let r = per_cursor_selection_range(
+                                    a,
+                                    col,
+                                    text.chars().count(),
+                                );
+                                (r.start, r.end)
+                            })
+                        },
+                    );
+                    return Ok(());
+                }
+                if let Some(next) = Self::read_next_key_press()
+                    && !next
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    if next.code == KeyCode::Char('d') && !is_change {
+                        self.apply_multicursor_delete_lines(&cursors);
+                        return Ok(());
+                    }
+                    if next.code == KeyCode::Char('c') && is_change {
+                        self.apply_multicursor_range_edit(
+                            anchor_row,
+                            &mut cursors,
+                            primary_idx,
+                            &mut target_col,
+                            true,
+                            |_, _, _| Some((0, usize::MAX)),
+                        );
+                        return Ok(());
+                    }
+                    if let Some(motion) = self.read_line_motion(next.code, true) {
+                        self.apply_multicursor_motion_operator(
+                            anchor_row,
+                            &mut cursors,
+                            primary_idx,
+                            &mut target_col,
+                            is_change,
+                            motion,
+                        );
+                        return Ok(());
+                    }
+                }
             }
             _ => {}
         }
+
+        self.mode = Mode::Multicursor {
+            anchor_row,
+            cursors,
+            primary_idx,
+            dollar_end,
+            target_col,
+        };
         Ok(())
+    }
+
+    /// Enter `Mode::Multicursor` across all editable rows between `anchor_row` and the active row.
+    fn enter_multicursor(&mut self, anchor_row: usize, target_col: usize) {
+        let cur_row = self.active_buffer().cursor_row;
+        let (rows, primary_idx) = self.collect_editable_span_rows(anchor_row, cur_row);
+        let cursors: Vec<(usize, usize, Option<usize>)> = rows
+            .into_iter()
+            .map(|r| {
+                let max_c = self.active_buffer().lines[r]
+                    .text
+                    .chars()
+                    .count()
+                    .saturating_sub(1);
+                (r, target_col.min(max_c), None)
+            })
+            .collect();
+        if let Some(&(p_row, p_col, _)) = cursors.get(primary_idx)
+            && p_row == cur_row
+        {
+            self.active_buffer_mut().cursor_col = p_col;
+        }
+        self.mode = Mode::Multicursor {
+            anchor_row,
+            cursors,
+            primary_idx,
+            dollar_end: false,
+            target_col,
+        };
+    }
+
+    /// Rebuild `cursors` for the current `anchor_row..=cursor_row` span while preserving existing
+    /// per-row cursor columns and initializing newly added rows from `target_col`/`dollar_end`.
+    fn sync_multicursor_rows(
+        &self,
+        anchor_row: usize,
+        existing: &[(usize, usize, Option<usize>)],
+        dollar_end: bool,
+        target_col: usize,
+    ) -> (Vec<(usize, usize, Option<usize>)>, usize) {
+        let cur_row = self.active_buffer().cursor_row;
+        let (rows, primary_idx) = self.collect_editable_span_rows(anchor_row, cur_row);
+        let selection_active = existing.iter().any(|(_, _, a)| a.is_some());
+        let fallback_anchor = existing
+            .iter()
+            .find_map(|&(_, _, a)| a)
+            .unwrap_or(target_col);
+
+        let cursors = rows
+            .into_iter()
+            .map(|r| {
+                if let Some(&prev) = existing.iter().find(|&&(er, _, _)| er == r) {
+                    prev
+                } else {
+                    let max_c = self.active_buffer().lines[r]
+                        .text
+                        .chars()
+                        .count()
+                        .saturating_sub(1);
+                    let col = if dollar_end {
+                        max_c
+                    } else {
+                        target_col.min(max_c)
+                    };
+                    let sel_anchor = selection_active.then_some(fallback_anchor.min(max_c));
+                    (r, col, sel_anchor)
+                }
+            })
+            .collect();
+        (cursors, primary_idx)
+    }
+
+    /// Sync the active buffer's cursor position and `target_col` with `cursors[primary_idx]`.
+    fn sync_primary_multicursor(
+        &mut self,
+        cursors: &[(usize, usize, Option<usize>)],
+        primary_idx: usize,
+        target_col: &mut usize,
+    ) {
+        if let Some(&(p_row, p_col, _)) = cursors.get(primary_idx) {
+            *target_col = p_col;
+            if p_row < self.active_buffer().lines.len() {
+                self.active_buffer_mut().cursor_row = p_row;
+                self.active_buffer_mut().cursor_col = p_col;
+            }
+        }
+    }
+
+    /// Parse a single-line motion key (`w`, `e`, `b`, `0`, `$`, `f`/`F`/`t`/`T`, `;`, `,`,
+    /// and optionally `h`/`l`), recording `f`/`F`/`t`/`T` targets for `;`/`,` repeats.
+    fn read_line_motion(&mut self, code: KeyCode, allow_hl: bool) -> Option<LineMotion> {
+        match code {
+            KeyCode::Char('h') if allow_hl => Some(LineMotion::Left),
+            KeyCode::Char('l') if allow_hl => Some(LineMotion::Right),
+            KeyCode::Char('0') => Some(LineMotion::StartOfLine),
+            KeyCode::Char('$') => Some(LineMotion::EndOfLine),
+            KeyCode::Char('w') => Some(LineMotion::WordForward),
+            KeyCode::Char('e') => Some(LineMotion::WordEnd),
+            KeyCode::Char('b') => Some(LineMotion::WordBackward),
+            KeyCode::Char(k @ ('f' | 'F' | 't' | 'T')) => {
+                let next = Self::read_next_key_press()?;
+                if next
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    return None;
+                }
+                let KeyCode::Char(target_ch) = next.code else {
+                    return None;
+                };
+                let kind = match k {
+                    'f' => CharFindKind::Forward,
+                    'F' => CharFindKind::Backward,
+                    't' => CharFindKind::TillForward,
+                    'T' => CharFindKind::TillBackward,
+                    _ => unreachable!(),
+                };
+                let find = CharFind {
+                    kind,
+                    ch: target_ch,
+                };
+                self.last_char_find = Some(find);
+                Some(LineMotion::CharFind(find))
+            }
+            KeyCode::Char(';') => self.last_char_find.map(LineMotion::CharFind),
+            KeyCode::Char(',') => self.last_char_find.map(|find| {
+                LineMotion::CharFind(CharFind {
+                    kind: find.kind.reversed(),
+                    ch: find.ch,
+                })
+            }),
+            _ => None,
+        }
+    }
+
+    /// Apply `motion` independently to every tracked cursor in `Mode::Multicursor`.
+    fn apply_multicursor_line_motion(
+        &mut self,
+        motion: LineMotion,
+        cursors: &mut [(usize, usize, Option<usize>)],
+        primary_idx: usize,
+        dollar_end: &mut bool,
+        target_col: &mut usize,
+    ) {
+        *dollar_end = matches!(motion, LineMotion::EndOfLine);
+        let lines = &self.active_buffer().lines;
+        for (r, col, _) in cursors.iter_mut() {
+            if let Some(line) = lines.get(*r) {
+                *col = move_cursor_on_line(&line.text, *col, motion);
+            }
+        }
+        self.sync_primary_multicursor(cursors, primary_idx, target_col);
+    }
+
+    /// Enter `Mode::MultiInsert` for `i` (before cursor/selection), `a` (after cursor/selection),
+    /// `I` (start of each line), or `A` (end of each line).
+    fn apply_multicursor_insert_entry(
+        &mut self,
+        op: KeyCode,
+        cursors: &[(usize, usize, Option<usize>)],
+        primary_idx: usize,
+    ) {
+        if cursors.is_empty() {
+            self.set_status("Cannot modify '.' entry");
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.mode = Mode::Normal;
+            return;
+        }
+        self.push_undo_snapshot();
+        let insert_cursors: Vec<(usize, usize)> = cursors
+            .iter()
+            .map(|&(r, col, sel_anchor)| {
+                let len = self.active_buffer().lines[r].text.chars().count();
+                let insert_col = match op {
+                    KeyCode::Char('I') => 0,
+                    KeyCode::Char('A') => len,
+                    KeyCode::Char('i') => sel_anchor.map_or(col, |a| a.min(col)).min(len),
+                    KeyCode::Char('a') => {
+                        let right = sel_anchor.map_or(col, |a| a.max(col));
+                        (right + 1).min(len)
+                    }
+                    _ => col.min(len),
+                };
+                (r, insert_col)
+            })
+            .collect();
+        self.enter_multi_insert(insert_cursors, primary_idx);
+    }
+
+    /// Transition into `Mode::MultiInsert` and synchronize buffer cursor with `primary_idx`.
+    fn enter_multi_insert(&mut self, cursors: Vec<(usize, usize)>, primary_idx: usize) {
+        let p_idx = primary_idx.min(cursors.len().saturating_sub(1));
+        if let Some(&(p_row, p_col)) = cursors.get(p_idx) {
+            self.active_buffer_mut().cursor_row = p_row;
+            self.active_buffer_mut().cursor_col = p_col;
+        }
+        self.mode = Mode::MultiInsert {
+            cursors,
+            primary_idx: p_idx,
+        };
+    }
+
+    /// Delete or change per-row character slices computed by `compute_range` across all cursors.
+    fn apply_multicursor_range_edit<F>(
+        &mut self,
+        anchor_row: usize,
+        cursors: &mut Vec<(usize, usize, Option<usize>)>,
+        primary_idx: usize,
+        target_col: &mut usize,
+        is_change: bool,
+        mut compute_range: F,
+    ) where
+        F: FnMut(&str, usize, Option<usize>) -> Option<(usize, usize)>,
+    {
+        if cursors.is_empty() {
+            self.set_status("Cannot modify '.' entry");
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.mode = Mode::Normal;
+            return;
+        }
+
+        self.push_undo_snapshot();
+        let mut insert_cursors = Vec::with_capacity(cursors.len());
+
+        for (r, col, sel_anchor) in cursors.iter_mut() {
+            if let Some(line) = self.active_buffer_mut().lines.get_mut(*r) {
+                let chars: Vec<char> = line.text.chars().collect();
+                let new_col = if let Some((s, e)) = compute_range(&line.text, *col, *sel_anchor) {
+                    let start = s.min(chars.len());
+                    let end = e.min(chars.len()).max(start);
+                    if start < end {
+                        let mut new_chars = chars[..start].to_vec();
+                        new_chars.extend_from_slice(&chars[end..]);
+                        line.text = new_chars.into_iter().collect();
+                    }
+                    let new_len = line.text.chars().count();
+                    if is_change {
+                        start.min(new_len)
+                    } else {
+                        start.min(new_len.saturating_sub(1))
+                    }
+                } else if is_change {
+                    (*col).min(chars.len())
+                } else {
+                    (*col).min(chars.len().saturating_sub(1))
+                };
+                *col = new_col;
+            }
+            *sel_anchor = None;
+            insert_cursors.push((*r, *col));
+        }
+
+        if is_change {
+            self.enter_multi_insert(insert_cursors, primary_idx);
+        } else {
+            self.sync_primary_multicursor(cursors, primary_idx, target_col);
+            self.mode = Mode::Multicursor {
+                anchor_row,
+                cursors: std::mem::take(cursors),
+                primary_idx,
+                dollar_end: false,
+                target_col: *target_col,
+            };
+        }
+    }
+
+    /// Execute `d<motion>` or `c<motion>` independently across all tracked cursors.
+    fn apply_multicursor_motion_operator(
+        &mut self,
+        anchor_row: usize,
+        cursors: &mut Vec<(usize, usize, Option<usize>)>,
+        primary_idx: usize,
+        target_col: &mut usize,
+        is_change: bool,
+        motion: LineMotion,
+    ) {
+        self.apply_multicursor_range_edit(
+            anchor_row,
+            cursors,
+            primary_idx,
+            target_col,
+            is_change,
+            |text, col, _| operator_motion_range(text, col, is_change, motion),
+        );
+    }
+
+    /// Delete every row owned by `cursors` (`dd` in `Multicursor`) into clipboard and return to Normal.
+    fn apply_multicursor_delete_lines(&mut self, cursors: &[(usize, usize, Option<usize>)]) {
+        if cursors.is_empty() {
+            self.set_status("Cannot modify '.' entry");
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.mode = Mode::Normal;
+            return;
+        }
+        self.push_undo_snapshot();
+        let mut deleted_items = Vec::with_capacity(cursors.len());
+        let lines = &self.active_buffer().lines;
+        for &(r, _, _) in cursors {
+            if let Some(line) = lines.get(r) {
+                deleted_items.push(ClipboardItem {
+                    line: line.clone(),
+                    is_cut: true,
+                });
+            }
+        }
+        for &(r, _, _) in cursors.iter().rev() {
+            if r < self.active_buffer().lines.len() {
+                self.active_buffer_mut().lines.remove(r);
+            }
+        }
+        self.clipboard = deleted_items;
+        self.text_clipboard = None;
+        let max_row = self.active_buffer().lines.len().saturating_sub(1);
+        self.active_buffer_mut().cursor_row = cursors[0].0.min(max_row);
+        self.active_buffer_mut().clamp_cursor_normal();
+        self.mode = Mode::Normal;
+        self.ensure_child_preview();
+    }
+
+    /// Replace the character under each cursor (or all characters in active `v` selections) with `repl`.
+    fn apply_multicursor_replace(
+        &mut self,
+        anchor_row: usize,
+        mut cursors: Vec<(usize, usize, Option<usize>)>,
+        primary_idx: usize,
+        mut target_col: usize,
+        repl: char,
+    ) {
+        if cursors.is_empty() {
+            self.set_status("Cannot modify '.' entry");
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.mode = Mode::Normal;
+            return;
+        }
+
+        self.push_undo_snapshot();
+        for (r, col, sel_anchor) in &mut cursors {
+            if let Some(line) = self.active_buffer_mut().lines.get_mut(*r) {
+                let mut chars: Vec<char> = line.text.chars().collect();
+                if let Some(anchor) = sel_anchor.take() {
+                    let range = per_cursor_selection_range(anchor, *col, chars.len());
+                    if !range.is_empty() {
+                        *col = range.start;
+                        for ch in &mut chars[range] {
+                            *ch = repl;
+                        }
+                        line.text = chars.into_iter().collect();
+                    }
+                } else if *col < chars.len() {
+                    chars[*col] = repl;
+                    line.text = chars.into_iter().collect();
+                }
+            }
+        }
+
+        self.sync_primary_multicursor(&cursors, primary_idx, &mut target_col);
+        self.mode = Mode::Multicursor {
+            anchor_row,
+            cursors,
+            primary_idx,
+            dollar_end: false,
+            target_col,
+        };
     }
 
     /// Collect sorted non-`.` row indices in the inclusive span between `start_row` and `cur_row`,
@@ -1255,157 +1695,6 @@ impl App {
             .collect();
         let primary_idx = rows.iter().position(|&r| r == c_row).unwrap_or(0);
         (rows, primary_idx)
-    }
-
-    /// Replace every selected character in the rectangular Visual Block with `repl`.
-    fn apply_visual_block_replace(
-        &mut self,
-        start_row: usize,
-        start_col: usize,
-        target_col: usize,
-        dollar_end: bool,
-        repl: char,
-    ) {
-        let cur_row = self.active_buffer().cursor_row;
-        let (target_rows, _) = self.collect_editable_span_rows(start_row, cur_row);
-        let Some(&first_row) = target_rows.first() else {
-            self.set_status("Cannot modify '.' entry");
-            self.active_buffer_mut().clamp_cursor_normal();
-            self.mode = Mode::Normal;
-            return;
-        };
-
-        self.push_undo_snapshot();
-        for &r in &target_rows {
-            let line_len = self.active_buffer().lines[r].text.chars().count();
-            let range = visual_block_range_for_row(
-                start_row,
-                start_col,
-                cur_row,
-                target_col,
-                dollar_end,
-                r,
-                line_len,
-            )
-            .unwrap_or(line_len..line_len);
-            if !range.is_empty() {
-                let mut chars: Vec<char> =
-                    self.active_buffer().lines[r].text.chars().collect();
-                for ch in &mut chars[range] {
-                    *ch = repl;
-                }
-                self.active_buffer_mut().lines[r].text = chars.into_iter().collect();
-            }
-        }
-
-        let min_col = start_col.min(target_col);
-        self.active_buffer_mut().cursor_row = first_row;
-        self.active_buffer_mut().cursor_col = min_col;
-        self.active_buffer_mut().clamp_cursor_normal();
-        self.mode = Mode::Normal;
-    }
-
-    /// Execute `I`, `A`, `c`/`s`, or `d`/`x` on a `Ctrl-v` Visual Block selection.
-    fn apply_visual_block_operator(
-        &mut self,
-        op: KeyCode,
-        start_row: usize,
-        start_col: usize,
-        target_col: usize,
-        dollar_end: bool,
-    ) {
-        let cur_row = self.active_buffer().cursor_row;
-        let (target_rows, primary_idx) = self.collect_editable_span_rows(start_row, cur_row);
-        let Some(&first_row) = target_rows.first() else {
-            self.set_status("Cannot modify '.' entry");
-            self.active_buffer_mut().clamp_cursor_normal();
-            self.mode = Mode::Normal;
-            return;
-        };
-
-        let min_col = start_col.min(target_col);
-        let max_col = start_col.max(target_col);
-        self.push_undo_snapshot();
-
-        match op {
-            KeyCode::Char('I') => {
-                let cursors: Vec<(usize, usize)> = target_rows
-                    .iter()
-                    .map(|&r| {
-                        let len = self.active_buffer().lines[r].text.chars().count();
-                        (r, min_col.min(len))
-                    })
-                    .collect();
-                let (p_row, p_col) = cursors[primary_idx];
-                self.active_buffer_mut().cursor_row = p_row;
-                self.active_buffer_mut().cursor_col = p_col;
-                self.mode = Mode::MultiInsert {
-                    cursors,
-                    primary_idx,
-                };
-            }
-            KeyCode::Char('A') => {
-                let cursors: Vec<(usize, usize)> = target_rows
-                    .iter()
-                    .map(|&r| {
-                        let len = self.active_buffer().lines[r].text.chars().count();
-                        let col = if dollar_end {
-                            len
-                        } else {
-                            (max_col + 1).min(len)
-                        };
-                        (r, col)
-                    })
-                    .collect();
-                let (p_row, p_col) = cursors[primary_idx];
-                self.active_buffer_mut().cursor_row = p_row;
-                self.active_buffer_mut().cursor_col = p_col;
-                self.mode = Mode::MultiInsert {
-                    cursors,
-                    primary_idx,
-                };
-            }
-            KeyCode::Char('c') | KeyCode::Char('s') | KeyCode::Char('d') | KeyCode::Char('x') => {
-                let mut cursors = Vec::with_capacity(target_rows.len());
-                for &r in &target_rows {
-                    let line_len = self.active_buffer().lines[r].text.chars().count();
-                    let range = visual_block_range_for_row(
-                        start_row,
-                        start_col,
-                        cur_row,
-                        target_col,
-                        dollar_end,
-                        r,
-                        line_len,
-                    )
-                    .unwrap_or(line_len..line_len);
-                    if !range.is_empty() {
-                        let chars: Vec<char> =
-                            self.active_buffer().lines[r].text.chars().collect();
-                        let mut new_chars = chars[..range.start].to_vec();
-                        new_chars.extend_from_slice(&chars[range.end..]);
-                        self.active_buffer_mut().lines[r].text = new_chars.into_iter().collect();
-                    }
-                    cursors.push((r, range.start));
-                }
-                if matches!(op, KeyCode::Char('c') | KeyCode::Char('s')) {
-                    let (p_row, p_col) = cursors[primary_idx];
-                    self.active_buffer_mut().cursor_row = p_row;
-                    self.active_buffer_mut().cursor_col = p_col;
-                    self.mode = Mode::MultiInsert {
-                        cursors,
-                        primary_idx,
-                    };
-                } else {
-                    self.active_buffer_mut().cursor_row = first_row;
-                    self.active_buffer_mut().cursor_col = min_col;
-                    self.active_buffer_mut().clamp_cursor_normal();
-                    self.mode = Mode::Normal;
-                    self.ensure_child_preview();
-                }
-            }
-            _ => {}
-        }
     }
 
     /// Execute `d`/`x`/`c`/`s`/`y` on the current Visual selection (char-wise or line-wise).
@@ -2261,75 +2550,23 @@ impl App {
         self.ensure_child_preview();
     }
 
-    /// Execute a `CharFind` motion on the active line and record it for `;`/`,` repeats.
-    fn apply_char_find(&mut self, find: CharFind) {
-        self.last_char_find = Some(find);
+    /// Apply a single-line `LineMotion` to the active buffer line and record `CharFind` repeats.
+    fn apply_active_line_motion(&mut self, motion: LineMotion) {
+        if let LineMotion::CharFind(find) = motion {
+            self.last_char_find = Some(find);
+        }
         let col = self.active_buffer().cursor_col;
-        let found = self
-            .active_buffer()
-            .current_line()
-            .and_then(|l| find_char_on_line(&l.text, col, find));
-        if let Some(c) = found {
-            self.active_buffer_mut().cursor_col = c;
+        if let Some(text) = self.active_buffer().current_line().map(|l| l.text.clone()) {
+            let new_col = move_cursor_on_line(&text, col, motion);
+            self.active_buffer_mut().cursor_col = new_col;
             self.active_buffer_mut().clamp_cursor_normal();
         }
     }
 
     /// Apply horizontal line motions (`w`, `b`, `e`, `0`, `$`, `f`/`F`/`t`/`T`, `;`/`,`).
     fn apply_horizontal_motion(&mut self, code: KeyCode) {
-        let col = self.active_buffer().cursor_col;
-        let Some(text) = self.active_buffer().current_line().map(|l| l.text.clone()) else {
-            return;
-        };
-
-        let new_col = match code {
-            KeyCode::Char('w') => Some(move_word_forward(&text, col)),
-            KeyCode::Char('b') => Some(move_word_backward(&text, col)),
-            KeyCode::Char('e') => Some(move_word_end(&text, col)),
-            KeyCode::Char('0') => Some(0),
-            KeyCode::Char('$') => Some(text.chars().count().saturating_sub(1)),
-            KeyCode::Char(k @ ('f' | 'F' | 't' | 'T')) => {
-                let Some(next) = Self::read_next_key_press() else {
-                    return;
-                };
-                if next
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                {
-                    return;
-                }
-                let KeyCode::Char(target_ch) = next.code else {
-                    return;
-                };
-                let kind = match k {
-                    'f' => CharFindKind::Forward,
-                    'F' => CharFindKind::Backward,
-                    't' => CharFindKind::TillForward,
-                    'T' => CharFindKind::TillBackward,
-                    _ => unreachable!(),
-                };
-                self.apply_char_find(CharFind {
-                    kind,
-                    ch: target_ch,
-                });
-                return;
-            }
-            KeyCode::Char(';') => self
-                .last_char_find
-                .and_then(|find| find_char_on_line(&text, col, find)),
-            KeyCode::Char(',') => self.last_char_find.and_then(|find| {
-                let rev = CharFind {
-                    kind: find.kind.reversed(),
-                    ch: find.ch,
-                };
-                find_char_on_line(&text, col, rev)
-            }),
-            _ => None,
-        };
-
-        if let Some(c) = new_col {
-            self.active_buffer_mut().cursor_col = c;
-            self.active_buffer_mut().clamp_cursor_normal();
+        if let Some(motion) = self.read_line_motion(code, false) {
+            self.apply_active_line_motion(motion);
         }
     }
 
@@ -4371,10 +4608,10 @@ mod tests {
         // Reset to col 0; apply f't' then ';' then ','
         app.apply_horizontal_motion(KeyCode::Char('0'));
         assert_eq!(app.active_buffer().cursor_col, 0);
-        app.apply_char_find(CharFind {
+        app.apply_active_line_motion(LineMotion::CharFind(CharFind {
             kind: CharFindKind::Forward,
             ch: 't',
-        });
+        }));
         assert_eq!(app.active_buffer().cursor_col, 12); // first 't' in "txt"
 
         app.apply_horizontal_motion(KeyCode::Char(';'));
@@ -4384,10 +4621,10 @@ mod tests {
         assert_eq!(app.active_buffer().cursor_col, 12); // back to first 't'
 
         // Reverse CharFind ('F' / 't' / 'T')
-        app.apply_char_find(CharFind {
+        app.apply_active_line_motion(LineMotion::CharFind(CharFind {
             kind: CharFindKind::TillBackward,
             ch: 'f',
-        });
+        }));
         assert_eq!(app.active_buffer().cursor_col, 1); // just right of 'f' at index 0
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -4976,7 +5213,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ctrl_v_visual_block_multiline_cursor_and_operators() {
+    fn test_ctrl_v_multicursor_motions_selection_and_operators() {
         let temp_dir =
             std::env::temp_dir().join(format!("euler_ctrl_v_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
@@ -4990,64 +5227,104 @@ mod tests {
         // Rows: 0='.', 1='a.txt', 2='notes_v1.txt', 3='report_v1.txt'
         assert_eq!(app.active_buffer().cursor_row, 1);
 
-        // 1. Ctrl-v enters VISUAL BLOCK, pressing l at end of filename stops safely without opening anything
+        // 1. Ctrl-v enters MULTICURSOR; pressing 'l' clamps safely per line without opening files
         app.handle_key(
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
             &mut term,
         )
         .unwrap();
-        assert_eq!(app.mode.name(), "VISUAL BLOCK");
+        assert_eq!(app.mode.name(), "MULTICURSOR");
         for _ in 0..15 {
             app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
                 .unwrap();
         }
-        assert_eq!(app.mode.name(), "VISUAL BLOCK");
+        assert_eq!(app.mode.name(), "MULTICURSOR");
         assert_eq!(app.active_buffer().cursor_col, 4); // clamped to last char of "a.txt"
 
-        // Extend down across all real rows (1..=3), press '$' then 'A' for live end-of-line multiline cursor
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+        // Return cursors to col 0, extend across rows 1..=3, and press 'w':
+        // each cursor must jump independently to '.' on its OWN filename (no selection box!)
+        app.handle_key(KeyEvent::from(KeyCode::Char('0')), &mut term)
             .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
             .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('$')), &mut term)
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
             .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('A')), &mut term)
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::Multicursor {
+                anchor_row: 1,
+                cursors: vec![(1, 1, None), (2, 8, None), (3, 9, None)],
+                primary_idx: 2,
+                dollar_end: false,
+                target_col: 9,
+            }
+        );
+
+        // 'i' inserts before each cursor (right before '.txt' on all three files)
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')), &mut term)
             .unwrap();
         assert_eq!(app.mode.name(), "MULTI INSERT");
-
-        for ch in ".bak".chars() {
+        for ch in ".min".chars() {
             app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
                 .unwrap();
         }
-        app.handle_key(KeyEvent::from(KeyCode::Backspace), &mut term)
-            .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('z')), &mut term)
-            .unwrap();
-        assert_eq!(app.active_buffer().lines[1].text, "a.txt.baz");
-        assert_eq!(app.active_buffer().lines[2].text, "notes_v1.txt.baz");
-        assert_eq!(app.active_buffer().lines[3].text, "report_v1.txt.baz");
-
-        // <Enter> finishes MultiInsert cleanly without adding blank lines
         app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.active_buffer().lines.len(), 4);
-
-        // Single undo reverts entire multi-cursor session
+        assert_eq!(app.active_buffer().lines[1].text, "a.min.txt");
+        assert_eq!(app.active_buffer().lines[2].text, "notes_v1.min.txt");
+        assert_eq!(app.active_buffer().lines[3].text, "report_v1.min.txt");
         assert!(app.undo().unwrap());
         assert_eq!(app.active_buffer().lines[1].text, "a.txt");
         assert_eq!(app.active_buffer().lines[2].text, "notes_v1.txt");
         assert_eq!(app.active_buffer().lines[3].text, "report_v1.txt");
 
-        // 2. Ctrl-v block 'I' from col 6 (middle/start across rows, shorter line "a.txt" clamps to end = col 5)
-        app.active_buffer_mut().cursor_row = 3;
-        app.active_buffer_mut().cursor_col = 6;
+        // 2. Independent 'e' moves to end of first word per file, then 'a' appends right after it
+        app.active_buffer_mut().cursor_row = 2;
+        app.active_buffer_mut().cursor_col = 0;
         app.handle_key(
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
             &mut term,
         )
         .unwrap();
-        // Drag UP across row 2, row 1, AND row 0 ('.') — '.' must be protected and ignored
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::Multicursor {
+                anchor_row: 2,
+                cursors: vec![(2, 7, None), (3, 8, None)],
+                primary_idx: 1,
+                dollar_end: false,
+                target_col: 8,
+            }
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('a')), &mut term)
+            .unwrap();
+        for ch in "_rev".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[1].text, "a.txt");
+        assert_eq!(app.active_buffer().lines[2].text, "notes_v1_rev.txt");
+        assert_eq!(app.active_buffer().lines[3].text, "report_v1_rev.txt");
+        assert!(app.undo().unwrap());
+
+        // 3. 'I' inserts at col 0 and 'A' appends at end of every selected line regardless of cursor col,
+        // and dragging across row 0 ('.') protects '.' cleanly
+        app.active_buffer_mut().cursor_row = 3;
+        app.active_buffer_mut().cursor_col = 4;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('k')), &mut term)
             .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('k')), &mut term)
@@ -5056,19 +5333,43 @@ mod tests {
             .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('I')), &mut term)
             .unwrap();
-        for ch in "NEW_".chars() {
+        for ch in "PRE_".chars() {
             app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
                 .unwrap();
         }
         app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
             .unwrap();
         assert_eq!(app.active_buffer().lines[0].text, ".");
-        assert_eq!(app.active_buffer().lines[1].text, "a.txtNEW_");
-        assert_eq!(app.active_buffer().lines[2].text, "notes_NEW_v1.txt");
-        assert_eq!(app.active_buffer().lines[3].text, "reportNEW__v1.txt");
+        assert_eq!(app.active_buffer().lines[1].text, "PRE_a.txt");
+        assert_eq!(app.active_buffer().lines[2].text, "PRE_notes_v1.txt");
+        assert_eq!(app.active_buffer().lines[3].text, "PRE_report_v1.txt");
         assert!(app.undo().unwrap());
 
-        // 3. Ctrl-v block 'c' replaces cols 0..=1 across rows 1..=3 live
+        app.active_buffer_mut().cursor_row = 1;
+        app.active_buffer_mut().cursor_col = 1;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('A')), &mut term)
+            .unwrap();
+        for ch in ".bak".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[1].text, "a.txt.bak");
+        assert_eq!(app.active_buffer().lines[2].text, "notes_v1.txt.bak");
+        assert_eq!(app.active_buffer().lines[3].text, "report_v1.txt.bak");
+        assert!(app.undo().unwrap());
+
+        // 4. Optional 'v' toggles per-cursor selection; 'o' swaps ends; 'd'/'c' act on each cursor's own slice
         app.active_buffer_mut().cursor_row = 1;
         app.active_buffer_mut().cursor_col = 0;
         app.handle_key(
@@ -5076,11 +5377,13 @@ mod tests {
             &mut term,
         )
         .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')), &mut term)
+            .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
-            .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
-            .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
             .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('c')), &mut term)
             .unwrap();
@@ -5095,7 +5398,42 @@ mod tests {
         assert_eq!(app.active_buffer().lines[3].text, "XX_port_v1.txt");
         assert!(app.undo().unwrap());
 
-        // 4. Ctrl-v block 'd' deletes rectangular cols 0..=0 across rows 1..=2
+        // Per-cursor 'v' + 'e' + 'o' + 'd' selects and deletes each line's own word cleanly
+        app.active_buffer_mut().cursor_row = 2;
+        app.active_buffer_mut().cursor_col = 0;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('o')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::Multicursor {
+                anchor_row: 3,
+                cursors: vec![(2, 0, Some(7)), (3, 0, Some(8))],
+                primary_idx: 0,
+                dollar_end: false,
+                target_col: 0,
+            }
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode.name(), "MULTICURSOR");
+        assert_eq!(app.active_buffer().lines[2].text, ".txt");
+        assert_eq!(app.active_buffer().lines[3].text, ".txt");
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert!(app.undo().unwrap());
+
+        // 5. Cursor-mode 'x', 'D', 'C', and 'k' preserving independent cursor cols after 'w'
         app.active_buffer_mut().cursor_row = 1;
         app.active_buffer_mut().cursor_col = 0;
         app.handle_key(
@@ -5105,19 +5443,90 @@ mod tests {
         .unwrap();
         app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
             .unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('d')), &mut term)
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
             .unwrap();
-        assert_eq!(app.active_buffer().lines[1].text, ".txt");
-        assert_eq!(app.active_buffer().lines[2].text, "otes_v1.txt");
+        app.handle_key(KeyEvent::from(KeyCode::Char('w')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('k')), &mut term)
+            .unwrap();
+        // Shrinking span drops row 3 while preserving row 1 (col 1) and row 2 (col 8)
+        assert_eq!(
+            app.mode,
+            Mode::Multicursor {
+                anchor_row: 1,
+                cursors: vec![(1, 1, None), (2, 8, None)],
+                primary_idx: 1,
+                dollar_end: false,
+                target_col: 9,
+            }
+        );
+        assert_eq!(app.active_buffer().cursor_col, 8);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode.name(), "MULTICURSOR");
+        assert_eq!(app.active_buffer().lines[1].text, "atxt");
+        assert_eq!(app.active_buffer().lines[2].text, "notes_v1txt");
+        app.handle_key(KeyEvent::from(KeyCode::Char('C')), &mut term)
+            .unwrap();
+        for ch in ".md".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[1].text, "a.md");
+        assert_eq!(app.active_buffer().lines[2].text, "notes_v1.md");
+        assert!(app.undo().unwrap());
         assert!(app.undo().unwrap());
 
-        // 5. Block replace 'r' and '.'-only guard
-        app.apply_visual_block_replace(1, 0, 1, false, 'Z');
+        // 6. Motion operators ('ct.' and 'dw'), 'r<ch>', and '.'-only guard
+        let mut dw_cursors = vec![(1, 0, None), (2, 0, None)];
+        let mut dw_target = 0;
+        app.apply_multicursor_motion_operator(
+            1,
+            &mut dw_cursors,
+            0,
+            &mut dw_target,
+            false,
+            LineMotion::WordForward,
+        );
+        assert_eq!(app.active_buffer().lines[1].text, ".txt");
+        assert_eq!(app.active_buffer().lines[2].text, ".txt");
+        assert!(app.undo().unwrap());
+
+        let mut cursors = vec![(1, 0, None), (2, 0, None), (3, 0, None)];
+        let mut target_col = 0;
+        app.apply_multicursor_motion_operator(
+            1,
+            &mut cursors,
+            0,
+            &mut target_col,
+            true,
+            LineMotion::CharFind(CharFind {
+                kind: CharFindKind::TillForward,
+                ch: '.',
+            }),
+        );
+        assert_eq!(app.mode.name(), "MULTI INSERT");
+        for ch in "doc".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[1].text, "doc.txt");
+        assert_eq!(app.active_buffer().lines[2].text, "doc.txt");
+        assert_eq!(app.active_buffer().lines[3].text, "doc.txt");
+        assert!(app.undo().unwrap());
+
+        let sel_cursors = vec![(1, 1, Some(0))];
+        app.apply_multicursor_replace(1, sel_cursors, 0, 1, 'Z');
+        assert_eq!(app.mode.name(), "MULTICURSOR");
         assert_eq!(app.active_buffer().lines[1].text, "ZZtxt");
         assert!(app.undo().unwrap());
 
         app.active_buffer_mut().cursor_row = 0;
-        app.apply_visual_block_operator(KeyCode::Char('I'), 0, 0, 0, false);
+        app.apply_multicursor_insert_entry(KeyCode::Char('I'), &[], 0);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.active_buffer().lines[0].text, ".");
 

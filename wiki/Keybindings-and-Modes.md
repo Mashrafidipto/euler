@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
 Euler implements 13 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `VisualBlock` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `DiffModal`, `ArchiveChoiceModal`, and `HelpModal`.
+`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `DiffModal`, `ArchiveChoiceModal`, and `HelpModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -41,7 +41,7 @@ Euler implements 13 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `D` | Delete from cursor to end of line |
 | `yy` | Yank (copy) current line into internal clipboard |
 | `p` / `P` | Paste line(s) below / above cursor, or paste inline text from char-wise Visual yank/delete after / before cursor |
-| `v` / `V` / `Ctrl-v` | Enter char-wise Visual (`v`), line-wise Visual (`V`), or Visual Block multiline cursor (`Ctrl-v`) |
+| `v` / `V` / `Ctrl-v` | Enter char-wise Visual (`v`), line-wise Visual (`V`), or Multicursor (`Ctrl-v`) |
 | `u` / `Ctrl-r` | Global Undo / Redo across all columns and committed disk batches |
 
 ### Search, Flash, Openers & Utilities
@@ -79,21 +79,21 @@ Euler implements 13 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `h` / `l` | Move selection end left / right (in char-wise `v` mode; never opens files) |
 | `w` / `e` / `b` / `0` / `$` / `f`/`F`/`t`/`T`/`;`/`,` | Extend selection using inline motions |
 | `j` / `k` / `gg` / `G` / `Ctrl-d` / `Ctrl-u` | Extend selection vertically across lines (auto-highlights whole lines across multiple rows) |
-| `v` / `V` / `Ctrl-v` | Exit or switch between char-wise, line-wise, and Visual Block modes |
+| `v` / `V` / `Ctrl-v` | Exit or switch between char-wise, line-wise, and Multicursor modes |
 | `o` | Swap anchor and cursor ends of the selection |
 | `d` / `x` | Cut selected text (single line) or selected lines (multi-line / `V`) |
 | `c` / `s` | Cut selection and enter Insert mode (replaces selected characters on a single line) |
 | `y` | Yank selected text (single line) or selected lines (multi-line / `V`) |
 | `Esc` | Return to Normal mode |
 
-### Visual Block Mode (`Ctrl-v`) & Live Multiline Cursor (`MultiInsert`)
-- **Selection (`Ctrl-v`):** Selects a rectangular column span across rows (excluding `.`). Vertical motions preserve `target_col` across short middle lines, `$` anchors the right edge at each line's own end, and `l` stops safely at end-of-line without opening files.
-- **Core Block Operators:**
-  - `I` — Start live `MultiInsert` before the left block column (clamped to end-of-line on shorter filenames).
-  - `A` — Start live `MultiInsert` after the right block column (or at each line's own end when `$` was used).
-  - `c` / `s` — Delete the selected rectangle across all selected rows and enter live `MultiInsert`.
-  - `d` / `x` — Delete the selected rectangle across all selected rows cleanly.
-  - `r<char>` — Replace every selected character in the block with `<char>`.
+### Multicursor Mode (`Ctrl-v`) & Live Multiline Cursor (`MultiInsert`)
+- **Cursors (`Ctrl-v`):** Places an independent cursor on each non-`.` line in the vertical span (`j`/`k`/`gg`/`G`/`Ctrl-d`/`Ctrl-u`). Horizontal motions (`w`, `e`, `b`, `0`, `$`, `h`, `l`, `f`/`F`/`t`/`T`, `;`/`,`) move every cursor independently on its own filename without creating a selection rectangle. Press `v` inside Multicursor to toggle per-cursor visual selection (`o` swaps ends).
+- **Core Operators:**
+  - `i` / `a` — Start live `MultiInsert` before / after each cursor (or before / after each per-cursor `v` selection).
+  - `I` / `A` — Start live `MultiInsert` at column `0` / end of each line.
+  - `d<motion>` / `c<motion>` (e.g., `dw`, `de`, `dt.`, `cw`, `ce`, `ct.`) — Delete / change independently on each line (`dd` deletes cursor lines; `cc` clears cursor lines and enters `MultiInsert`). When `v` selection is active, `d`/`x`/`c`/`s` act immediately on each cursor's selected span.
+  - `x` / `s` / `D` / `C` — Delete / change the character under each cursor or to end of each line.
+  - `r<char>` — Replace the character under each cursor (or each per-cursor `v` selection) with `<char>`.
 - **In `MultiInsert`:** Typed characters, `Backspace`, `Delete`, `Ctrl-w`, and `Ctrl-u` apply simultaneously to every active cursor row in real time; `<Enter>` or `Esc` commits back to `Normal`, and a single `u` reverts the entire session.
 
 ### Flash Mode (`zk`)

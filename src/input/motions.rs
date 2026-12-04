@@ -184,46 +184,123 @@ pub fn visual_char_range_for_row(
     }
 }
 
-/// Compute the rectangular character range (`start..end`) for `row` in Visual Block (`Ctrl-v`) mode.
-/// Returns `None` if `row` lies outside the selection bounds.
-pub fn visual_block_range_for_row(
-    start_row: usize,
-    start_col: usize,
-    cursor_row: usize,
-    target_col: usize,
-    dollar_end: bool,
-    row: usize,
+/// Direction and movement kind for single-line cursor and operator motions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineMotion {
+    Left,
+    Right,
+    StartOfLine,
+    EndOfLine,
+    WordForward,
+    WordEnd,
+    WordBackward,
+    CharFind(CharFind),
+}
+
+/// Apply `motion` to a single line `text` starting at character index `col`.
+pub fn move_cursor_on_line(text: &str, col: usize, motion: LineMotion) -> usize {
+    let len = text.chars().count();
+    let max_c = len.saturating_sub(1);
+    let cur = col.min(max_c);
+    match motion {
+        LineMotion::Left => cur.saturating_sub(1),
+        LineMotion::Right => (cur + 1).min(max_c),
+        LineMotion::StartOfLine => 0,
+        LineMotion::EndOfLine => max_c,
+        LineMotion::WordForward => move_word_forward(text, cur),
+        LineMotion::WordEnd => move_word_end(text, cur),
+        LineMotion::WordBackward => move_word_backward(text, cur),
+        LineMotion::CharFind(find) => find_char_on_line(text, cur, find).unwrap_or(cur),
+    }
+}
+
+/// Compute the half-open `[start, end)` character slice targeted by `d`/`c` + `motion` on `text`.
+/// Returns `None` when a character-find motion (`f`/`F`/`t`/`T`) finds no target on `text`.
+pub fn operator_motion_range(
+    text: &str,
+    col: usize,
+    is_change: bool,
+    motion: LineMotion,
+) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return match motion {
+            LineMotion::CharFind(_) => None,
+            _ => Some((0, 0)),
+        };
+    }
+    let start = col.min(chars.len());
+    match motion {
+        LineMotion::Left => Some((start.saturating_sub(1), start)),
+        LineMotion::Right => Some((start, (start + 1).min(chars.len()))),
+        LineMotion::StartOfLine => Some((0, start)),
+        LineMotion::EndOfLine => Some((start, chars.len())),
+        LineMotion::WordForward => {
+            if is_change {
+                Some((start, word_change_end(text, start)))
+            } else if start >= chars.len() {
+                Some((start, start))
+            } else {
+                let mut end = start;
+                let cls = classify_char(chars[end]);
+                if cls != WordClass::Whitespace {
+                    while end < chars.len() && classify_char(chars[end]) == cls {
+                        end += 1;
+                    }
+                }
+                while end < chars.len() && classify_char(chars[end]) == WordClass::Whitespace {
+                    end += 1;
+                }
+                Some((start, end))
+            }
+        }
+        LineMotion::WordEnd => {
+            if start >= chars.len() {
+                Some((start, start))
+            } else {
+                Some((start, (move_word_end(text, start) + 1).min(chars.len())))
+            }
+        }
+        LineMotion::WordBackward => Some((move_word_backward(text, start), start)),
+        LineMotion::CharFind(find) => {
+            if start >= chars.len() {
+                return None;
+            }
+            match find.kind {
+                CharFindKind::Forward => {
+                    ((start + 1)..chars.len()).find(|&i| chars[i] == find.ch).map(|i| (start, i + 1))
+                }
+                CharFindKind::TillForward => {
+                    ((start + 1)..chars.len()).find(|&i| chars[i] == find.ch).map(|i| (start, i))
+                }
+                CharFindKind::Backward => {
+                    (0..start).rev().find(|&i| chars[i] == find.ch).map(|i| (i, start))
+                }
+                CharFindKind::TillBackward => {
+                    (0..start).rev().find(|&i| chars[i] == find.ch).map(|i| (i + 1, start))
+                }
+            }
+        }
+    }
+}
+
+/// Compute the inclusive selection range (`start..end`) for a single cursor in Multicursor selection (`v`).
+pub fn per_cursor_selection_range(
+    anchor: usize,
+    col: usize,
     line_len: usize,
-) -> Option<std::ops::Range<usize>> {
-    let (low_row, high_row) = if start_row <= cursor_row {
-        (start_row, cursor_row)
-    } else {
-        (cursor_row, start_row)
-    };
-
-    if row < low_row || row > high_row {
-        return None;
-    }
+) -> std::ops::Range<usize> {
     if line_len == 0 {
-        return Some(0..0);
+        return 0..0;
     }
-
-    let (min_col, max_col) = if start_col <= target_col {
-        (start_col, target_col)
+    let (low, high) = if anchor <= col {
+        (anchor, col)
     } else {
-        (target_col, start_col)
+        (col, anchor)
     };
-
-    if min_col >= line_len {
-        return Some(line_len..line_len);
-    }
-
-    let end = if dollar_end {
-        line_len
-    } else {
-        (max_col + 1).min(line_len)
-    };
-    Some(min_col..end)
+    let start = low.min(line_len - 1);
+    let end = (high.min(line_len - 1)) + 1;
+    start..end
 }
 
 #[cfg(test)]
@@ -308,34 +385,52 @@ mod tests {
     }
 
     #[test]
-    fn test_visual_block_range_for_row_anchors_short_lines_and_dollar() {
-        // Normal rectangular block (reverse anchor -> cursor)
+    fn test_multicursor_line_motion_and_operator_ranges() {
+        // Independent line motions differ naturally by filename structure
         assert_eq!(
-            visual_block_range_for_row(3, 5, 1, 2, false, 0, 10),
+            move_cursor_on_line("a.txt", 0, LineMotion::WordForward),
+            1
+        );
+        assert_eq!(
+            move_cursor_on_line("notes_v1.txt", 0, LineMotion::WordForward),
+            8
+        );
+        assert_eq!(
+            move_cursor_on_line("a_1.txt", 0, LineMotion::WordEnd),
+            2
+        );
+        assert_eq!(
+            move_cursor_on_line("report_v1.txt", 0, LineMotion::WordEnd),
+            8
+        );
+
+        // Operator ranges: dw vs cw, ct., dT., missing find
+        assert_eq!(
+            operator_motion_range("foo bar.txt", 0, false, LineMotion::WordForward),
+            Some((0, 4))
+        );
+        assert_eq!(
+            operator_motion_range("foo bar.txt", 0, true, LineMotion::WordForward),
+            Some((0, 3))
+        );
+        assert_eq!(
+            operator_motion_range("a.txt", 0, true, LineMotion::CharFind(CharFind {
+                kind: CharFindKind::TillForward,
+                ch: '.',
+            })),
+            Some((0, 1))
+        );
+        assert_eq!(
+            operator_motion_range("no_dot", 0, false, LineMotion::CharFind(CharFind {
+                kind: CharFindKind::Forward,
+                ch: '.',
+            })),
             None
         );
-        assert_eq!(
-            visual_block_range_for_row(3, 5, 1, 2, false, 2, 10),
-            Some(2..6)
-        );
-        // Line shorter than max_col clamps right edge to line_len
-        assert_eq!(
-            visual_block_range_for_row(3, 5, 1, 2, false, 2, 4),
-            Some(2..4)
-        );
-        // Line shorter than min_col yields empty range at end
-        assert_eq!(
-            visual_block_range_for_row(3, 5, 1, 2, false, 2, 1),
-            Some(1..1)
-        );
-        // Dollar mode extends to end of every long-enough line
-        assert_eq!(
-            visual_block_range_for_row(1, 3, 3, 5, true, 2, 12),
-            Some(3..12)
-        );
-        assert_eq!(
-            visual_block_range_for_row(1, 3, 3, 5, true, 2, 0),
-            Some(0..0)
-        );
+
+        // Per-cursor selection clamping
+        assert_eq!(per_cursor_selection_range(5, 2, 10), 2..6);
+        assert_eq!(per_cursor_selection_range(1, 9, 4), 1..4);
+        assert_eq!(per_cursor_selection_range(2, 5, 0), 0..0);
     }
 }

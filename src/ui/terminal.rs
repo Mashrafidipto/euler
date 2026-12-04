@@ -3,9 +3,7 @@
 use super::theme::Theme;
 use crate::buffer::DirectoryBuffer;
 use crate::engine::FsPlan;
-use crate::input::{
-    visual_block_range_for_row, visual_char_range_for_row, FlashMatch, Mode,
-};
+use crate::input::{per_cursor_selection_range, visual_char_range_for_row, FlashMatch, Mode};
 use anyhow::Result;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -28,7 +26,7 @@ const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
     "  0 / $           Start / end of filename",
     "  i / a / o / O   Insert mode / new line (trailing / for dir)",
-    "  v / V / Ctrl-v  Visual char / line / block multiline cursor (I/A/c/d/r)",
+    "  v / V / Ctrl-v  Visual char / line / multicursor (w/e/v/i/a/I/A/d/c/r)",
     "  dd / yy / p / P Cut / yank / paste below / paste above",
     "  cw / C / cc / r Change word / to end / whole line / replace",
     "  u / Ctrl-r      Global Undo / Redo across panes & commits",
@@ -450,6 +448,9 @@ impl Terminal {
                         Mode::MultiInsert { cursors, .. } => {
                             cursors.iter().find_map(|&(r, c)| (r == line_idx).then_some(c))
                         }
+                        Mode::Multicursor { cursors, .. } => cursors
+                            .iter()
+                            .find_map(|&(r, c, _)| (r == line_idx).then_some(c)),
                         _ => None,
                     }
                 } else {
@@ -574,7 +575,7 @@ impl Terminal {
         ))
     }
 
-    /// Unified character-by-character renderer for buffer lines across Normal, Visual, VisualBlock, MultiInsert, Flash, and inactive panes.
+    /// Unified character-by-character renderer for buffer lines across Normal, Visual, Multicursor, MultiInsert, Flash, and inactive panes.
     #[allow(clippy::too_many_arguments)]
     fn draw_line_text(
         &mut self,
@@ -601,7 +602,10 @@ impl Terminal {
         };
         let show_block_cursor = is_active
             && is_cursor_row
-            && matches!(mode, Mode::Normal | Mode::Visual { .. } | Mode::VisualBlock { .. });
+            && matches!(
+                mode,
+                Mode::Normal | Mode::Visual { .. } | Mode::Multicursor { .. }
+            );
 
         let mut printed_cols = 0usize;
 
@@ -768,7 +772,7 @@ impl Terminal {
         let (mode_bg, mode_fg) = match mode {
             Mode::Normal => (Color::Cyan, Color::Black),
             Mode::Insert | Mode::MultiInsert { .. } => (Color::Green, Color::Black),
-            Mode::Visual { .. } | Mode::VisualBlock { .. } => (Color::Yellow, Color::Black),
+            Mode::Visual { .. } | Mode::Multicursor { .. } => (Color::Yellow, Color::Black),
             Mode::Command { .. } => (Color::Magenta, Color::Black),
             Mode::Search { .. } => (Color::Blue, Color::White),
             Mode::Flash { .. } => (Color::Magenta, Color::White),
@@ -1339,21 +1343,13 @@ fn compute_visual_selection(
             let full_line = (*line_wise || *start_row != buf.cursor_row) && sel.is_some();
             (sel, full_line)
         }
-        Mode::VisualBlock {
-            start_row,
-            start_col,
-            target_col,
-            dollar_end,
-        } => {
-            let sel = visual_block_range_for_row(
-                *start_row,
-                *start_col,
-                buf.cursor_row,
-                *target_col,
-                *dollar_end,
-                line_idx,
-                line_len,
-            );
+        Mode::Multicursor { cursors, .. } => {
+            let sel = cursors.iter().find_map(|&(r, col, sel_anchor)| {
+                (r == line_idx)
+                    .then_some(sel_anchor)
+                    .flatten()
+                    .map(|anchor| per_cursor_selection_range(anchor, col, line_len))
+            });
             (sel, false)
         }
         _ => (None, false),
@@ -1479,6 +1475,26 @@ mod tests {
         };
         assert_eq!(
             compute_visual_selection(&mode, &buf, 0, 1, true, true),
+            (None, false)
+        );
+
+        let mc_mode = Mode::Multicursor {
+            anchor_row: 0,
+            cursors: vec![(0, 2, Some(0)), (1, 3, Some(1)), (2, 2, None)],
+            primary_idx: 1,
+            dollar_end: false,
+            target_col: 3,
+        };
+        assert_eq!(
+            compute_visual_selection(&mc_mode, &buf, 0, 1, true, true),
+            (None, false)
+        );
+        assert_eq!(
+            compute_visual_selection(&mc_mode, &buf, 1, 8, true, false),
+            (Some(1..4), false)
+        );
+        assert_eq!(
+            compute_visual_selection(&mc_mode, &buf, 2, 8, true, false),
             (None, false)
         );
     }

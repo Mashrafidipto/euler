@@ -26,12 +26,20 @@ pub enum Mode {
         line_wise: bool,
     },
 
-    /// Visual Block Mode (`Ctrl-v`): rectangular selection across rows and columns.
-    VisualBlock {
-        start_row: usize,
-        start_col: usize,
-        target_col: usize,
+    /// Multicursor Mode (`Ctrl-v`): simultaneous independent cursors across lines,
+    /// with optional per-cursor selection toggled via `v`.
+    Multicursor {
+        /// Anchor row where `Ctrl-v` started (for extending/shrinking the row span vertically).
+        anchor_row: usize,
+        /// Per-line cursors `(row, col, sel_anchor)` sorted by `row`.
+        /// `sel_anchor` is `Some(anchor_col)` when per-cursor visual selection (`v`) is active.
+        cursors: Vec<(usize, usize, Option<usize>)>,
+        /// Index of the primary cursor in `cursors` (synced with `buf.cursor_row`/`cursor_col`).
+        primary_idx: usize,
+        /// Whether `$` sticky end-of-line tracking is active when adding new rows vertically.
         dollar_end: bool,
+        /// Preferred column for vertical span expansion to lines not yet in `cursors`.
+        target_col: usize,
     },
 
     /// Multi-Cursor Insert Mode: simultaneous live editing across multiple `(row, col)` cursors.
@@ -78,7 +86,7 @@ impl Mode {
             Mode::Visual {
                 line_wise: false, ..
             } => "VISUAL",
-            Mode::VisualBlock { .. } => "VISUAL BLOCK",
+            Mode::Multicursor { .. } => "MULTICURSOR",
             Mode::MultiInsert { .. } => "MULTI INSERT",
             Mode::Command { .. } => "COMMAND",
             Mode::Search { .. } => "SEARCH",
