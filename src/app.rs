@@ -2336,15 +2336,25 @@ impl App {
         Ok(())
     }
 
-    /// Reload all unmodified columns from disk and refresh the child preview.
+    /// Reload all unmodified columns from disk, prune deleted right-hand clean panes, and refresh child preview.
     fn reload_clean_columns(&mut self) {
         let show_hidden = self.config.show_hidden;
         let natural_sort = self.config.natural_sort;
-        for col in &mut self.columns {
-            if !col.is_dirty() {
-                let _ = col.reload(show_hidden, natural_sort);
+        let mut idx = 0usize;
+        while idx < self.columns.len() {
+            if !self.columns[idx].is_dirty()
+                && self.columns[idx].reload(show_hidden, natural_sort).is_err()
+                && idx > 0
+            {
+                self.columns.remove(idx);
+                continue;
             }
+            idx += 1;
         }
+        if !self.columns.is_empty() {
+            self.active_col = self.active_col.min(self.columns.len() - 1);
+        }
+        self.adjust_viewport_for_active_col();
         self.ensure_child_preview();
     }
 
@@ -2995,13 +3005,7 @@ impl App {
                 self.set_status(format!("Error: failed to run '{}': {}", bin, e));
             }
             _ => {
-                let show_hidden = self.config.show_hidden;
-                let natural_sort = self.config.natural_sort;
-                if !self.active_buffer().is_dirty() {
-                    let _ = self
-                        .active_buffer_mut()
-                        .reload(show_hidden, natural_sort);
-                }
+                self.reload_clean_columns();
             }
         }
 
@@ -5081,6 +5085,51 @@ mod tests {
         app.apply_visual_block_operator(KeyCode::Char('I'), 0, 0, 0, false);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.active_buffer().lines[0].text, ".");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_editor_reload_refreshes_child_preview() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_editor_preview_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let sub_dir = work_dir.join("sub_folder");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("before.txt"), "1").unwrap();
+
+        // Mock editor lives outside work_dir and creates a new file inside sub_folder while editing
+        let editor_script = temp_dir.join("edit_sub.sh");
+        fs::write(
+            &editor_script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n",
+                sub_dir.join("created_in_editor.txt").display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&editor_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&editor_script, perms).unwrap();
+
+        let cfg = Config {
+            default_editor: editor_script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(&work_dir, cfg).unwrap();
+        let mut term = Terminal::headless();
+        assert_eq!(app.columns.len(), 2); // sub_folder preview open at col 1
+
+        // Open `.` in col 0 with `l`; child preview col 1 must refresh cleanly too
+        app.active_buffer_mut().cursor_row = 0;
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(app.columns[1]
+            .lines
+            .iter()
+            .any(|l| l.clean_name() == "created_in_editor.txt"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
