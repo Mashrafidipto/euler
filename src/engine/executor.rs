@@ -222,35 +222,106 @@ fn move_to_trash(target: &Path) -> Result<PathBuf> {
         counter += 1;
     }
 
+    // Capture canonical path BEFORE moving away (canonicalizing parent preserves symlinks/broken links)
+    let original_path = canonicalize_parent_preserving_leaf(target);
+
     // Move to trash/files (with cross-device EXDEV fallback)
     move_path_safe(target, &dest_file)
         .with_context(|| format!("Failed to move {:?} to trash", target))?;
 
-    // Write .trashinfo file
+    // Write XDG spec .trashinfo file
     let info_file = info_dir.join(format!("{}.trashinfo", base_name));
-    let timestamp = std::time::SystemTime::now()
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let info_content = format!(
         "[Trash Info]\nPath={}\nDeletionTimestamp={}\n",
-        target.canonicalize().unwrap_or_else(|_| target.to_path_buf()).display(),
-        timestamp
+        percent_encode_trash_path(&original_path),
+        format_unix_timestamp_iso8601(secs)
     );
     let _ = fs::write(info_file, info_content);
 
     Ok(dest_file)
 }
 
+/// Resolve `target` to its canonical parent + filename so symlinks and pre-move paths are preserved.
+fn canonicalize_parent_preserving_leaf(target: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+        let abs_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = abs_parent.canonicalize() {
+            return canon_parent.join(name);
+        }
+    }
+    target.canonicalize().unwrap_or_else(|_| target.to_path_buf())
+}
+
+/// Percent-encode a filesystem path for XDG `.trashinfo` `Path=` entries.
+fn percent_encode_trash_path(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+
+    let mut out = String::with_capacity(bytes.len());
+    for b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+/// Format Unix epoch seconds into UTC `YYYY-MM-DDThh:mm:ss` per XDG Trash specification.
+fn format_unix_timestamp_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days conversion
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y_base + i64::from(m <= 2);
+
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, m, d, hour, min, sec)
+}
+
+/// Resolve the XDG trash directory from explicit `XDG_DATA_HOME` / `HOME` overrides.
+fn resolve_trash_dir(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("Trash");
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(h).join(".local/share/Trash");
+    }
+    PathBuf::from("/tmp/Trash")
+}
+
 /// Retrieve the XDG trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash).
 fn get_trash_dir() -> Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return Ok(PathBuf::from(xdg).join("Trash"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return Ok(PathBuf::from(home).join(".local/share/Trash"));
-    }
-    Ok(PathBuf::from("/tmp/Trash"))
+    Ok(resolve_trash_dir(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    ))
 }
 
 /// Copy a file, symlink, or directory tree to `to`.
@@ -318,4 +389,36 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xdg_trash_dir_encoding_and_timestamp_format() {
+        // Empty XDG_DATA_HOME must fall back to HOME/.local/share/Trash, never relative "./Trash"
+        assert_eq!(
+            resolve_trash_dir(Some(""), Some("/home/alice")),
+            PathBuf::from("/home/alice/.local/share/Trash")
+        );
+        assert_eq!(
+            resolve_trash_dir(Some("  "), None),
+            PathBuf::from("/tmp/Trash")
+        );
+        assert_eq!(
+            resolve_trash_dir(Some("/custom/data"), Some("/home/alice")),
+            PathBuf::from("/custom/data/Trash")
+        );
+
+        assert_eq!(
+            percent_encode_trash_path(Path::new("/tmp/my folder/a%b.txt")),
+            "/tmp/my%20folder/a%25b.txt"
+        );
+        assert_eq!(format_unix_timestamp_iso8601(0), "1970-01-01T00:00:00");
+        assert_eq!(
+            format_unix_timestamp_iso8601(1_700_000_000),
+            "2023-11-14T22:13:20"
+        );
+    }
 }
