@@ -158,19 +158,19 @@ All horizontal motion and visual range helpers live cleanly in [src/input/motion
 
 When you run `:d` or `:w`:
 
-### Step 1: Per-Column Diff (`compute_diff` in [src/engine/diff.rs](src/engine/diff.rs))
-`App::collect_all_diffs()` calls `compute_diff` on every column where `col.is_dirty()` is `true`:
+### Step 1: Per-Column Diff (`compute_diff_actions` in [src/engine/diff.rs](src/engine/diff.rs))
+`App::collect_all_diffs()` calls `compute_diff_actions` on every dirty column (`col.is_dirty()`):
 1. **Deletions:** Baseline `EntryId`s absent from non-empty live lines (and not referenced by any non-empty `source_path`) emit `FsAction::Delete`.
-2. **Transfers & Creations:** Each non-empty line is classified:
+2. **Transfers & Creations:** Each non-empty line is normalized lexically (`..`/`.`) and classified:
    - `copy_source.is_some()` → `classify_transfer_action(..., is_copy: true)` (`Copy`, `Extract`, `Compress`, or `ArchiveMismatch`).
    - `source_path.is_some()` (cut/pasted line) → if target differs from `source_path`, `classify_transfer_action(..., is_copy: false)` (`Move`, `Rename`, `Extract`, `Compress`, or `ArchiveMismatch`).
    - `entry_id.is_some()` → if `clean_name()` differs from baseline name, `classify_transfer_action(..., is_copy: false)`.
    - Otherwise → `CreateDir` (ends with `/`) or `CreateFile`.
-3. **Collision checks:** Rejects duplicate destinations within the buffer, and rejects writing to any path that already exists on disk (`symlink_metadata().is_ok()`, catching broken symlinks) unless another action in the column vacates that path.
+3. **In-column uniqueness:** Rejects duplicate destinations within the buffer (cross-column disk collision validation happens globally after merging in `finalize_plan_actions`).
 
 ### Step 2: Cross-Column Reconciliation (`collect_all_diffs` + `finalize_plan_actions`)
 1. `collect_all_diffs` removes any `FsAction::Delete` whose path matches a `Move`, `Rename`, or source-removing archive action (`Extract`/`Compress`/`ConvertArchive` with `remove_source: true`) from another column—that's why `dd` in column A + `p` in column B becomes a clean `Move` instead of `Delete + Create`.
-2. `finalize_plan_actions` validates global destination uniqueness, then calls:
+2. `finalize_plan_actions` validates global destination uniqueness and existing-on-disk collisions across *all* columns' vacated paths (normalized lexically), then calls:
    - **`build_transfer_units`:** Detects pure cycles across *both* `Rename` and `Move` edges (e.g. `A <-> B` or `dir_a/x <-> dir_b/x`) and converts each cycle into an atomic sequence staged via a verified-unused `.__euler_swap_tmp__` path.
    - **`topological_order_units`:** Runs Kahn's topological sort so:
      - Non-vacating readers (`Copy`) execute *before* another action moves/deletes their source.
@@ -180,10 +180,11 @@ When you run `:d` or `:w`:
      - `CreateDir` executes *before* nested writes inside it.
 
 ### Step 3: Execution (`execute_plan_with_terminal` in [src/engine/executor.rs](src/engine/executor.rs))
+- **Rollback on partial failure:** If any action fails partway through a batch, `execute_plan_with_terminal` automatically reverts previously completed `UndoAction`s in reverse order (or returns `PartialExecutionError` preserving any un-reverted steps if a revert fails).
 - **Creates:** `fs::create_dir_all` / `fs::File::create`.
 - **Moves / Renames (`move_path_safe`):** Calls `fs::rename`, falling back on `EXDEV` (cross-filesystem error `18`) to symlink-preserving recursive copy (`copy_dir_recursive` using `read_link` + `symlink`) followed by source removal.
 - **Copies (`copy_path_safe`):** Recreates symlinks with `read_link` + `symlink`, copies directories recursively, or copies regular files.
-- **Deletes (`remove_path_with_undo`):** Uses `fs::symlink_metadata` so broken symlinks are handled properly. If `trash_deletes: true`, `move_to_trash` moves items to `$XDG_DATA_HOME/Trash/files` (avoiding name collisions with `.1`, `.2`, ...) and writes a `.trashinfo` file in `Trash/info/`.
+- **Deletes (`remove_path_with_undo`):** Uses `fs::symlink_metadata` so broken symlinks are handled properly. If `trash_deletes: true`, `move_to_trash` moves items to `$XDG_DATA_HOME/Trash/files` (ignoring empty env values, avoiding collisions with `.1`, `.2`, ...) and writes an XDG `.trashinfo` file with a percent-encoded pre-move canonical path and `YYYY-MM-DDThh:mm:ss` timestamp.
 
 ### Step 4: Archives ([src/engine/archive.rs](src/engine/archive.rs))
 - Recognizes `.tar.gz`/`.tgz`, `.tar.xz`/`.txz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.zst`/`.tzst`, `.tar`, `.zip`, `.7z`, `.rar`, `.gz`, `.xz`, `.zst` (longest extension first in `strip_archive_extension`).
