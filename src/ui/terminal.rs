@@ -18,6 +18,27 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
+const MAX_HELP_LINES: usize = 16;
+
+const HELP_LINES: [&str; MAX_HELP_LINES] = [
+    "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
+    "  Ctrl-h / Ctrl-l Switch visible pane without shifting layout",
+    "  j / k / gg / G  Move down / up / first / last",
+    "  w / b / e       Word forward / backward / end of word",
+    "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
+    "  0 / $           Start / end of filename",
+    "  i / a / o / O   Insert mode / new line (trailing / for dir)",
+    "  v / V / Ctrl-v  Visual char / line / block multiline cursor (I/A/c/d/r)",
+    "  dd / yy / p / P Cut / yank / paste below / paste above",
+    "  cw / C / cc / r Change word / to end / whole line / replace",
+    "  u / Ctrl-r      Global Undo / Redo across panes & commits",
+    "  / / n / N       Search visible screen / next / prev match",
+    "  zk              Flash jump across visible screen",
+    "  g. / gx / go    Dotfiles / xdg-open / open with program",
+    "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
+    "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
+];
+
 /// Terminal wrapper managing raw mode, alternate screen, buffered ANSI output, and modal rendering.
 pub struct Terminal {
     stdout: BufWriter<Stdout>,
@@ -109,6 +130,22 @@ impl Terminal {
     /// Get current terminal dimensions (width, height).
     pub fn size(&self) -> (u16, u16) {
         crossterm::terminal::size().unwrap_or((80, 24))
+    }
+
+    /// Maximum valid scroll offset for the diff/confirm modal at the current terminal height.
+    pub fn plan_modal_max_scroll(&self, item_count: usize) -> usize {
+        let (_, height) = self.size();
+        let box_h = (height.saturating_sub(6)).min(24) as usize;
+        let list_h = box_h.saturating_sub(4).max(1);
+        item_count.saturating_sub(list_h)
+    }
+
+    /// Maximum valid scroll offset for the help modal at the current terminal height.
+    pub fn help_modal_max_scroll(&self) -> usize {
+        let (_, height) = self.size();
+        let box_h = 22usize.min(height as usize);
+        let inner_h = box_h.saturating_sub(2).max(1);
+        HELP_LINES.len().saturating_sub(inner_h)
     }
 
     /// Render multi-column view (up to 4 directories in a row like mini.files).
@@ -931,7 +968,13 @@ impl Terminal {
         )?;
 
         let list_h = box_h.saturating_sub(4);
-        let items: Vec<&crate::engine::FsAction> = plan.actions.iter().skip(scroll).take(list_h).collect();
+        let clamped_scroll = scroll.min(plan.len().saturating_sub(list_h.max(1)));
+        let items: Vec<&crate::engine::FsAction> = plan
+            .actions
+            .iter()
+            .skip(clamped_scroll)
+            .take(list_h)
+            .collect();
 
         for (i, action) in items.iter().enumerate() {
             let row = start_y + 1 + i;
@@ -1178,24 +1221,7 @@ impl Terminal {
         let start_y = (height as usize).saturating_sub(box_h) / 2;
 
         let title = safe_truncate(" Euler Keybinding Cheatsheet ", box_w - 2);
-        let lines = [
-            "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
-            "  Ctrl-h / Ctrl-l Switch visible pane without shifting layout",
-            "  j / k / gg / G  Move down / up / first / last",
-            "  w / b / e       Word forward / backward / end of word",
-            "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
-            "  0 / $           Start / end of filename",
-            "  i / a / o / O   Insert mode / new line (trailing / for dir)",
-            "  v / V / Ctrl-v  Visual char / line / block multiline cursor (I/A/c/d/r)",
-            "  dd / yy / p / P Cut / yank / paste below / paste above",
-            "  cw / C / cc / r Change word / to end / whole line / replace",
-            "  u / Ctrl-r      Global Undo / Redo across panes & commits",
-            "  / / n / N       Search visible screen / next / prev match",
-            "  zk              Flash jump across visible screen",
-            "  g. / gx / go    Dotfiles / xdg-open / open with program",
-            "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
-            "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
-        ];
+        let lines = &HELP_LINES;
 
         queue!(
             self.stdout,

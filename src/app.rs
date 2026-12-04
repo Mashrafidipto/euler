@@ -372,7 +372,7 @@ impl App {
             }
             Mode::HelpModal { scroll } => {
                 let s = *scroll;
-                self.handle_help_modal(key, s)?;
+                self.handle_help_modal(key, s, terminal)?;
             }
         }
 
@@ -2068,18 +2068,23 @@ impl App {
         Ok(())
     }
 
-    /// Clamp and advance modal scroll offset by `delta` lines within `self.pending_plan`.
-    fn scroll_plan_modal(&self, scroll: usize, delta: isize) -> usize {
-        let len = self.pending_plan.as_ref().map_or(0, |p| p.len());
-        if len == 0 {
-            return 0;
-        }
-        let max_scroll = len.saturating_sub(1);
+    /// Clamp and advance a scroll offset by `delta` within `[0..=max_scroll]`.
+    fn advance_scroll(scroll: usize, delta: isize, max_scroll: usize) -> usize {
         if delta >= 0 {
             scroll.saturating_add(delta as usize).min(max_scroll)
         } else {
             scroll.saturating_sub(delta.unsigned_abs())
         }
+    }
+
+    /// Clamp and advance modal scroll offset by `delta` lines within `self.pending_plan`.
+    fn scroll_plan_modal(&self, scroll: usize, delta: isize, terminal: &Terminal) -> usize {
+        let len = self.pending_plan.as_ref().map_or(0, |p| p.len());
+        if len == 0 {
+            return 0;
+        }
+        let max_scroll = terminal.plan_modal_max_scroll(len);
+        Self::advance_scroll(scroll, delta, max_scroll)
     }
 
     /// Diff Confirmation Modal event dispatching.
@@ -2108,22 +2113,22 @@ impl App {
             }
             KeyCode::Char('j') => {
                 self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, 1),
+                    scroll: self.scroll_plan_modal(scroll, 1, terminal),
                 };
             }
             KeyCode::Char('k') => {
                 self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, -1),
+                    scroll: self.scroll_plan_modal(scroll, -1, terminal),
                 };
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, 10),
+                    scroll: self.scroll_plan_modal(scroll, 10, terminal),
                 };
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, -10),
+                    scroll: self.scroll_plan_modal(scroll, -10, terminal),
                 };
             }
             _ => {}
@@ -2152,22 +2157,22 @@ impl App {
             }
             KeyCode::Char('j') => {
                 self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, 1),
+                    scroll: self.scroll_plan_modal(scroll, 1, terminal),
                 };
             }
             KeyCode::Char('k') => {
                 self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, -1),
+                    scroll: self.scroll_plan_modal(scroll, -1, terminal),
                 };
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, 10),
+                    scroll: self.scroll_plan_modal(scroll, 10, terminal),
                 };
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, -10),
+                    scroll: self.scroll_plan_modal(scroll, -10, terminal),
                 };
             }
             _ => {}
@@ -2176,29 +2181,35 @@ impl App {
     }
 
     /// Help Modal event dispatching.
-    fn handle_help_modal(&mut self, key: KeyEvent, scroll: usize) -> Result<()> {
+    fn handle_help_modal(
+        &mut self,
+        key: KeyEvent,
+        scroll: usize,
+        terminal: &Terminal,
+    ) -> Result<()> {
+        let max_scroll = terminal.help_modal_max_scroll();
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.mode = Mode::Normal;
             }
             KeyCode::Char('j') => {
                 self.mode = Mode::HelpModal {
-                    scroll: (scroll + 1).min(15),
+                    scroll: Self::advance_scroll(scroll, 1, max_scroll),
                 };
             }
             KeyCode::Char('k') => {
                 self.mode = Mode::HelpModal {
-                    scroll: scroll.saturating_sub(1),
+                    scroll: Self::advance_scroll(scroll, -1, max_scroll),
                 };
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::HelpModal {
-                    scroll: (scroll + 5).min(15),
+                    scroll: Self::advance_scroll(scroll, 5, max_scroll),
                 };
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::HelpModal {
-                    scroll: scroll.saturating_sub(5),
+                    scroll: Self::advance_scroll(scroll, -5, max_scroll),
                 };
             }
             _ => {}
@@ -4540,11 +4551,11 @@ mod tests {
         assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
         assert_eq!(app.pending_plan.as_ref().map(|p| p.len()), Some(2));
 
-        // Scroll down/up inside DiffModal
+        // Both pending actions already fit on screen, so scroll stays clamped at 0
         app.handle_diff_modal(KeyEvent::from(KeyCode::Char('j')), 0, &mut term)
             .unwrap();
-        assert_eq!(app.mode, Mode::DiffModal { scroll: 1 });
-        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('k')), 1, &mut term)
+        assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
+        app.handle_diff_modal(KeyEvent::from(KeyCode::Char('k')), 0, &mut term)
             .unwrap();
         assert_eq!(app.mode, Mode::DiffModal { scroll: 0 });
 
@@ -5130,6 +5141,33 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.clean_name() == "created_in_editor.txt"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_modal_scroll_clamps_to_viewport_height() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_modal_scroll_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let term = Terminal::headless();
+        let actions: Vec<FsAction> = (0..30)
+            .map(|i| FsAction::CreateFile {
+                path: temp_dir.join(format!("f_{}.txt", i)),
+            })
+            .collect();
+        app.pending_plan = Some(FsPlan { actions });
+
+        let max_scroll = term.plan_modal_max_scroll(30);
+        assert!(max_scroll < 29);
+        assert_eq!(app.scroll_plan_modal(0, 100, &term), max_scroll);
+        assert_eq!(
+            app.scroll_plan_modal(max_scroll, -1, &term),
+            max_scroll.saturating_sub(1)
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
