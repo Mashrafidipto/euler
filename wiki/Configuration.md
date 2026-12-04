@@ -21,7 +21,7 @@ confirm_diff: true
 # Move deleted items to XDG Trash (true) or unlink permanently (false)
 trash_deletes: true
 
-# Use natural version ordering for filenames (e.g. "2.txt" before "10.txt")
+# Put files before folders, using natural version ordering within each group (e.g. "2.txt" before "10.txt")
 natural_sort: true
 
 # Terminal editor command for `l` on files.

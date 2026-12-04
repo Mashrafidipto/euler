@@ -4642,17 +4642,13 @@ mod tests {
         fs::write(sub_dir.join("other.txt"), "").unwrap();
 
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
-        // Enter child preview on alpha_dir (row 1, below ".") -> 2 visible columns
+        // Files sort before folders: row 1 is "beta_root.txt", row 2 is "alpha_dir"
+        app.move_cursor_row(2);
         assert_eq!(app.columns.len(), 2);
-        assert_eq!(app.active_col, 0);
-        assert_eq!(app.active_buffer().cursor_row, 1);
-
-        // Forward search for "beta" jumps to col 0 row 2 ("beta_root.txt")
-        app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 0);
         assert_eq!(app.active_buffer().cursor_row, 2);
 
-        // Calling next ('n') advances across into visible col 1 row 1 ("beta_child.txt")
+        // Forward search for "beta" from row 2 advances to visible col 1 row 1 ("beta_child.txt")
         app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 1);
         assert_eq!(app.active_buffer().cursor_row, 1);
@@ -4661,14 +4657,19 @@ mod tests {
             "beta_child.txt"
         );
 
-        // Calling next ('n') again wraps back to col 0 row 2
+        // Calling next ('n') wraps around to col 0 row 1 ("beta_root.txt")
         app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 0);
-        assert_eq!(app.active_buffer().cursor_row, 2);
+        assert_eq!(app.active_buffer().cursor_row, 1);
 
-        // Calling prev ('N') wraps backward into col 1 row 1
-        app.jump_to_match("beta", false);
+        // Calling next ('n') advances again into col 1 row 1 ("beta_child.txt")
+        app.jump_to_match("beta", true);
         assert_eq!(app.active_col, 1);
+        assert_eq!(app.active_buffer().cursor_row, 1);
+
+        // Calling prev ('N') wraps backward into col 0 row 1 ("beta_root.txt")
+        app.jump_to_match("beta", false);
+        assert_eq!(app.active_col, 0);
         assert_eq!(app.active_buffer().cursor_row, 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -4686,6 +4687,8 @@ mod tests {
         fs::write(dir_a.join("alp_child.txt"), "").unwrap();
 
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        // Open child preview for "al_dir" (which sorts at row 2 after file "al_root.txt")
+        app.move_cursor_row(2);
         assert_eq!(app.columns.len(), 2);
 
         // Build matches for "al": occurs in col 0 ("al_dir/", "al_root.txt") and col 1 ("al_child.txt", "alp_child.txt")
@@ -4981,29 +4984,31 @@ mod tests {
             std::env::temp_dir().join(format!("euler_cursor_sort_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
+        fs::create_dir_all(temp_dir.join("zebra_dir")).unwrap();
         fs::write(temp_dir.join("beta.txt"), "b").unwrap();
         fs::write(temp_dir.join("zeta.txt"), "z").unwrap();
 
         let mut app = App::new(&temp_dir, Config::default()).unwrap();
         let mut term = Terminal::headless();
 
-        // Create "alpha_dir/" at the bottom of the buffer (index 3)
-        app.active_buffer_mut().cursor_row = 2; // zeta.txt
+        // Create "alpha_dir/" at the bottom of the buffer (index 4)
+        app.active_buffer_mut().cursor_row = 3; // zebra_dir
         app.active_buffer_mut().insert_line_below();
         for ch in "alpha_dir/".chars() {
             app.active_buffer_mut().insert_char(ch);
         }
         app.active_buffer_mut().clamp_cursor_normal();
-        assert_eq!(app.active_buffer().cursor_row, 3);
+        assert_eq!(app.active_buffer().cursor_row, 4);
 
-        // Save with :w -> "alpha_dir" sorts to index 1 (below "."), and cursor must follow it!
+        // Save with :w -> "alpha_dir" sorts after files ("beta.txt", "zeta.txt") and before "zebra_dir" (index 3),
+        // and cursor must follow it!
         app.execute_colon_command("w", &mut term).unwrap();
         assert!(temp_dir.join("alpha_dir").is_dir());
         assert_eq!(
             app.active_buffer().current_line().unwrap().clean_name(),
             "alpha_dir"
         );
-        assert_eq!(app.active_buffer().cursor_row, 1);
+        assert_eq!(app.active_buffer().cursor_row, 3);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -5031,6 +5036,8 @@ mod tests {
         let mut term = Terminal::headless();
         assert!(app.active_buffer().lines[0].is_current_dir);
         assert_eq!(app.active_buffer().cursor_row, 1);
+        // Move to row 2 ("child_sub") so col 1 preview is open.
+        app.move_cursor_row(2);
         assert_eq!(app.columns.len(), 2); // preview open for child_sub
         assert!(app.columns[1].lines[0].is_current_dir);
 

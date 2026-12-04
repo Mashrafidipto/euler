@@ -31,7 +31,8 @@ pub struct DirectoryBuffer {
 }
 
 impl DirectoryBuffer {
-    /// Load directory contents from disk into a fresh DirectoryBuffer.
+    /// Load directory contents from disk into a fresh `DirectoryBuffer`,
+    /// keeping `.` pinned at row `0` and sorting files before folders.
     pub fn load(path: &Path, show_hidden: bool, natural_sort: bool) -> Result<Self> {
         let abs_path = path
             .canonicalize()
@@ -61,24 +62,23 @@ impl DirectoryBuffer {
             symlink_target: None,
         }));
 
-        let mut entries: Vec<_> = fs::read_dir(&abs_path)
+        struct LoadedEntry {
+            is_folder: bool,
+            file_name: String,
+            raw_name: std::ffi::OsString,
+            path: PathBuf,
+            meta: ItemMeta,
+        }
+
+        let entries: Vec<_> = fs::read_dir(&abs_path)
             .with_context(|| format!("Failed to read directory: {:?}", abs_path))?
             .flatten()
             .collect();
 
-        // Sort entries
-        if natural_sort {
-            entries.sort_by(|a, b| {
-                let name_a = a.file_name().to_string_lossy().to_string();
-                let name_b = b.file_name().to_string_lossy().to_string();
-                natord::compare(&name_a, &name_b)
-            });
-        } else {
-            entries.sort_by_key(|e| e.file_name());
-        }
-
+        let mut loaded = Vec::with_capacity(entries.len());
         for entry in entries {
-            let file_name = entry.file_name().to_string_lossy().to_string();
+            let raw_name = entry.file_name();
+            let file_name = raw_name.to_string_lossy().to_string();
 
             // Filter hidden files if not enabled
             if !show_hidden && file_name.starts_with('.') {
@@ -107,6 +107,8 @@ impl DirectoryBuffer {
                 FileType::File
             };
 
+            let is_folder = file_type == FileType::Directory
+                || metadata.as_ref().is_some_and(|m| m.is_dir());
             let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let modified = metadata.and_then(|m| m.modified().ok());
             let symlink_target = if file_type == FileType::Symlink {
@@ -133,11 +135,37 @@ impl DirectoryBuffer {
                 symlink_target,
             };
 
+            loaded.push(LoadedEntry {
+                is_folder,
+                file_name,
+                raw_name,
+                path,
+                meta,
+            });
+        }
+
+        // Put files before folders, keeping natural or byte ordering within each group
+        loaded.sort_by(|a, b| {
+            a.is_folder.cmp(&b.is_folder).then_with(|| {
+                if natural_sort {
+                    natord::compare(&a.file_name, &b.file_name)
+                } else {
+                    a.raw_name.cmp(&b.raw_name)
+                }
+            })
+        });
+
+        for item in loaded {
             let entry_id = EntryId(next_id);
             next_id += 1;
 
-            baseline.insert(entry_id, (file_name.clone(), meta.clone()));
-            lines.push(BufferLine::from_disk(entry_id, file_name, path, meta));
+            baseline.insert(entry_id, (item.file_name.clone(), item.meta.clone()));
+            lines.push(BufferLine::from_disk(
+                entry_id,
+                item.file_name,
+                item.path,
+                item.meta,
+            ));
         }
 
         let initial_row = if lines.len() > 1 { 1 } else { 0 };
@@ -434,5 +462,82 @@ impl DirectoryBuffer {
             line.text = chars[..col].iter().collect();
         }
         self.clamp_cursor_normal();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_sorts_files_before_folders() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_sort_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("a_dir")).unwrap();
+        fs::create_dir_all(temp_dir.join("dir2")).unwrap();
+        fs::create_dir_all(temp_dir.join("dir10")).unwrap();
+        fs::write(temp_dir.join("2.txt"), "").unwrap();
+        fs::write(temp_dir.join("10.txt"), "").unwrap();
+        fs::write(temp_dir.join("z_file.txt"), "").unwrap();
+        fs::write(temp_dir.join(".hidden_file"), "").unwrap();
+        fs::create_dir_all(temp_dir.join(".hidden_dir")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp_dir.join("2.txt"), temp_dir.join("link_to_file"))
+                .unwrap();
+            std::os::unix::fs::symlink(temp_dir.join("a_dir"), temp_dir.join("00_link_to_dir"))
+                .unwrap();
+        }
+
+        // Natural sort enabled, hidden files visible
+        let buf = DirectoryBuffer::load(&temp_dir, true, true).unwrap();
+        let names: Vec<&str> = buf.lines.iter().map(|l| l.clean_name()).collect();
+        #[cfg(unix)]
+        assert_eq!(
+            names,
+            vec![
+                ".",
+                ".hidden_file",
+                "2.txt",
+                "10.txt",
+                "link_to_file",
+                "z_file.txt",
+                ".hidden_dir",
+                "00_link_to_dir",
+                "a_dir",
+                "dir2",
+                "dir10",
+            ]
+        );
+        #[cfg(not(unix))]
+        assert_eq!(
+            names,
+            vec![
+                ".",
+                ".hidden_file",
+                "2.txt",
+                "10.txt",
+                "z_file.txt",
+                ".hidden_dir",
+                "a_dir",
+                "dir2",
+                "dir10",
+            ]
+        );
+
+        // Byte sort with hidden entries filtered out still puts all files before all folders
+        let no_nat = DirectoryBuffer::load(&temp_dir, false, false).unwrap();
+        let no_nat_names: Vec<&str> = no_nat.lines.iter().map(|l| l.clean_name()).collect();
+        let first_dir_idx = no_nat_names.iter().position(|&n| n == "00_link_to_dir" || n == "a_dir").unwrap();
+        assert_eq!(no_nat_names[0], ".");
+        assert!(no_nat_names[1..first_dir_idx].contains(&"10.txt"));
+        assert!(no_nat_names[1..first_dir_idx].contains(&"2.txt"));
+        assert!(no_nat_names[1..first_dir_idx].contains(&"z_file.txt"));
+        assert!(no_nat_names[first_dir_idx..].contains(&"dir10"));
+        assert!(no_nat_names[first_dir_idx..].contains(&"dir2"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
