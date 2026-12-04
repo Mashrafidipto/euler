@@ -271,6 +271,83 @@ impl DirectoryBuffer {
 
     // --- In-Buffer Editing Methods ---
 
+    /// Insert `c` at character column `col` on `row` (ignoring synthetic `.`), returning updated col.
+    pub fn insert_char_at(&mut self, row: usize, col: usize, c: char) -> usize {
+        if row >= self.lines.len() || self.lines[row].is_current_dir {
+            return col;
+        }
+        let line = &mut self.lines[row];
+        let mut chars: Vec<char> = line.text.chars().collect();
+        let idx = col.min(chars.len());
+        chars.insert(idx, c);
+        line.text = chars.into_iter().collect();
+        idx + 1
+    }
+
+    /// Delete the character immediately before `col` on `row` (ignoring `.`), returning updated col.
+    pub fn delete_char_before_at(&mut self, row: usize, col: usize) -> usize {
+        if col == 0 || row >= self.lines.len() || self.lines[row].is_current_dir {
+            return col;
+        }
+        let line = &mut self.lines[row];
+        let mut chars: Vec<char> = line.text.chars().collect();
+        let idx = col.min(chars.len());
+        if idx > 0 {
+            chars.remove(idx - 1);
+            line.text = chars.into_iter().collect();
+            idx - 1
+        } else {
+            0
+        }
+    }
+
+    /// Delete the character under `col` on `row` (ignoring `.`).
+    pub fn delete_char_under_at(&mut self, row: usize, col: usize) -> usize {
+        if row >= self.lines.len() || self.lines[row].is_current_dir {
+            return col;
+        }
+        let line = &mut self.lines[row];
+        let mut chars: Vec<char> = line.text.chars().collect();
+        if col < chars.len() {
+            chars.remove(col);
+            line.text = chars.into_iter().collect();
+        }
+        col.min(line.text.chars().count())
+    }
+
+    /// Delete the previous whitespace-delimited word before `col` on `row` (ignoring `.`).
+    pub fn delete_word_before_at(&mut self, row: usize, col: usize) -> usize {
+        if col == 0 || row >= self.lines.len() || self.lines[row].is_current_dir {
+            return col;
+        }
+        let line = &mut self.lines[row];
+        let chars: Vec<char> = line.text.chars().collect();
+        let c = col.min(chars.len());
+        let mut idx = c;
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        let mut new_chars = chars[..idx].to_vec();
+        new_chars.extend_from_slice(&chars[c..]);
+        line.text = new_chars.into_iter().collect();
+        idx
+    }
+
+    /// Clear from column `0` to `col` on `row` (ignoring `.`), returning `0` when cleared.
+    pub fn clear_to_start_at(&mut self, row: usize, col: usize) -> usize {
+        if col == 0 || row >= self.lines.len() || self.lines[row].is_current_dir {
+            return col;
+        }
+        let line = &mut self.lines[row];
+        let chars: Vec<char> = line.text.chars().collect();
+        let c = col.min(chars.len());
+        line.text = chars[c..].iter().collect();
+        0
+    }
+
     /// Insert a character at the cursor position in the current line.
     pub fn insert_char(&mut self, c: char) {
         if self.lines.is_empty() {
@@ -279,102 +356,27 @@ impl DirectoryBuffer {
             self.cursor_col = 0;
         }
         self.clamp_cursor();
-        if self.lines[self.cursor_row].is_current_dir {
-            return;
-        }
-
-        let col = self.cursor_col;
-        let line = &mut self.lines[self.cursor_row];
-        let mut chars: Vec<char> = line.text.chars().collect();
-        let idx = col.min(chars.len());
-        chars.insert(idx, c);
-        line.text = chars.into_iter().collect();
-        self.cursor_col = idx + 1;
+        self.cursor_col = self.insert_char_at(self.cursor_row, self.cursor_col, c);
     }
 
     /// Delete character before cursor (Backspace).
     pub fn delete_char_before(&mut self) {
-        if self.cursor_col == 0
-            || self.lines.is_empty()
-            || self.cursor_row >= self.lines.len()
-            || self.lines[self.cursor_row].is_current_dir
-        {
-            return;
-        }
-
-        let line = &mut self.lines[self.cursor_row];
-        let mut chars: Vec<char> = line.text.chars().collect();
-        let col = self.cursor_col.min(chars.len());
-        if col > 0 {
-            chars.remove(col - 1);
-            line.text = chars.into_iter().collect();
-            self.cursor_col = col - 1;
-        }
+        self.cursor_col = self.delete_char_before_at(self.cursor_row, self.cursor_col);
     }
 
     /// Delete character under cursor (Delete key or 'x' in Normal mode).
     pub fn delete_char_under(&mut self) {
-        if self.lines.is_empty()
-            || self.cursor_row >= self.lines.len()
-            || self.lines[self.cursor_row].is_current_dir
-        {
-            return;
-        }
-
-        let col = self.cursor_col;
-        let line = &mut self.lines[self.cursor_row];
-        let mut chars: Vec<char> = line.text.chars().collect();
-        if col < chars.len() {
-            chars.remove(col);
-            line.text = chars.into_iter().collect();
-        }
+        let _ = self.delete_char_under_at(self.cursor_row, self.cursor_col);
     }
 
     /// Delete previous word in current line (Ctrl-w in Insert mode).
     pub fn delete_word_before(&mut self) {
-        if self.cursor_col == 0
-            || self.lines.is_empty()
-            || self.cursor_row >= self.lines.len()
-            || self.lines[self.cursor_row].is_current_dir
-        {
-            return;
-        }
-
-        let line = &mut self.lines[self.cursor_row];
-        let chars: Vec<char> = line.text.chars().collect();
-        let col = self.cursor_col.min(chars.len());
-
-        let mut idx = col;
-        // Skip trailing spaces
-        while idx > 0 && chars[idx - 1].is_whitespace() {
-            idx -= 1;
-        }
-        // Delete back to start of word
-        while idx > 0 && !chars[idx - 1].is_whitespace() {
-            idx -= 1;
-        }
-
-        let mut new_chars = chars[..idx].to_vec();
-        new_chars.extend_from_slice(&chars[col..]);
-        line.text = new_chars.into_iter().collect();
-        self.cursor_col = idx;
+        self.cursor_col = self.delete_word_before_at(self.cursor_row, self.cursor_col);
     }
 
     /// Clear from line start to cursor (Ctrl-u in Insert mode).
     pub fn clear_to_start(&mut self) {
-        if self.cursor_col == 0
-            || self.lines.is_empty()
-            || self.cursor_row >= self.lines.len()
-            || self.lines[self.cursor_row].is_current_dir
-        {
-            return;
-        }
-
-        let line = &mut self.lines[self.cursor_row];
-        let chars: Vec<char> = line.text.chars().collect();
-        let col = self.cursor_col.min(chars.len());
-        line.text = chars[col..].iter().collect();
-        self.cursor_col = 0;
+        self.cursor_col = self.clear_to_start_at(self.cursor_row, self.cursor_col);
     }
 
     /// Insert empty line below current line (Vim 'o' or Enter in insert mode).

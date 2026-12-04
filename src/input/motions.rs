@@ -184,6 +184,48 @@ pub fn visual_char_range_for_row(
     }
 }
 
+/// Compute the rectangular character range (`start..end`) for `row` in Visual Block (`Ctrl-v`) mode.
+/// Returns `None` if `row` lies outside the selection bounds.
+pub fn visual_block_range_for_row(
+    start_row: usize,
+    start_col: usize,
+    cursor_row: usize,
+    target_col: usize,
+    dollar_end: bool,
+    row: usize,
+    line_len: usize,
+) -> Option<std::ops::Range<usize>> {
+    let (low_row, high_row) = if start_row <= cursor_row {
+        (start_row, cursor_row)
+    } else {
+        (cursor_row, start_row)
+    };
+
+    if row < low_row || row > high_row {
+        return None;
+    }
+    if line_len == 0 {
+        return Some(0..0);
+    }
+
+    let (min_col, max_col) = if start_col <= target_col {
+        (start_col, target_col)
+    } else {
+        (target_col, start_col)
+    };
+
+    if min_col >= line_len {
+        return Some(line_len..line_len);
+    }
+
+    let end = if dollar_end {
+        line_len
+    } else {
+        (max_col + 1).min(line_len)
+    };
+    Some(min_col..end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +304,38 @@ mod tests {
         assert_eq!(
             visual_char_range_for_row(0, 4, 2, 1, false, 2, 6),
             Some(0..6)
+        );
+    }
+
+    #[test]
+    fn test_visual_block_range_for_row_anchors_short_lines_and_dollar() {
+        // Normal rectangular block (reverse anchor -> cursor)
+        assert_eq!(
+            visual_block_range_for_row(3, 5, 1, 2, false, 0, 10),
+            None
+        );
+        assert_eq!(
+            visual_block_range_for_row(3, 5, 1, 2, false, 2, 10),
+            Some(2..6)
+        );
+        // Line shorter than max_col clamps right edge to line_len
+        assert_eq!(
+            visual_block_range_for_row(3, 5, 1, 2, false, 2, 4),
+            Some(2..4)
+        );
+        // Line shorter than min_col yields empty range at end
+        assert_eq!(
+            visual_block_range_for_row(3, 5, 1, 2, false, 2, 1),
+            Some(1..1)
+        );
+        // Dollar mode extends to end of every long-enough line
+        assert_eq!(
+            visual_block_range_for_row(1, 3, 3, 5, true, 2, 12),
+            Some(3..12)
+        );
+        assert_eq!(
+            visual_block_range_for_row(1, 3, 3, 5, true, 2, 0),
+            Some(0..0)
         );
     }
 }
