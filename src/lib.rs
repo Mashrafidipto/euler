@@ -32,7 +32,7 @@ Keybindings (Normal Mode):
     f/F/t/T<c>, ;/,     Find / till character on line and repeat
     /, n, N             Search across visible columns (next / prev)
     zk                  Flash jump mode across visible columns
-    v, V                Char-wise Visual mode / Visual Line mode
+    v, V, Ctrl-v        Visual mode / Visual Line / Visual Block (multiline cursor: I/A/c/d/r)
     i, a                Insert before / after cursor
     o, O                Insert line below / above (trailing / creates dir)
     dd                  Delete line (marks for deletion/trash)

@@ -1213,7 +1213,7 @@ impl Terminal {
             "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
             "  0 / $           Start / end of filename",
             "  i / a / o / O   Insert mode / new line (trailing / for dir)",
-            "  v / V           Visual mode (char-wise) / Visual Line mode",
+            "  v / V / Ctrl-v  Visual char / line / block multiline cursor (I/A/c/d/r)",
             "  dd / yy / p / P Cut / yank / paste below / paste above",
             "  cw / C / cc / r Change word / to end / whole line / replace",
             "  u / Ctrl-r      Global Undo / Redo across panes & commits",
