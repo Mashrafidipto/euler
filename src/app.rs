@@ -1849,9 +1849,26 @@ impl App {
         start..end
     }
 
-    /// Collect all case-insensitive substring positions `(col_idx, row_idx, char_col)` across visible columns.
-    fn find_visible_matches(&self, query: &str) -> Vec<(usize, usize, usize)> {
-        let query_lower: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
+    /// Fold a string with full Unicode case folding paired with original character indices.
+    fn fold_unicode_with_offsets(text: &str) -> Vec<(usize, char)> {
+        let mut folded = Vec::new();
+        for (orig_idx, ch) in text.chars().enumerate() {
+            for uc in ch.to_uppercase() {
+                for lc in uc.to_lowercase() {
+                    folded.push((orig_idx, lc));
+                }
+            }
+        }
+        folded
+    }
+
+    /// Collect all case-insensitive substring spans `(col_idx, row_idx, char_col, char_len)` across visible columns,
+    /// supporting multi-character Unicode case-folding (e.g. `ß` / `SS`, `İ` / `i\u{0307}`).
+    fn find_visible_matches(&self, query: &str) -> Vec<(usize, usize, usize, usize)> {
+        let query_lower: Vec<char> = Self::fold_unicode_with_offsets(query)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
         if query_lower.is_empty() {
             return Vec::new();
         }
@@ -1862,21 +1879,29 @@ impl App {
                 if line.is_current_dir {
                     continue;
                 }
-                let chars: Vec<char> = line.text.chars().collect();
-                if chars.len() < query_lower.len() {
+                let folded = Self::fold_unicode_with_offsets(&line.text);
+                let qlen = query_lower.len();
+                if folded.len() < qlen {
                     continue;
                 }
-                let mut c = 0;
-                while c + query_lower.len() <= chars.len() {
-                    let matched = chars[c..c + query_lower.len()]
-                        .iter()
-                        .zip(&query_lower)
-                        .all(|(a, b)| a.to_lowercase().next() == Some(*b));
+                let mut i = 0;
+                while i + qlen <= folded.len() {
+                    let at_char_boundary = i == 0 || folded[i].0 != folded[i - 1].0;
+                    let matched = at_char_boundary
+                        && folded[i..i + qlen]
+                            .iter()
+                            .zip(&query_lower)
+                            .all(|((_, a), b)| a == b);
                     if matched {
-                        results.push((col_idx, row_idx, c));
-                        c += query_lower.len();
+                        let start = folded[i].0;
+                        let end = folded[i + qlen - 1].0 + 1;
+                        results.push((col_idx, row_idx, start, end - start));
+                        i += qlen;
+                        while i < folded.len() && folded[i].0 < end {
+                            i += 1;
+                        }
                     } else {
-                        c += 1;
+                        i += 1;
                     }
                 }
             }
@@ -1887,15 +1912,14 @@ impl App {
     /// Build `FlashMatch` targets with jump labels that do not collide with any match's next character.
     fn build_flash_matches(&self, query: &str) -> Vec<FlashMatch> {
         const FLASH_LABELS: &str = "asdfjkl;ghqwertyuiopzxcvbnmASDFJKLGHQWERTYUIOPZXCVBNM";
-        let match_len = query.chars().count();
-        if match_len == 0 {
+        if query.is_empty() {
             return Vec::new();
         }
 
         let raw_matches = self.find_visible_matches(query);
         let mut forbidden: HashSet<char> = HashSet::new();
 
-        for &(col_idx, row_idx, char_col) in &raw_matches {
+        for &(col_idx, row_idx, char_col, match_len) in &raw_matches {
             if let Some(next_ch) = self.columns[col_idx].lines[row_idx]
                 .text
                 .chars()
@@ -1913,7 +1937,7 @@ impl App {
         let mut label_iter = FLASH_LABELS.chars().filter(|c| !forbidden.contains(c));
         raw_matches
             .into_iter()
-            .map(|(col_idx, row_idx, char_col)| FlashMatch {
+            .map(|(col_idx, row_idx, char_col, match_len)| FlashMatch {
                 col_idx,
                 row_idx,
                 char_col,
@@ -1946,7 +1970,7 @@ impl App {
 
         // Deduplicate to at most one entry per `(col_idx, row_idx)` keeping first char offset
         let mut line_matches: Vec<(usize, usize, usize)> = Vec::new();
-        for (c, r, ch) in raw {
+        for (c, r, ch, _) in raw {
             if line_matches
                 .last()
                 .is_none_or(|&(lc, lr, _)| (lc, lr) != (c, r))
@@ -5168,6 +5192,35 @@ mod tests {
             app.scroll_plan_modal(max_scroll, -1, &term),
             max_scroll.saturating_sub(1)
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_unicode_case_folding_search_matches_expansion() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_unicode_search_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("Straße.txt"), "").unwrap();
+        fs::write(temp_dir.join("WEISS.txt"), "").unwrap();
+        fs::write(temp_dir.join("İzmir.txt"), "").unwrap();
+
+        let app = App::new(&temp_dir, Config::default()).unwrap();
+        let ss_matches = app.find_visible_matches("ss");
+        assert_eq!(ss_matches.len(), 2);
+        // WEISS sorts before Straße (ASCII 'W' < UTF-8 'S'+'t'? No, 'S'<'W': row 1 = Straße.txt, row 2 = WEISS.txt)
+        assert_eq!(ss_matches[0], (0, 1, 4, 1));
+        assert_eq!(ss_matches[1], (0, 2, 3, 2));
+
+        let eszett_matches = app.find_visible_matches("ß");
+        assert_eq!(eszett_matches.len(), 2);
+        let flash = app.build_flash_matches("ß");
+        assert_eq!(flash[0].char_col, 4);
+        assert_eq!(flash[0].match_len, 1);
+
+        let izmir_matches = app.find_visible_matches("i\u{0307}z");
+        assert_eq!(izmir_matches, vec![(0, 3, 0, 2)]);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
