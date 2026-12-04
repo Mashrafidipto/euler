@@ -146,15 +146,16 @@ impl Terminal {
         self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
 
         // 2. Draw Multi-Column Panes (Up to 4 directories side-by-side)
-        let (active_col_x, active_prefix_cols, active_h_scroll) = self.draw_columns(
-            columns,
-            active_col,
-            view_offset,
-            mode,
-            width,
-            content_start_row,
-            content_height,
-        )?;
+        let (active_col_x, active_prefix_cols, active_h_scroll, active_max_text_cols) =
+            self.draw_columns(
+                columns,
+                active_col,
+                view_offset,
+                mode,
+                width,
+                content_start_row,
+                content_height,
+            )?;
 
         // 3. Draw Status Bar
         self.draw_status_bar(&columns[active_col], active_col, columns.len(), mode, width, status_row)?;
@@ -222,7 +223,11 @@ impl Terminal {
                             .sum::<usize>()
                     })
                     .unwrap_or(0);
+                let max_col_x = active_col_x as usize
+                    + active_prefix_cols
+                    + active_max_text_cols.saturating_sub(1);
                 let cursor_x = (active_col_x as usize + active_prefix_cols + visible_chars)
+                    .min(max_col_x)
                     .min(width.saturating_sub(1) as usize) as u16;
                 let cursor_y =
                     content_start_row + 1 + (active.cursor_row.saturating_sub(active.scroll_offset)) as u16;
@@ -296,7 +301,7 @@ impl Terminal {
     }
 
     /// Render directory panes side-by-side in columns (up to 4 columns in a row).
-    /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll)`.
+    /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll, active_max_text_cols)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_columns(
         &mut self,
@@ -307,7 +312,7 @@ impl Terminal {
         width: u16,
         start_row: u16,
         content_height: usize,
-    ) -> Result<(u16, usize, usize)> {
+    ) -> Result<(u16, usize, usize, usize)> {
         let max_visible_cols = 4.min(columns.len());
         let max_start = columns.len().saturating_sub(max_visible_cols);
         let visible_start = view_offset.min(max_start);
@@ -320,6 +325,7 @@ impl Terminal {
         let mut active_screen_x = 0;
         let mut active_prefix_cols = 7;
         let mut active_h_scroll = 0;
+        let mut active_max_text_cols = 0;
 
         for (v_idx, col_idx) in (visible_start..visible_end).enumerate() {
             let col_x = v_idx as u16 * (base_col_width + 1);
@@ -506,19 +512,15 @@ impl Terminal {
 
                 let prefix_cols = line_num_cols + str_display_width(icon);
                 let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
-                let h_scroll = if is_active
-                    && is_cursor_row
-                    && max_text_cols > 0
-                    && buf.cursor_col >= max_text_cols
-                {
-                    let offset = buf.cursor_col + 1 - max_text_cols;
+                let is_insert_mode = matches!(mode, Mode::Insert | Mode::MultiInsert { .. });
+                let h_scroll = if is_active && is_cursor_row {
+                    let offset =
+                        compute_h_scroll(&chars, buf.cursor_col, max_text_cols, is_insert_mode);
                     active_prefix_cols = prefix_cols;
                     active_h_scroll = offset;
+                    active_max_text_cols = max_text_cols;
                     offset
                 } else {
-                    if is_active && is_cursor_row {
-                        active_prefix_cols = prefix_cols;
-                    }
                     0
                 };
                 let flash_on_line: Vec<&FlashMatch> = match mode {
@@ -561,7 +563,12 @@ impl Terminal {
             }
         }
 
-        Ok((active_screen_x, active_prefix_cols, active_h_scroll))
+        Ok((
+            active_screen_x,
+            active_prefix_cols,
+            active_h_scroll,
+            active_max_text_cols,
+        ))
     }
 
     /// Unified character-by-character renderer for buffer lines across Normal, Visual, VisualBlock, MultiInsert, Flash, and inactive panes.
@@ -1274,6 +1281,41 @@ impl Drop for Terminal {
     }
 }
 
+/// Compute the display-width-aware horizontal scroll character offset so the cursor stays within `max_text_cols`.
+fn compute_h_scroll(
+    chars: &[char],
+    cursor_col: usize,
+    max_text_cols: usize,
+    insert_mode: bool,
+) -> usize {
+    if max_text_cols == 0 || chars.is_empty() {
+        return 0;
+    }
+
+    let c_end = cursor_col.min(chars.len());
+    let cursor_cell_w = if cursor_col < chars.len() {
+        char_display_width(sanitize_display_char(chars[cursor_col])).max(1)
+    } else if insert_mode {
+        1
+    } else {
+        0
+    };
+
+    let prefix_w: usize = chars[..c_end]
+        .iter()
+        .map(|&c| char_display_width(sanitize_display_char(c)))
+        .sum();
+    let mut start = 0usize;
+    let mut skipped_w = 0usize;
+
+    while start < c_end && prefix_w.saturating_sub(skipped_w) + cursor_cell_w > max_text_cols {
+        skipped_w += char_display_width(sanitize_display_char(chars[start]));
+        start += 1;
+    }
+
+    start
+}
+
 /// Replace control characters (tabs, newlines, raw escapes) with a safe space for rendering.
 fn sanitize_display_char(c: char) -> char {
     if c.is_control() { ' ' } else { c }
@@ -1354,5 +1396,26 @@ mod tests {
         let header = " 📁 /home/user/projects";
         let trunc = safe_truncate(header, 12);
         assert!(str_display_width(trunc) <= 12);
+    }
+
+    #[test]
+    fn test_wide_char_h_scroll_keeps_cursor_inside_column() {
+        // 6 wide emojis occupy 12 display columns while len == 6 < max_text_cols == 8
+        let chars: Vec<char> = "🦀🦀🦀🦀🦀🦀".chars().collect();
+        let h_scroll = compute_h_scroll(&chars, 5, 8, false);
+        assert!(h_scroll > 0);
+        let before_w: usize = chars[h_scroll..5]
+            .iter()
+            .map(|&c| char_display_width(c))
+            .sum();
+        assert!(before_w + 2 <= 8);
+
+        // Insert mode at end-of-line (cursor_col == 6, trailing cursor cell width 1)
+        let ins_scroll = compute_h_scroll(&chars, 6, 8, true);
+        let ins_before_w: usize = chars[ins_scroll..6]
+            .iter()
+            .map(|&c| char_display_width(c))
+            .sum();
+        assert!(ins_before_w < 8);
     }
 }
