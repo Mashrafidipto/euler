@@ -1,6 +1,6 @@
 # Euler Wiki
 
-Welcome to the documentation wiki for **Euler** (`v0.13.0`), a **Linux-only**, modal, buffer-centric terminal file manager written in Rust.
+Welcome to the documentation wiki for **Euler** (`v0.13.1`), a **Linux-only**, modal, buffer-centric terminal file manager written in Rust.
 
 > **Platform Support:** Euler targets **Linux only** (relies on `xdg-open`, the XDG Trash specification at `$XDG_DATA_HOME/Trash` / `~/.local/share/Trash`, and Unix permissions/symlink handling).
 
