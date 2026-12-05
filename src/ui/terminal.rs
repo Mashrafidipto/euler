@@ -16,11 +16,12 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
-const MAX_HELP_LINES: usize = 18;
+const MAX_HELP_LINES: usize = 19;
 
 const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
     "  Ctrl-h / Ctrl-l Switch visible pane (crosses :e split groups)",
+    "  Ctrl-q          Close active :e split group without quitting",
     "  j / k / gg / G  Move down / up / first / last",
     "  w / b / e       Word forward / backward / end of word",
     "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
@@ -35,7 +36,7 @@ const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  gf / gd / gs    Find files / folders / all (:find [query])",
     "  g. / gx / go    Dotfiles / xdg-open / open with program",
     "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
-    "  :e [dir]        Open folder in split workspace group (up to 4)",
+    "  :e [dir]        Open folder in split group (up to 4) | :close / :bd",
     "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
 ];
 
@@ -275,14 +276,16 @@ impl Terminal {
                 }
             }
             Mode::ConfirmCloseGroupModal {
-                first_dir,
+                groups,
                 target_dir,
-                dirty_panes,
+                selected,
+                active_idx,
             } => {
                 self.draw_confirm_close_group_modal(
-                    first_dir,
+                    groups,
                     target_dir,
-                    *dirty_panes,
+                    *selected,
+                    *active_idx,
                     width,
                     height,
                 )?;
@@ -1489,18 +1492,55 @@ impl Terminal {
         Ok(())
     }
 
-    /// Draw confirmation modal when opening a 5th `:e` split requires closing the 1st group.
+    /// Draw group-picker modal when opening a 5th `:e` split lets user choose any open folder group to close.
+    #[allow(clippy::too_many_arguments)]
     fn draw_confirm_close_group_modal(
         &mut self,
-        first_dir: &str,
+        groups: &[(String, usize)],
         target_dir: &std::path::Path,
-        dirty_panes: usize,
+        selected: usize,
+        active_idx: usize,
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let box_w = (width.saturating_sub(8)).min(78) as usize;
-        let box_h = 8usize.min(height as usize);
-        if box_w < 24 || box_h < 7 {
+        let mut body: Vec<(Color, String, bool)> = Vec::with_capacity(groups.len() + 3);
+        body.push((
+            Color::Cyan,
+            format!(" Opening: {}", target_dir.display()),
+            false,
+        ));
+        body.push((
+            Color::DarkGrey,
+            " Choose which open folder group to close & replace:".to_string(),
+            false,
+        ));
+        for (idx, (dir, dirty)) in groups.iter().enumerate() {
+            let is_sel = idx == selected;
+            let marker = if is_sel { ">" } else { " " };
+            let active_tag = if idx == active_idx { " (active)" } else { "" };
+            let dirty_tag = if *dirty > 0 {
+                format!(" [{} unsaved!]", dirty)
+            } else {
+                String::new()
+            };
+            let fg = if *dirty > 0 {
+                if is_sel { Color::Red } else { Color::Yellow }
+            } else if is_sel {
+                Color::Cyan
+            } else {
+                Color::White
+            };
+            body.push((
+                fg,
+                format!("{} [{}] {}{}{}", marker, idx + 1, dir, active_tag, dirty_tag),
+                is_sel,
+            ));
+        }
+        body.push((Color::White, String::new(), false));
+
+        let box_w = (width.saturating_sub(8)).min(84) as usize;
+        let box_h = (body.len() + 4).min(height as usize);
+        if box_w < 28 || box_h < 8 {
             return Ok(());
         }
 
@@ -1508,7 +1548,7 @@ impl Terminal {
         let start_y = (height as usize).saturating_sub(box_h) / 2;
         let inner_w = box_w - 2;
 
-        let title = safe_truncate(" 4 Folder Splits Already Open (:e) ", inner_w);
+        let title = safe_truncate(" 4 Splits Open (:e) — Choose Group to Close ", inner_w);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, start_y as u16),
@@ -1519,31 +1559,7 @@ impl Terminal {
             Print("┐")
         )?;
 
-        let prompt_line = format!(" Close 1st group: {}", first_dir);
-        let open_line = format!(" And open:        {}", target_dir.display());
-        let warn_line = if dirty_panes > 0 {
-            (
-                Color::Red,
-                format!(
-                    " Warning: 1st group has {} unsaved pane(s) that will be discarded!",
-                    dirty_panes
-                ),
-            )
-        } else {
-            (
-                Color::DarkGrey,
-                " The 1st opened group has no unsaved edits.".to_string(),
-            )
-        };
-
-        let body = [
-            (Color::White, prompt_line),
-            (Color::Cyan, open_line),
-            warn_line,
-            (Color::White, String::new()),
-        ];
-
-        for (i, (fg, text)) in body.iter().enumerate() {
+        for (i, (fg, text, is_sel)) in body.iter().enumerate() {
             if i >= box_h - 4 {
                 break;
             }
@@ -1553,8 +1569,26 @@ impl Terminal {
                 SetBackgroundColor(Color::Black),
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
-                SetForegroundColor(*fg),
-                Print(safe_pad_truncate(text, inner_w)),
+            )?;
+            if *is_sel {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(self.theme.cursor_line_bg),
+                    SetForegroundColor(*fg),
+                    SetAttribute(Attribute::Bold),
+                    Print(safe_pad_truncate(text, inner_w)),
+                    SetAttribute(Attribute::Reset),
+                    SetBackgroundColor(Color::Black)
+                )?;
+            } else {
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(*fg),
+                    Print(safe_pad_truncate(text, inner_w))
+                )?;
+            }
+            queue!(
+                self.stdout,
                 SetForegroundColor(self.theme.border_color),
                 Print("│")
             )?;
@@ -1569,7 +1603,10 @@ impl Terminal {
             Print("┤")
         )?;
 
-        let footer = safe_truncate(" [y / Enter] Close 1st & Open    [n / Esc] Cancel ", inner_w);
+        let footer = safe_truncate(
+            " [1-4] Pick & close   [j/k] Select   [Enter/y] Confirm   [n/Esc] Cancel ",
+            inner_w,
+        );
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),

@@ -45,6 +45,7 @@ euler --help
 | `h` / `l` | Parent column / enter directory or open file in `$EDITOR` |
 | `<Enter>` | Enter directory or open file with `xdg-open` |
 | `Ctrl-h` / `Ctrl-l` | Switch focus across visible panes (and `:e` split groups) without shifting layout |
+| `Ctrl-q` | Close active `:e` split group without quitting Euler |
 | `j` / `k` | Move cursor down / up |
 | `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
 | `/` / `n` / `N` / `Esc` | Live active-pane filter (glob `*.md` or name part), step matches, clear filter |
@@ -54,7 +55,8 @@ euler --help
 | `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise Visual, or Multicursor |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
-| `:e [dir]` / `:d` / `:w` / `:q` | Open folder in split group / preview diff / save / quit |
+| `:e [dir]` / `:close` / `:bd` | Open folder in split group / close active split (`:close!` / `:bd!` force) |
+| `:d` / `:w` / `:q` | Preview pending diff / save changes / quit Euler |
 | `:!<cmd>` / `:sh` | Run shell command in active dir / interactive `$SHELL` |
 
 ## Configuration

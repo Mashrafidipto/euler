@@ -573,11 +573,15 @@ impl App {
                 self.handle_confirm_modal(key, s, terminal)?;
             }
             Mode::ConfirmCloseGroupModal {
+                groups,
                 target_dir,
-                ..
+                selected,
+                active_idx,
             } => {
+                let grps = groups.clone();
                 let target = target_dir.clone();
-                self.handle_confirm_close_group_modal(key, &target)?;
+                let (sel, act) = (*selected, *active_idx);
+                self.handle_confirm_close_group_modal(key, grps, &target, sel, act)?;
             }
             Mode::DiffModal { scroll } => {
                 let s = *scroll;
@@ -626,6 +630,10 @@ impl App {
                 }
                 KeyCode::Char('l') => {
                     self.move_visible_pane_focus(true);
+                }
+                // Ctrl-q: close active ':e' split group without quitting Euler
+                KeyCode::Char('q') => {
+                    self.close_group_at(self.active_group, false);
                 }
                 // Scrolling: Ctrl-d / Ctrl-u
                 KeyCode::Char('d') => {
@@ -2188,6 +2196,32 @@ impl App {
             return Ok(());
         }
 
+        if let Some(res) = Self::parse_close_group_cmd(trimmed) {
+            match res {
+                Ok((target_num, force)) => {
+                    let target_idx = match target_num {
+                        Some(n) if n >= 1 && n <= self.group_slots.len() => n - 1,
+                        Some(n) => {
+                            self.set_status(format!(
+                                "Error: invalid group number {} (open: 1..={})",
+                                n,
+                                self.group_slots.len()
+                            ));
+                            self.mode = Mode::Normal;
+                            return Ok(());
+                        }
+                        None => self.active_group,
+                    };
+                    self.close_group_at(target_idx, force);
+                }
+                Err(msg) => {
+                    self.set_status(msg);
+                    self.mode = Mode::Normal;
+                }
+            }
+            return Ok(());
+        }
+
         if trimmed == "find" {
             self.open_find_modal(FindFilter::All, String::new());
             return Ok(());
@@ -2855,15 +2889,95 @@ impl App {
         Self::advance_scroll(scroll, delta, max_scroll)
     }
 
-    /// Confirm closing the first opened `:e` folder group before opening a 5th split.
+    /// Parse `:close[!] [num]`, `:clo[!] [num]`, or `:bd[!] [num]` split-close commands.
+    fn parse_close_group_cmd(trimmed: &str) -> Option<std::result::Result<(Option<usize>, bool), String>> {
+        for (cmd, force) in [
+            ("close!", true),
+            ("close", false),
+            ("clo!", true),
+            ("clo", false),
+            ("bd!", true),
+            ("bd", false),
+        ] {
+            if trimmed == cmd {
+                return Some(Ok((None, force)));
+            }
+            if let Some(rest) = trimmed.strip_prefix(cmd)
+                && rest.starts_with(char::is_whitespace)
+            {
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    return Some(Ok((None, force)));
+                }
+                return match arg.parse::<usize>() {
+                    Ok(n) => Some(Ok((Some(n), force))),
+                    Err(_) => Some(Err(format!(
+                        "Error: usage :{} [group_number]",
+                        cmd
+                    ))),
+                };
+            }
+        }
+        None
+    }
+
+    /// Select which open `:e` folder group (`1..=4`) to close before opening a 5th split.
     fn handle_confirm_close_group_modal(
         &mut self,
         key: KeyEvent,
+        groups: Vec<(String, usize)>,
         target_dir: &Path,
+        selected: usize,
+        active_idx: usize,
     ) -> Result<()> {
+        if groups.is_empty() {
+            self.mode = Mode::Normal;
+            return Ok(());
+        }
+        let len = groups.len();
+        let ctrl_n = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('n');
+        let ctrl_p = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('p');
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if matches!(key.code, KeyCode::Down) || ctrl_n || (!has_ctrl_alt && key.code == KeyCode::Char('j')) {
+            self.mode = Mode::ConfirmCloseGroupModal {
+                groups,
+                target_dir: target_dir.to_path_buf(),
+                selected: (selected + 1) % len,
+                active_idx,
+            };
+            return Ok(());
+        }
+        if matches!(key.code, KeyCode::Up) || ctrl_p || (!has_ctrl_alt && key.code == KeyCode::Char('k')) {
+            let prev = if selected == 0 { len - 1 } else { selected - 1 };
+            self.mode = Mode::ConfirmCloseGroupModal {
+                groups,
+                target_dir: target_dir.to_path_buf(),
+                selected: prev,
+                active_idx,
+            };
+            return Ok(());
+        }
+
+        if has_ctrl_alt {
+            return Ok(());
+        }
+
         match key.code {
+            KeyCode::Char(c @ '1'..='4') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < len {
+                    self.close_group_and_open(idx, target_dir)?;
+                }
+            }
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.close_first_group_and_open(target_dir)?;
+                self.close_group_and_open(selected.min(len - 1), target_dir)?;
             }
             KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
                 self.mode = Mode::Normal;
@@ -2944,7 +3058,7 @@ impl App {
     }
 
     /// Handle `:e [folder]` / `:edit [folder]`: divide panes `[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`,
-    /// prompting to close the first opened group when a 5th split is requested.
+    /// prompting to choose any of the 4 open groups to close when a 5th split is requested.
     fn handle_edit_folder_command(&mut self, arg: Option<&str>) -> Result<()> {
         let Some(target_dir) = self.resolve_edit_folder_target(arg) else {
             self.mode = Mode::Normal;
@@ -2955,16 +3069,22 @@ impl App {
             self.open_folder_in_new_group(&target_dir)?;
             self.mode = Mode::Normal;
         } else {
-            let g0_cols = self.group_columns(0);
-            let dirty_panes = g0_cols.iter().filter(|c| c.is_dirty()).count();
-            let first_dir = g0_cols
-                .first()
-                .map(|c| c.current_dir.display().to_string())
-                .unwrap_or_else(|| "group 1".to_string());
+            let groups: Vec<(String, usize)> = (0..self.group_slots.len())
+                .map(|g_idx| {
+                    let cols = self.group_columns(g_idx);
+                    let dirty = cols.iter().filter(|c| c.is_dirty()).count();
+                    let dir = cols
+                        .first()
+                        .map(|c| c.current_dir.display().to_string())
+                        .unwrap_or_else(|| format!("group {}", g_idx + 1));
+                    (dir, dirty)
+                })
+                .collect();
             self.mode = Mode::ConfirmCloseGroupModal {
-                first_dir,
+                groups,
                 target_dir,
-                dirty_panes,
+                selected: 0,
+                active_idx: self.active_group,
             };
         }
         Ok(())
@@ -3006,24 +3126,10 @@ impl App {
         Ok(())
     }
 
-    /// Close group `0` (dropping its dirty panes unless shared by remaining groups) and open `dir`.
-    fn close_first_group_and_open(&mut self, dir: &Path) -> Result<()> {
-        // Validate/load the target directory before mutating open groups so a load failure
-        // (e.g., folder deleted or unreadable after confirmation opened) preserves group 0 intact.
-        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let preloaded = if self.stashed_buffers.contains_key(&canon) {
-            None
-        } else {
-            Some(DirectoryBuffer::load(
-                &canon,
-                self.config.show_hidden,
-                self.config.natural_sort,
-            )?)
-        };
-
+    /// Park active group, remove `remove_idx`, and purge unshared stashed buffers from it.
+    fn remove_group_slot(&mut self, remove_idx: usize) {
         self.stash_active_group();
-
-        let closed = self.group_slots.remove(0);
+        let closed = self.group_slots.remove(remove_idx);
         let remaining_dirs: HashSet<PathBuf> = self
             .group_slots
             .iter()
@@ -3037,6 +3143,76 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Close workspace group `target_idx` without quitting Euler (`Ctrl-q`, `:close[!]`, `:bd[!]`).
+    fn close_group_at(&mut self, target_idx: usize, force: bool) {
+        self.mode = Mode::Normal;
+        if self.group_slots.len() <= 1 {
+            self.set_status("Only one workspace group is open; use :q to quit Euler");
+            return;
+        }
+        if target_idx >= self.group_slots.len() {
+            return;
+        }
+        let dirty_panes = self
+            .group_columns(target_idx)
+            .iter()
+            .filter(|c| c.is_dirty())
+            .count();
+        if dirty_panes > 0 && !force {
+            self.set_status(format!(
+                "Group {} has {} unsaved pane(s)! Use :w to save or :close! / :bd! to force close.",
+                target_idx + 1,
+                dirty_panes
+            ));
+            return;
+        }
+
+        let prev_active = self.active_group;
+        self.remove_group_slot(target_idx);
+        let next_active = if prev_active == target_idx {
+            target_idx.min(self.group_slots.len() - 1)
+        } else if target_idx < prev_active {
+            prev_active - 1
+        } else {
+            prev_active
+        };
+
+        if let Some(next_group) = self.group_slots[next_active].take() {
+            self.columns = next_group.columns;
+            self.active_col = next_group
+                .active_col
+                .min(self.columns.len().saturating_sub(1));
+            self.view_offset = next_group.view_offset;
+        }
+        self.active_group = next_active;
+        self.active_filter = None;
+        self.rebalance_all_group_viewports();
+        self.set_status(format!(
+            "Closed group {} ({}/{} remaining)",
+            target_idx + 1,
+            self.active_group + 1,
+            self.group_slots.len()
+        ));
+    }
+
+    /// Close group `remove_idx` (dropping its dirty panes unless shared) and open `dir`.
+    fn close_group_and_open(&mut self, remove_idx: usize, dir: &Path) -> Result<()> {
+        // Validate/load the target directory before mutating open groups so a load failure
+        // (e.g., folder deleted or unreadable after confirmation opened) preserves all groups intact.
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let preloaded = if self.stashed_buffers.contains_key(&canon) {
+            None
+        } else {
+            Some(DirectoryBuffer::load(
+                &canon,
+                self.config.show_hidden,
+                self.config.natural_sort,
+            )?)
+        };
+
+        self.remove_group_slot(remove_idx);
 
         let new_buf = match preloaded {
             Some(b) => b,
@@ -3046,7 +3222,8 @@ impl App {
         self.push_focused_group(new_buf);
         self.mode = Mode::Normal;
         self.set_status(format!(
-            "Closed 1st group and opened '{}'",
+            "Closed group {} and opened '{}'",
+            remove_idx + 1,
             dir.display()
         ));
         Ok(())
@@ -7306,31 +7483,44 @@ mod tests {
         app.active_buffer_mut().lines[item_pos_1].text = "item_g1_renamed.txt".to_string();
         assert_eq!(app.dirty_dir_count(), 2);
 
-        // Opening 5th folder triggers ConfirmCloseGroupModal reporting group 0's dirty pane count
+        // Opening 5th folder triggers ConfirmCloseGroupModal offering every opened folder (1..=4)
         let g5_cmd = format!("e {}", g5.display());
         app.execute_colon_command(&g5_cmd, &mut term).unwrap();
         match &app.mode {
             Mode::ConfirmCloseGroupModal {
-                first_dir,
-                dirty_panes,
+                groups,
+                selected,
+                active_idx,
                 ..
             } => {
-                assert!(first_dir.contains("g1_root"));
-                assert_eq!(*dirty_panes, 1);
+                assert_eq!(groups.len(), 4);
+                assert!(groups[0].0.contains("g1_root"));
+                assert_eq!(groups[0].1, 1);
+                assert_eq!(groups[1].1, 1);
+                assert_eq!(groups[2].1, 0);
+                assert_eq!(groups[3].1, 0);
+                assert_eq!(*selected, 0);
+                assert_eq!(*active_idx, 1);
             }
             other => panic!("Expected ConfirmCloseGroupModal, got {:?}", other),
         }
 
-        // Pressing 'n' aborts leaving all 4 groups intact
+        // Pressing 'j' moves selection to group 2, 'n' aborts leaving all 4 groups intact
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmCloseGroupModal { selected: 1, .. }
+        ));
         app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.group_slots.len(), 4);
         assert_eq!(app.dirty_dir_count(), 2);
 
-        // Trigger again and confirm with 'y': closes 1st group (root) & opens g5 as 4th group
+        // Trigger again and press '3' to close the 3rd group (bbb_cursor_dir) and keep groups 1, 2, 4 + g5!
         app.execute_colon_command(&g5_cmd, &mut term).unwrap();
-        app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term)
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')), &mut term)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.group_slots.len(), 4);
@@ -7339,10 +7529,62 @@ mod tests {
             app.active_buffer().current_dir,
             g5.canonicalize().unwrap_or_else(|_| g5.clone())
         );
-        // Group 0 (g1_root) was closed so only group g2's dirty pane remains
-        assert_eq!(app.dirty_dir_count(), 1);
+        assert!(app.group_columns(0)[0].current_dir.ends_with("g1_root"));
+        // Groups g1_root and g2 both retained their dirty panes (2 total)
+        assert_eq!(app.dirty_dir_count(), 2);
         app.execute_colon_command("d", &mut term).unwrap();
         assert!(matches!(app.mode, Mode::DiffModal { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // Ctrl-q / :close / :bd close individual split groups without quitting Euler
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(!app.should_quit);
+        assert_eq!(app.group_slots.len(), 3);
+        // Remaining 3 groups have budgets [2, 1, 1]
+        assert_eq!(
+            (
+                group_pane_budget(0, 3),
+                group_pane_budget(1, 3),
+                group_pane_budget(2, 3)
+            ),
+            (2, 1, 1)
+        );
+
+        // Closing dirty active group (group 2 = g2, index 1) via :close or Ctrl-q warns instead of discarding
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 1);
+        app.execute_colon_command("close", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 3);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("unsaved pane(s)")));
+
+        // Force close via :bd! drops dirty group 1 and shrinks to [2, 2]
+        app.execute_colon_command("bd!", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 2);
+        assert_eq!(app.dirty_dir_count(), 1);
+        assert_eq!((group_pane_budget(0, 2), group_pane_budget(1, 2)), (2, 2));
+
+        // Close active clean group (g4, now index 1) via :clo -> down to 1 group [4]
+        app.execute_colon_command("clo", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 1);
+        assert_eq!(group_pane_budget(0, 1), 4);
+
+        // Closing the final remaining group via Ctrl-q / :close! does NOT quit Euler
+        app.execute_colon_command("close!", &mut term).unwrap();
+        assert!(!app.should_quit);
+        assert_eq!(app.group_slots.len(), 1);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("use :q to quit Euler")));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

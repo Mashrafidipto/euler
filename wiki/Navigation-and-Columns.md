@@ -9,6 +9,7 @@
 - When navigating deeper beyond a group's visible pane budget, `view_offset` slides right so the leftmost directory hides and the new child appears on the right, keeping the active cursor near the right/middle slots of its group window.
 - Moving back left (`h`) slides `view_offset` left once you hit the left boundary of the group's visible window.
 - **`Ctrl-h` / `Ctrl-l`** move focus across all currently visible screen panes (and across `:e` group boundaries) **without** altering viewports or closing columns.
+- **`Ctrl-q` / `:close[!] [n]` / `:clo[!] [n]` / `:bd[!] [n]`** close one `:e` split group without quitting Euler (warning if that group has unsaved panes unless `!` is passed, and keeping `:q` dedicated to quitting Euler).
 
 ### Child Preview & Dirty Pane Stashing (`ensure_child_preview` / `stashed_buffers`)
 - Every pane includes a read-only `.` entry (`is_current_dir`) pinned at row `0`, followed by files (and file/broken symlinks) sorted before folders (and directory symlinks); when a directory has entries, the cursor starts on row `1` (the first real item). Moving onto `.` leaves already-open right-hand columns visible (it never opens `.` recursively into a child preview).

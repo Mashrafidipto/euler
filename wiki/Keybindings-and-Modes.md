@@ -19,6 +19,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `l` | Enter child directory (or dir symlink), or open file / `.` (current directory) in `default_editor` (falls back to `xdg-open`) |
 | `<Enter>` | Enter child directory (or dir symlink), or open file / `.` (current directory) with `opener` (`xdg-open`) |
 | `Ctrl-h` / `Ctrl-l` | Switch focus between visible panes (including across `:e` split groups) without shifting `view_offset` |
+| `Ctrl-q` | Close the active `:e` split group without quitting Euler (warns on unsaved edits) |
 | `j` / `k` | Move cursor down / up (updates child directory preview) |
 | `w` / `e` / `b` | Jump word forward / to end of word / backward within filename |
 | `0` / `$` | Jump to start / end of filename |
@@ -106,7 +107,8 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 
 | Command | Action |
 | :--- | :--- |
-| `:e [dir]` / `:edit [dir]` | Open `[dir]` (or folder under cursor) in a split workspace group (`[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`, prompting via `ConfirmCloseGroupModal` on a 5th split) |
+| `:e [dir]` / `:edit [dir]` | Open `[dir]` (or folder under cursor) in a split workspace group (`[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`, picking any open group to replace via `ConfirmCloseGroupModal` on a 5th split) |
+| `:close[!] [n]` / `:clo[!] [n]` / `:bd[!] [n]` | Close the active (or `1..=4` numbered) `:e` split group without quitting Euler; warns if dirty unless `!` is appended, and refuses on the last remaining group |
 | `:d` / `:diff` | Preview all pending filesystem changes across dirty columns without writing to disk |
 | `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` if deletions exist and `confirm_diff: true` |
 | `:w!` | Force commit all changes across all dirty columns without confirmation |
@@ -133,6 +135,6 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
   - `<Enter>` jumps Euler's columns directly to the item (preserving stashed dirty panes); `Ctrl-o` jumps and immediately opens (`$EDITOR` / enter directory); `Esc` closes.
 - **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
-- **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e` when 4 workspace groups are already open (reporting any dirty pane count in group 1); `y` / `<Enter>` closes the 1st group and opens the requested folder, while `n` / `q` / `Esc` aborts.
+- **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e` when 4 workspace groups are already open, listing all 4 open groups (`1..=4`) and their unsaved pane counts; press `1`-`4` directly or `j` / `k` (`Ctrl-n` / `Ctrl-p`) + `<Enter>` / `y` to close the chosen group and open the new folder, or `n` / `q` / `Esc` to abort.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** Scroll with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `Esc`, `q`, or `<Enter>` to close the modal.
