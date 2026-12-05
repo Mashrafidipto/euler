@@ -1,4 +1,4 @@
-//! Vim/Neovim horizontal line motions (`w`, `b`, `e`, `cw`, `f`/`F`/`t`/`T`, `;`/`,`).
+//! Vim/Neovim horizontal line motions (`w`, `b`, `e`, `cw`, `f`/`F`/`t`/`T`).
 
 /// Character class used by Vim word motions (`w`, `e`, `b`, `cw`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

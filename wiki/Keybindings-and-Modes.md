@@ -24,7 +24,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `w` / `e` / `b` | Jump word forward / to end of word / backward within filename |
 | `0` / `$` | Jump to start / end of filename |
 | `f<c>` / `F<c>` / `t<c>` / `T<c>` | Jump forward / backward onto or till `<c>` on the active line |
-| `;` / `,` | Repeat last `f`/`F`/`t`/`T` search in same / opposite direction |
+| `n` / `N` | Repeat the most recent `f`/`F`/`t`/`T` char-find (or `/` filter match) in same / opposite direction |
 | `gg` / `G` | Jump to first / last entry in buffer |
 | `Ctrl-d` / `Ctrl-u` | Move cursor down / up 10 lines |
 
@@ -79,7 +79,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | Key | Action |
 | :--- | :--- |
 | `h` / `l` | Move selection end left / right (in char-wise `v` mode; never opens files) |
-| `w` / `e` / `b` / `0` / `$` / `f`/`F`/`t`/`T`/`;`/`,` | Extend selection using inline motions |
+| `w` / `e` / `b` / `0` / `$` / `f`/`F`/`t`/`T`/`n`/`N` | Extend selection using inline motions |
 | `j` / `k` / `gg` / `G` / `Ctrl-d` / `Ctrl-u` | Extend selection vertically across lines (auto-highlights whole lines across multiple rows) |
 | `v` / `V` / `Ctrl-v` | Exit or switch between char-wise, line-wise, and Multicursor modes |
 | `o` | Swap anchor and cursor ends of the selection |
@@ -89,7 +89,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `Esc` | Return to Normal mode |
 
 ### Multicursor Mode (`Ctrl-v`) & Live Multiline Cursor (`MultiInsert`)
-- **Cursors (`Ctrl-v`):** Places an independent cursor on each non-`.` line in the vertical span (`j`/`k`/`gg`/`G`/`Ctrl-d`/`Ctrl-u`). Horizontal motions (`w`, `e`, `b`, `0`, `$`, `h`, `l`, `f`/`F`/`t`/`T`, `;`/`,`) move every cursor independently on its own filename without creating a selection rectangle. Press `v` inside Multicursor to toggle per-cursor visual selection (`o` swaps ends).
+- **Cursors (`Ctrl-v`):** Places an independent cursor on each non-`.` line in the vertical span (`j`/`k`/`gg`/`G`/`Ctrl-d`/`Ctrl-u`). Horizontal motions (`w`, `e`, `b`, `0`, `$`, `h`, `l`, `f`/`F`/`t`/`T`, `n`/`N`) move every cursor independently on its own filename without creating a selection rectangle. Press `v` inside Multicursor to toggle per-cursor visual selection (`o` swaps ends).
 - **Core Operators:**
   - `i` / `a` — Start live `MultiInsert` before / after each cursor (or before / after each per-cursor `v` selection).
   - `I` / `A` — Start live `MultiInsert` at column `0` / end of each line.
@@ -137,4 +137,4 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
 - **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e` when 4 workspace groups are already open, listing all 4 open groups (`1..=4`) and their unsaved pane counts; press `1`-`4` directly or `j` / `k` (`Ctrl-n` / `Ctrl-p`) + `<Enter>` / `y` to close the chosen group and open the new folder, or `n` / `q` / `Esc` to abort.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
-- **Help Modal (`HelpModal`):** Scroll with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `Esc`, `q`, or `<Enter>` to close the modal.
+- **Help Modal (`HelpModal`):** Scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G` (top / bottom); press `Esc`, `q`, or `<Enter>` to close the modal.

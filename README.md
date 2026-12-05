@@ -47,7 +47,7 @@ euler --help
 | `Ctrl-h` / `Ctrl-l` | Switch focus across visible panes (and `:e` split groups) without shifting layout |
 | `Ctrl-q` | Close active `:e` split group without quitting Euler |
 | `j` / `k` | Move cursor down / up |
-| `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
+| `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`n` / `N` repeat) |
 | `/` / `n` / `N` / `Esc` | Live active-pane filter (glob `*.md` or name part), step matches, clear filter |
 | `zk` | `flash.nvim`-style jump labels across visible columns |
 | `gf` / `gd` / `gs` | Recursive fuzzy find files / folders / all (`:find [query]`) |

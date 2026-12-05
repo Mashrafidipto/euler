@@ -44,6 +44,13 @@ pub struct PaneGroup {
     pub view_offset: usize,
 }
 
+/// Which search mechanism (`f`/`F`/`t`/`T` vs. `/`) was invoked most recently for `n`/`N` repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatTarget {
+    CharFind,
+    Filter,
+}
+
 /// An item stored in the Euler clipboard from a delete (cut) or yank (copy) operation.
 #[derive(Debug, Clone)]
 pub struct ClipboardItem {
@@ -100,6 +107,7 @@ pub struct App {
     pub text_clipboard: Option<String>,
     pub last_char_find: Option<CharFind>,
     pub search_query: Option<String>,
+    pub last_repeat_target: Option<RepeatTarget>,
     pub active_filter: Option<String>,
     pub status_msg: Option<(String, Instant)>,
     pub opener_tx: Sender<String>,
@@ -130,6 +138,7 @@ impl App {
             text_clipboard: None,
             last_char_find: None,
             search_query: None,
+            last_repeat_target: None,
             active_filter: None,
             status_msg: None,
             opener_tx,
@@ -807,7 +816,7 @@ impl App {
                 self.step_vertical_in_view(-1, true);
             }
 
-            // Horizontal Motions: 'w', 'b', 'e', '0', '$', 'f', 'F', 't', 'T', ';', ','
+            // Horizontal Motions: 'w', 'b', 'e', '0', '$', 'f', 'F', 't', 'T'
             code @ (KeyCode::Char('w')
             | KeyCode::Char('b')
             | KeyCode::Char('e')
@@ -816,9 +825,7 @@ impl App {
             | KeyCode::Char('f')
             | KeyCode::Char('F')
             | KeyCode::Char('t')
-            | KeyCode::Char('T')
-            | KeyCode::Char(';')
-            | KeyCode::Char(',')) => {
+            | KeyCode::Char('T')) => {
                 self.apply_horizontal_motion(code);
             }
 
@@ -1030,10 +1037,10 @@ impl App {
                 };
             }
             KeyCode::Char('n') => {
-                self.step_filtered_match(true);
+                self.repeat_last_search_or_find(true);
             }
             KeyCode::Char('N') => {
-                self.step_filtered_match(false);
+                self.repeat_last_search_or_find(false);
             }
 
             _ => {}
@@ -1289,8 +1296,8 @@ impl App {
             | KeyCode::Char('F')
             | KeyCode::Char('t')
             | KeyCode::Char('T')
-            | KeyCode::Char(';')
-            | KeyCode::Char(',')) => {
+            | KeyCode::Char('n')
+            | KeyCode::Char('N')) => {
                 self.apply_horizontal_motion(code);
             }
             op @ (KeyCode::Char('d')
@@ -1396,8 +1403,8 @@ impl App {
             | KeyCode::Char('F')
             | KeyCode::Char('t')
             | KeyCode::Char('T')
-            | KeyCode::Char(';')
-            | KeyCode::Char(','))
+            | KeyCode::Char('n')
+            | KeyCode::Char('N'))
                 if !has_ctrl_alt =>
             {
                 if let Some(motion) = self.read_line_motion(code, true) {
@@ -1637,8 +1644,8 @@ impl App {
         }
     }
 
-    /// Parse a single-line motion key (`w`, `e`, `b`, `0`, `$`, `f`/`F`/`t`/`T`, `;`, `,`,
-    /// and optionally `h`/`l`), recording `f`/`F`/`t`/`T` targets for `;`/`,` repeats.
+    /// Parse a single-line motion key (`w`, `e`, `b`, `0`, `$`, `f`/`F`/`t`/`T`, `n`, `N`,
+    /// and optionally `h`/`l`), recording `f`/`F`/`t`/`T` targets for `n`/`N` repeats.
     fn read_line_motion(&mut self, code: KeyCode, allow_hl: bool) -> Option<LineMotion> {
         match code {
             KeyCode::Char('h') if allow_hl => Some(LineMotion::Left),
@@ -1671,10 +1678,11 @@ impl App {
                     ch: target_ch,
                 };
                 self.last_char_find = Some(find);
+                self.last_repeat_target = Some(RepeatTarget::CharFind);
                 Some(LineMotion::CharFind(find))
             }
-            KeyCode::Char(';') => self.last_char_find.map(LineMotion::CharFind),
-            KeyCode::Char(',') => self.last_char_find.map(|find| {
+            KeyCode::Char('n') => self.last_char_find.map(LineMotion::CharFind),
+            KeyCode::Char('N') => self.last_char_find.map(|find| {
                 LineMotion::CharFind(CharFind {
                     kind: find.kind.reversed(),
                     ch: find.ch,
@@ -2358,6 +2366,7 @@ impl App {
                 } else {
                     self.search_query = Some(pat.clone());
                     self.active_filter = Some(pat);
+                    self.last_repeat_target = Some(RepeatTarget::Filter);
                     self.mode = Mode::Normal;
                     self.sync_cursor_to_filtered_view(on_dot);
                 }
@@ -2686,8 +2695,21 @@ impl App {
         }
     }
 
+    /// Repeat whichever search was used most recently (`f`/`F`/`t`/`T` char-find vs. `/` filter).
+    fn repeat_last_search_or_find(&mut self, forward: bool) {
+        match self.last_repeat_target {
+            Some(RepeatTarget::CharFind) => {
+                self.apply_horizontal_motion(KeyCode::Char(if forward { 'n' } else { 'N' }));
+            }
+            Some(RepeatTarget::Filter) | None => {
+                self.step_filtered_match(forward);
+            }
+        }
+    }
+
     /// Step to next/prev matched entry in the filtered active pane (re-applying `search_query` if cleared).
     fn step_filtered_match(&mut self, forward: bool) {
+        self.last_repeat_target = Some(RepeatTarget::Filter);
         let reapplied = self.active_filter.is_none();
         if reapplied {
             let Some(query) = self.search_query.clone() else {
@@ -3354,6 +3376,12 @@ impl App {
                     scroll: Self::advance_scroll(scroll, -5, max_scroll),
                 };
             }
+            KeyCode::Char('g') => {
+                self.mode = Mode::HelpModal { scroll: 0 };
+            }
+            KeyCode::Char('G') => {
+                self.mode = Mode::HelpModal { scroll: max_scroll };
+            }
             _ => {}
         }
         Ok(())
@@ -3638,9 +3666,16 @@ impl App {
     }
 
     /// Apply a single-line `LineMotion` to the active buffer line and record `CharFind` repeats.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_active_line_motion(&mut self, motion: LineMotion) {
-        if let LineMotion::CharFind(find) = motion {
+        self.apply_active_line_motion_inner(motion, true);
+    }
+
+    /// Apply a single-line `LineMotion`, optionally recording `CharFind` targets without clobbering on repeats.
+    fn apply_active_line_motion_inner(&mut self, motion: LineMotion, record_find: bool) {
+        if record_find && let LineMotion::CharFind(find) = motion {
             self.last_char_find = Some(find);
+            self.last_repeat_target = Some(RepeatTarget::CharFind);
         }
         let col = self.active_buffer().cursor_col;
         if let Some(text) = self.active_buffer().current_line().map(|l| l.text.clone()) {
@@ -3650,10 +3685,11 @@ impl App {
         }
     }
 
-    /// Apply horizontal line motions (`w`, `b`, `e`, `0`, `$`, `f`/`F`/`t`/`T`, `;`/`,`).
+    /// Apply horizontal line motions (`w`, `b`, `e`, `0`, `$`, `f`/`F`/`t`/`T`, `n`/`N`).
     fn apply_horizontal_motion(&mut self, code: KeyCode) {
+        let is_repeat = matches!(code, KeyCode::Char('n' | 'N'));
         if let Some(motion) = self.read_line_motion(code, false) {
-            self.apply_active_line_motion(motion);
+            self.apply_active_line_motion_inner(motion, !is_repeat);
         }
     }
 
@@ -4768,6 +4804,7 @@ mod tests {
             text_clipboard: None,
             last_char_find: None,
             search_query: None,
+            last_repeat_target: None,
             active_filter: None,
             status_msg: None,
             opener_tx,
@@ -5782,7 +5819,7 @@ mod tests {
         app.apply_horizontal_motion(KeyCode::Char('e'));
         assert_eq!(app.active_buffer().cursor_col, 14);
 
-        // Reset to col 0; apply f't' then ';' then ','
+        // Reset to col 0; apply f't' then repeat with 'n' / 'N' (without mutating saved direction)
         app.apply_horizontal_motion(KeyCode::Char('0'));
         assert_eq!(app.active_buffer().cursor_col, 0);
         app.apply_active_line_motion(LineMotion::CharFind(CharFind {
@@ -5791,18 +5828,97 @@ mod tests {
         }));
         assert_eq!(app.active_buffer().cursor_col, 12); // first 't' in "txt"
 
-        app.apply_horizontal_motion(KeyCode::Char(';'));
+        let mut term = Terminal::headless();
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
         assert_eq!(app.active_buffer().cursor_col, 14); // second 't' in "txt"
 
-        app.apply_horizontal_motion(KeyCode::Char(','));
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')), &mut term)
+            .unwrap();
         assert_eq!(app.active_buffer().cursor_col, 12); // back to first 't'
+        // Pressing 'n' after 'N' still repeats original Forward direction (14)
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 14);
 
-        // Reverse CharFind ('F' / 't' / 'T')
+        // Old ';' and ',' keys no longer move cursor
+        let col_before = app.active_buffer().cursor_col;
+        app.handle_key(KeyEvent::from(KeyCode::Char(';')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char(',')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, col_before);
+
+        // Visual & Multicursor modes also repeat CharFind via 'n' / 'N' and ignore ';' / ','
+        app.apply_horizontal_motion(KeyCode::Char('0'));
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 12);
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 14);
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 12);
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        app.apply_horizontal_motion(KeyCode::Char('0'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_col, 12);
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // Reverse CharFind ('F' / 't' / 'T') on "foo_bar_baz.txt"
         app.apply_active_line_motion(LineMotion::CharFind(CharFind {
             kind: CharFindKind::TillBackward,
             ch: 'f',
         }));
         assert_eq!(app.active_buffer().cursor_col, 1); // just right of 'f' at index 0
+
+        // Using '/' filter shifts n/N to filtered file stepping; another CharFind shifts n/N back
+        fs::write(temp_dir.join("notes.txt"), "").unwrap();
+        app.reload_clean_columns();
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in "*.txt".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.last_repeat_target, Some(RepeatTarget::Filter));
+        let first_file = app
+            .active_buffer()
+            .current_line()
+            .unwrap()
+            .clean_name()
+            .to_string();
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        let next_file = app
+            .active_buffer()
+            .current_line()
+            .unwrap()
+            .clean_name()
+            .to_string();
+        assert_ne!(first_file, next_file);
+
+        // Selecting a CharFind while filter is active switches n/N back to char-find repeat
+        app.apply_horizontal_motion(KeyCode::Char('0'));
+        app.apply_active_line_motion(LineMotion::CharFind(CharFind {
+            kind: CharFindKind::Forward,
+            ch: 't',
+        }));
+        assert_eq!(app.last_repeat_target, Some(RepeatTarget::CharFind));
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert!(app.active_buffer().cursor_col > 0);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -6785,6 +6901,45 @@ mod tests {
             app.scroll_plan_modal(max_scroll, -1, &term),
             max_scroll.saturating_sub(1)
         );
+
+        // HelpModal (:h) covers all major features and scrolls cleanly within help_modal_max_scroll()
+        let mut term_mut = Terminal::headless();
+        app.execute_colon_command("h", &mut term_mut).unwrap();
+        assert_eq!(app.mode, Mode::HelpModal { scroll: 0 });
+        let help_max = term_mut.help_modal_max_scroll();
+        assert!(help_max > 0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')), &mut term_mut)
+            .unwrap();
+        assert_eq!(app.mode, Mode::HelpModal { scroll: help_max });
+        app.handle_key(KeyEvent::from(KeyCode::Char('g')), &mut term_mut)
+            .unwrap();
+        assert_eq!(app.mode, Mode::HelpModal { scroll: 0 });
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')), &mut term_mut)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        let help_joined = crate::ui::terminal::HELP_LINES.join("\n");
+        for topic in [
+            "Ctrl-h / Ctrl-l",
+            ":e [dir]",
+            ":close",
+            "Ctrl-q",
+            "f<c>/F<c>/t<c>/T",
+            "n / N",
+            "/pattern",
+            "zk",
+            "gf / gd / gs",
+            "MultiInsert",
+            "Archives",
+            ":wq / :x",
+            ":set [no]cul",
+        ] {
+            assert!(
+                help_joined.contains(topic),
+                "Expected HELP_LINES to document '{}'",
+                topic
+            );
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

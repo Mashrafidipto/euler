@@ -29,15 +29,16 @@ Keybindings (Normal Mode):
     j, k                Move cursor down / up (Arrow keys disabled)
     w, e, b             Jump word forward / end of word / backward
     0, $                Jump to start / end of filename
-    f/F/t/T<c>, ;/,     Find / till character on line and repeat
+    f/F/t/T<c>, n/N     Find / till character on line and repeat (most recent / or f/F)
     /, n, N             Live active-pane filter (glob e.g. *.md or name part), next / prev, Esc clear
     zk                  Flash jump labels across visible columns
     gf / gd / gs        Recursive fuzzy find files / folders / all (:find [q])
-    v, V, Ctrl-v        Visual mode / Visual Line / Multicursor (w/e/v/i/a/I/A/d/c/r)
-    i, a                Insert before / after cursor
+    v, V, Ctrl-v        Visual mode / Visual Line / Multicursor (w/e/v/i/a/I/A/d/c/r/x/D/C)
+    i, a, I, A          Insert before / after / start / end of filename
     o, O                Insert line below / above (trailing / creates dir)
-    dd                  Delete line (marks for deletion/trash)
-    cw, C, cc           Change word / to end of line / whole line
+    dd, D, x            Delete line (move/trash) / to end of line / single char
+    cw, C, cc, r        Change word / to end of line / whole line / replace char
+    yy, p, P            Yank / paste below (after) / paste above (before)
     u, Ctrl-r           Undo / Redo buffer edits or FS transactions
     g.                  Toggle hidden files (dotfiles, visible by default)
     gx                  Open item with xdg-open
@@ -46,9 +47,10 @@ Keybindings (Normal Mode):
     Ctrl-q              Close active :e split group without quitting Euler
     :!<cmd>, :sh        Run shell command / interactive shell
     :e [folder]         Open folder (or cursor folder) in split pane group (up to 4)
-    :close, :bd         Close active :e split group (:close! / :bd! force discard)
+    :close[!] [n], :bd  Close active or numbered split group (! force discard)
     :d, :diff           Preview pending diff and changes without committing
-    :w                  Review diff and save changes to disk
+    :w, :w!, :wq, :x    Save changes (! skips confirm) / Save and quit
+    :h, :set [no]cul    Open scrollable cheatsheet / Toggle cursorline
     :q, :q!             Quit / Force quit
 "#;
 

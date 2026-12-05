@@ -16,28 +16,61 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
-const MAX_HELP_LINES: usize = 19;
-
-const HELP_LINES: [&str; MAX_HELP_LINES] = [
-    "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
-    "  Ctrl-h / Ctrl-l Switch visible pane (crosses :e split groups)",
-    "  Ctrl-q          Close active :e split group without quitting",
-    "  j / k / gg / G  Move down / up / first / last",
-    "  w / b / e       Word forward / backward / end of word",
-    "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
-    "  0 / $           Start / end of filename",
-    "  i / a / o / O   Insert mode / new line (trailing / for dir)",
-    "  v / V / Ctrl-v  Visual char / line / multicursor (w/e/v/i/a/I/A/d/c/r)",
-    "  dd / yy / p / P Cut / yank / paste below / paste above",
-    "  cw / C / cc / r Change word / to end / whole line / replace",
-    "  u / Ctrl-r      Global Undo / Redo across panes & commits",
-    "  / / n / N       Filter active pane (e.g. *.md) / next / prev, Esc clear",
-    "  zk              Flash jump across visible screen",
-    "  gf / gd / gs    Find files / folders / all (:find [query])",
-    "  g. / gx / go    Dotfiles / xdg-open / open with program",
-    "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
-    "  :e [dir]        Open folder in split group (up to 4) | :close / :bd",
-    "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
+pub(crate) const HELP_LINES: &[&str] = &[
+    " Navigation & Column Panes",
+    "   h / l / Enter     Parent dir / Enter dir or $EDITOR / xdg-open",
+    "   j / k / gg / G    Move cursor down / up / top / bottom",
+    "   Ctrl-d / Ctrl-u   Jump 10 lines down / up",
+    "   Ctrl-h / Ctrl-l   Switch visible pane focus (crosses :e split groups)",
+    "",
+    " Split Workspaces (:e / :close / :bd / Ctrl-q)",
+    "   :e [dir] / :edit  Open dir (or cursor dir) in split ([2,2]->[2,1,1]->[1;4])",
+    "   5th :e Split      Choose group 1-4 (j/k/Ctrl-n/p + Enter/y) to replace",
+    "   Ctrl-q            Close active :e split group without quitting Euler",
+    "   :close[!] [n]     Close active/numbered split (:clo, :bd; ! force dirty)",
+    "",
+    " Line Motions & Character Find",
+    "   w / e / b / 0 / $ Word forward / word end / backward / line start / end",
+    "   f<c>/F<c>/t<c>/T  Jump onto or till <c> forward / backward on line",
+    "   n / N             Repeat most recent f/F/t/T char-find OR / filter step",
+    "",
+    " Live Filter (/), Flash (zk) & Recursive Finder",
+    "   /pattern          Live filter active pane (e.g. *.md or name part)",
+    "   Enter / Esc       Keep filter active in Normal / Cancel or clear filter",
+    "   zk                Flash jump across visible panes (<Enter>=1st, Esc=cancel)",
+    "   gf / gd / gs      Fuzzy find Files / Folders / All (:find [query])",
+    "   Finder Keys       Ctrl-n/p move, Tab/Ctrl-t type, Ctrl-h hidden, Ctrl-o open",
+    "",
+    " Editing, Clipboard & Global Undo",
+    "   i / a / I / A     Insert before / after / start / end of filename",
+    "   o / O             New blank line below / above (trailing / creates dir)",
+    "   cw / cc / C / r   Change word / line / to end / replace char under cursor",
+    "   dd / D / x        Cut line (move/trash) / delete to end / delete char",
+    "   yy / p / P        Yank line / paste below (or after) / paste above (before)",
+    "   u / Ctrl-r        Global Undo / Redo across panes, edits & disk commits",
+    "   Insert Keys       Backspace, Del, Ctrl-w (word), Ctrl-u (clear), Esc",
+    "",
+    " Visual (v / V) & Multicursor (Ctrl-v / MultiInsert)",
+    "   v / V             Char-wise slice (single line) / Line-wise selection",
+    "   Visual Keys       h/l (in v), w/e/b/0/$/f/F/t/T/n/N, o swap, d/x/c/s/y",
+    "   Ctrl-v            Independent per-row cursors (j/k/gg/G, v sel, o swap)",
+    "   Multicursor Ops   w/e/b/0/$/h/l/f/F/t/T/n/N, i/a/I/A, dd/cc/d<m>/c<m>/r/x/D/C",
+    "   MultiInsert       Typed chars, Backspace, Del, Ctrl-w, Ctrl-u edit all rows",
+    "",
+    " Openers, Archives & Subshells",
+    "   g. / gx / go      Toggle dotfiles / xdg-open / prompt custom program",
+    "   gt / :sh / :shell Open interactive $SHELL in active dir (sets EULER_LEVEL)",
+    "   :!<cmd> / :!      Run shell command in active dir / open interactive shell",
+    "   Archives          Rename/copy archive ext to extract/compress/convert ([1/2/r])",
+    "",
+    " Commands (:) & Modals",
+    "   :d / :diff        Preview pending filesystem plan (j/k scroll, w apply)",
+    "   :w / :write / :w! Apply changes (prompts on delete if confirm_diff; ! skips)",
+    "   :wq / :x          Save all dirty directories and quit",
+    "   :q / :quit / :q!  Quit Euler (warns if dirty) / Force quit discarding edits",
+    "   :set [no]cul      Toggle cursorline highlight (:set [no]cursorline)",
+    "   :h / :help        Open this cheatsheet (j/k/Ctrl-d/u/g/G scroll, Esc/q close)",
+    "   Notes             Arrow keys disabled by default; '-' inert; '.' read-only",
 ];
 
 /// Borrowed view of one open `:e` workspace group for multi-pane rendering.
@@ -153,7 +186,7 @@ impl Terminal {
     /// Maximum valid scroll offset for the help modal at the current terminal height.
     pub fn help_modal_max_scroll(&self) -> usize {
         let (_, height) = self.size();
-        let box_h = 22usize.min(height as usize);
+        let box_h = 24usize.min(height as usize);
         let inner_h = box_h.saturating_sub(2).max(1);
         HELP_LINES.len().saturating_sub(inner_h)
     }
@@ -1633,8 +1666,8 @@ impl Terminal {
 
     /// Draw help cheatsheet modal.
     fn draw_help_modal(&mut self, scroll: usize, width: u16, height: u16) -> Result<()> {
-        let box_w = 74.min(width as usize);
-        let box_h = 22.min(height as usize);
+        let box_w = 80.min(width as usize);
+        let box_h = 24.min(height as usize);
         if box_w < 6 || box_h < 4 {
             return Ok(());
         }
@@ -1642,7 +1675,7 @@ impl Terminal {
         let start_y = (height as usize).saturating_sub(box_h) / 2;
 
         let title = safe_truncate(" Euler Keybinding Cheatsheet ", box_w - 2);
-        let lines = &HELP_LINES;
+        let lines = HELP_LINES;
 
         queue!(
             self.stdout,
@@ -1660,19 +1693,35 @@ impl Terminal {
 
         for i in 0..inner_h {
             let text = lines.get(clamped_scroll + i).copied().unwrap_or("");
+            let is_header = !text.is_empty() && !text.starts_with("   ");
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, (start_y + 1 + i) as u16),
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
-                SetForegroundColor(Color::White),
+                SetForegroundColor(if is_header { Color::Cyan } else { Color::White }),
+            )?;
+            if is_header {
+                queue!(self.stdout, SetAttribute(Attribute::Bold))?;
+            }
+            queue!(
+                self.stdout,
                 Print(safe_pad_truncate(text, box_w - 2)),
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(Color::Black),
                 SetForegroundColor(self.theme.border_color),
                 Print("│")
             )?;
         }
 
-        let footer = safe_truncate(" Press Esc or q to close ", box_w - 2);
+        let end_line = (clamped_scroll + inner_h).min(lines.len());
+        let footer_text = format!(
+            " [j/k/Ctrl-d/u/g/G] Scroll ({}-{}/{})   [Esc/q/Enter] Close ",
+            clamped_scroll + 1,
+            end_line,
+            lines.len()
+        );
+        let footer = safe_truncate(&footer_text, box_w - 2);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
