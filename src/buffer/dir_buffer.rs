@@ -6,6 +6,27 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Normalize lexical `.` and `..` segments in `path` without touching the filesystem.
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.push(comp.as_os_str());
+                } else {
+                    out.pop();
+                }
+            }
+            Component::Normal(s) => out.push(s),
+            Component::RootDir | Component::Prefix(_) => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
 /// In-memory representation of a directory as an editable text buffer.
 #[derive(Debug, Clone)]
 pub struct DirectoryBuffer {
@@ -225,18 +246,20 @@ impl DirectoryBuffer {
 
         // Check if any line was added, moved from elsewhere, or modified
         for line in non_empty {
-            if let Some(ref src) = line.source_path {
-                let expected = self.current_dir.join(line.clean_name());
-                if src != &expected {
-                    return true; // Moved from a different path
-                }
+            let target_path = normalize_lexical_path(&self.current_dir.join(line.clean_name()));
+            if let Some(ref src) = line.source_path
+                && normalize_lexical_path(src) != target_path
+            {
+                return true; // Moved from a different path
             }
 
             match line.entry_id {
                 None => return true, // Brand new line or pasted without local entry_id
                 Some(id) => {
                     if let Some((original_name, _)) = self.baseline.get(&id) {
-                        if line.clean_name() != original_name {
+                        let orig_path =
+                            normalize_lexical_path(&self.current_dir.join(original_name));
+                        if target_path != orig_path {
                             return true; // Renamed or moved
                         }
                     } else {
@@ -537,6 +560,18 @@ mod tests {
         assert!(no_nat_names[1..first_dir_idx].contains(&"z_file.txt"));
         assert!(no_nat_names[first_dir_idx..].contains(&"dir10"));
         assert!(no_nat_names[first_dir_idx..].contains(&"dir2"));
+
+        // Lexical relative rewrites targeting the same file must not report dirty state
+        let mut norm_buf = DirectoryBuffer::load(&temp_dir, true, true).unwrap();
+        let file_pos = norm_buf
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "2.txt")
+            .unwrap();
+        norm_buf.lines[file_pos].text = "./2.txt".to_string();
+        assert!(!norm_buf.is_dirty());
+        norm_buf.lines[file_pos].text = "a_dir/../2.txt".to_string();
+        assert!(!norm_buf.is_dirty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

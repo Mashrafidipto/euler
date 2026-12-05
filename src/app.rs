@@ -3,8 +3,9 @@
 use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
 use crate::engine::{
-    compute_diff_actions, execute_plan_with_terminal, finalize_plan_actions,
-    ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan, UndoAction,
+    archive::is_executable_file, compute_diff_actions, execute_plan_with_terminal,
+    finalize_plan_actions, ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan,
+    UndoAction,
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
@@ -16,7 +17,7 @@ use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -420,19 +421,56 @@ impl App {
 
     /// Normal Mode event dispatching.
     fn handle_normal_mode(&mut self, key: KeyEvent, terminal: &mut Terminal) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                // Ctrl-h / Ctrl-l: move cursor focus between visible columns WITHOUT changing layout
+                KeyCode::Char('h') => {
+                    if self.active_col > self.view_offset {
+                        self.active_col -= 1;
+                    }
+                }
+                KeyCode::Char('l') => {
+                    let visible_end = (self.view_offset + MAX_COLUMNS).min(self.columns.len());
+                    if self.active_col + 1 < visible_end {
+                        self.active_col += 1;
+                    }
+                }
+                // Scrolling: Ctrl-d / Ctrl-u
+                KeyCode::Char('d') => {
+                    let total = self.active_buffer().lines.len();
+                    if total > 0 {
+                        let next = (self.active_buffer().cursor_row + 10).min(total - 1);
+                        self.move_cursor_row(next);
+                    }
+                }
+                KeyCode::Char('u') => {
+                    let prev = self.active_buffer().cursor_row.saturating_sub(10);
+                    self.move_cursor_row(prev);
+                }
+                // Enter Multicursor mode: Ctrl-v
+                KeyCode::Char('v') => {
+                    let buf = self.active_buffer();
+                    let (ar, tc) = (buf.cursor_row, buf.cursor_col);
+                    self.enter_multicursor(ar, tc);
+                }
+                // Global Redo: Ctrl-r
+                KeyCode::Char('r') => {
+                    self.redo()?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
+
         match key.code {
-            // Ctrl-h / Ctrl-l: move cursor focus between visible columns WITHOUT changing layout
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.active_col > self.view_offset {
-                    self.active_col -= 1;
-                }
-            }
-            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let visible_end = (self.view_offset + MAX_COLUMNS).min(self.columns.len());
-                if self.active_col + 1 < visible_end {
-                    self.active_col += 1;
-                }
-            }
 
             // Move to previous / parent column (left) without requiring save!
             KeyCode::Char('h') => {
@@ -558,7 +596,7 @@ impl App {
                 }
             }
 
-            // Vertical Motions: 'j', 'k', 'G', Ctrl-d, Ctrl-u
+            // Vertical Motions: 'j', 'k'
             KeyCode::Char('j') => {
                 let total = self.active_buffer().lines.len();
                 if total > 0 {
@@ -591,19 +629,6 @@ impl App {
                 if total > 0 {
                     self.move_cursor_row(total - 1);
                 }
-            }
-
-            // Scrolling: Ctrl-d / Ctrl-u
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    let next = (self.active_buffer().cursor_row + 10).min(total - 1);
-                    self.move_cursor_row(next);
-                }
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let prev = self.active_buffer().cursor_row.saturating_sub(10);
-                self.move_cursor_row(prev);
             }
 
             // Entering Insert Mode
@@ -755,17 +780,8 @@ impl App {
                 self.paste_clipboard(false);
             }
 
-            // Visual & Multicursor Modes: 'Ctrl-v' (multicursor), 'v' (char-wise), 'V' (line-wise)
-            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let buf = self.active_buffer();
-                let (ar, tc) = (buf.cursor_row, buf.cursor_col);
-                self.enter_multicursor(ar, tc);
-            }
-            KeyCode::Char('v')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            // Visual & Multicursor Modes: 'v' (char-wise), 'V' (line-wise)
+            KeyCode::Char('v') => {
                 let buf = self.active_buffer();
                 self.mode = Mode::Visual {
                     start_row: buf.cursor_row,
@@ -773,11 +789,7 @@ impl App {
                     line_wise: false,
                 };
             }
-            KeyCode::Char('V')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char('V') => {
                 let buf = self.active_buffer();
                 self.mode = Mode::Visual {
                     start_row: buf.cursor_row,
@@ -786,16 +798,9 @@ impl App {
                 };
             }
 
-            // Global Undo / Redo across all columns & filesystem transactions: 'u', 'Ctrl-r'
-            KeyCode::Char('u')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            // Global Undo across all columns & filesystem transactions: 'u'
+            KeyCode::Char('u') => {
                 self.undo()?;
-            }
-            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.redo()?;
             }
             KeyCode::Char('r') => {
                 if let Some(next) = Self::read_next_key_press()
@@ -964,6 +969,35 @@ impl App {
     /// Apply vertical selection motions (`j`, `k`, `gg`, `G`, `Ctrl-d`, `Ctrl-u`).
     /// Returns `true` if `key` was consumed by a vertical motion.
     fn apply_selection_vertical_motion(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    let total = self.active_buffer().lines.len();
+                    if total > 0 {
+                        self.active_buffer_mut().cursor_row =
+                            (self.active_buffer().cursor_row + 10).min(total - 1);
+                        self.active_buffer_mut().clamp_cursor_normal();
+                    }
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    self.active_buffer_mut().cursor_row =
+                        self.active_buffer().cursor_row.saturating_sub(10);
+                    self.active_buffer_mut().clamp_cursor_normal();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+
         match key.code {
             KeyCode::Char('j') => {
                 let total = self.active_buffer().lines.len();
@@ -1000,21 +1034,6 @@ impl App {
                 }
                 true
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    self.active_buffer_mut().cursor_row =
-                        (self.active_buffer().cursor_row + 10).min(total - 1);
-                    self.active_buffer_mut().clamp_cursor_normal();
-                }
-                true
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.active_buffer_mut().cursor_row =
-                    self.active_buffer().cursor_row.saturating_sub(10);
-                self.active_buffer_mut().clamp_cursor_normal();
-                true
-            }
             _ => false,
         }
     }
@@ -1031,13 +1050,24 @@ impl App {
             return Ok(());
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('v')
+        {
+            let col = self.active_buffer().cursor_col;
+            self.enter_multicursor(start_row, col);
+            return Ok(());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-            }
-            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let col = self.active_buffer().cursor_col;
-                self.enter_multicursor(start_row, col);
             }
             KeyCode::Char('v') => {
                 if !line_wise {
@@ -1182,8 +1212,10 @@ impl App {
                 }
                 if let Some(idx) = cursors.iter().position(|&(r, _, _)| r == cur_row) {
                     primary_idx = idx;
+                    self.sync_primary_multicursor(&cursors, primary_idx, &mut target_col);
+                } else {
+                    self.active_buffer_mut().clamp_cursor_normal();
                 }
-                self.sync_primary_multicursor(&cursors, primary_idx, &mut target_col);
             }
             code @ (KeyCode::Char('h')
             | KeyCode::Char('l')
@@ -1864,7 +1896,7 @@ impl App {
         }
     }
 
-    /// Command Mode (:w, :q, :e, :!cmd, :sh, etc.).
+    /// Command Mode (:w, :q, :d, :!cmd, :sh, etc.).
     fn handle_command_mode(
         &mut self,
         key: KeyEvent,
@@ -2020,17 +2052,6 @@ impl App {
             "wq" | "x" => {
                 let plan = self.collect_all_diffs()?;
                 self.commit_or_prompt_plan(plan, false, true, Some(terminal))?;
-            }
-
-            // :e to reload active directory
-            "e" | "edit" => {
-                let show_hidden = self.config.show_hidden;
-                let natural_sort = self.config.natural_sort;
-                self.active_buffer_mut()
-                    .reload(show_hidden, natural_sort)?;
-                self.set_status("Active directory reloaded from disk");
-                self.mode = Mode::Normal;
-                self.ensure_child_preview();
             }
 
             // :sh or :shell to open interactive $SHELL in active directory
@@ -2421,7 +2442,7 @@ impl App {
         if let Some(choice) = choice_opt
             && let Some(mut plan) = self.pending_plan.take()
         {
-            plan.resolve_next_archive_mismatch(choice);
+            plan.resolve_next_archive_mismatch(choice)?;
             let quit_after = self.quit_after_confirm;
             self.commit_or_prompt_plan(plan, force, quit_after, Some(terminal))?;
         }
@@ -2625,8 +2646,13 @@ impl App {
         };
         self.find_session = None;
         self.mode = Mode::Normal;
-        self.navigate_to_found_path(&abs_path);
-        if open {
+        let landed = self.navigate_to_found_path(&abs_path);
+        if !landed {
+            self.set_status(format!(
+                "Error: could not select '{}' (unavailable in uncommitted buffer edits)",
+                abs_path.display()
+            ));
+        } else if open {
             self.open_selected_or_enter(true, terminal)?;
         }
         Ok(true)
@@ -2773,17 +2799,18 @@ impl App {
 
     /// Navigate Euler's multi-column panes cleanly to a file or folder selected in Finder,
     /// stashing any replaced dirty panes and loading/unstashing intermediate directories.
-    fn navigate_to_found_path(&mut self, abs_path: &Path) {
+    /// Returns `true` only when the exact target entry was selected in the active column.
+    fn navigate_to_found_path(&mut self, abs_path: &Path) -> bool {
         let root = self.active_buffer().current_dir.clone();
         let Ok(rel) = abs_path.strip_prefix(&root) else {
-            return;
+            return false;
         };
         let comps: Vec<String> = rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_string())
             .collect();
         if comps.is_empty() {
-            return;
+            return false;
         }
 
         if comps.iter().any(|c| c.starts_with('.')) && !self.config.show_hidden {
@@ -2801,26 +2828,31 @@ impl App {
 
         for (idx, comp) in comps.iter().enumerate() {
             let cur_col = self.active_col;
-            if let Some(pos) = self.columns[cur_col]
+            let Some(pos) = self.columns[cur_col]
                 .lines
                 .iter()
                 .position(|l| l.clean_name() == comp)
-            {
-                self.columns[cur_col].cursor_row = pos;
-                self.columns[cur_col].clamp_cursor_normal();
-            }
+            else {
+                self.ensure_child_preview();
+                return false;
+            };
+            self.columns[cur_col].cursor_row = pos;
+            self.columns[cur_col].clamp_cursor_normal();
+
             if idx + 1 < comps.len() {
                 let next_dir = self.columns[cur_col].current_dir.join(comp);
                 if let Ok(buf) = self.load_or_unstash_buffer(&next_dir) {
                     self.columns.push(buf);
                     self.active_col += 1;
                 } else {
-                    break;
+                    self.ensure_child_preview();
+                    return false;
                 }
             }
         }
 
         self.ensure_child_preview();
+        true
     }
 
     // --- Helpers ---
@@ -3714,24 +3746,6 @@ fn resolve_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
-}
-
-/// Return `true` when `path` points to a regular executable file (following symlinks).
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Resolve an editor/program binary by expanding `~/`, checking `$PATH` and standard user bin
@@ -6168,6 +6182,153 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.find_session.is_none());
         assert_eq!(app.active_buffer().cursor_row, saved_row);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bug_fixes_colon_e_removed_guards_multicursor_dot_o_and_finder_ctrl_o() {
+        use crate::engine::{FindEntry, FindEntryKind, FindSession};
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_bugfixes_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("alpha.txt"), "a").unwrap();
+        fs::write(temp_dir.join("beta.txt"), "b").unwrap();
+
+        let cfg = Config {
+            default_editor: "false".to_string(),
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, cfg).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1. :e and :edit are removed completely and do not discard dirty edits
+        app.active_buffer_mut().lines[1].text = "alpha_edited.txt".to_string();
+        assert!(app.active_buffer().is_dirty());
+        app.execute_colon_command("e", &mut term).unwrap();
+        assert_eq!(
+            app.status_msg.as_ref().map(|(s, _)| s.as_str()),
+            Some("Not an editor command: e")
+        );
+        app.execute_colon_command("edit", &mut term).unwrap();
+        assert_eq!(
+            app.status_msg.as_ref().map(|(s, _)| s.as_str()),
+            Some("Not an editor command: edit")
+        );
+        assert_eq!(app.active_buffer().lines[1].text, "alpha_edited.txt");
+        app.active_buffer_mut().lines[1].text = "alpha.txt".to_string();
+
+        // 2. Unhandled Ctrl/Alt chords in Normal and Visual do not edit, paste, or block
+        app.clipboard = vec![ClipboardItem {
+            line: BufferLine::new_empty(),
+            is_cut: false,
+        }];
+        let line_count_before = app.active_buffer().lines.len();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT),
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_buffer().lines.len(), line_count_before);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('v')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        let vis_row = app.active_buffer().cursor_row;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.active_buffer().cursor_row, vis_row);
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // 3. Multicursor 'o' preserves anchor/cursor endpoints across row 0 ('.')
+        app.active_buffer_mut().cursor_row = 0;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('o')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_row, 0);
+        if let Mode::Multicursor { anchor_row, .. } = app.mode {
+            assert_eq!(anchor_row, 2);
+        } else {
+            panic!("expected Multicursor mode");
+        }
+        // Flipping back with 'o' restores cursor_row == 2 and anchor_row == 0
+        app.handle_key(KeyEvent::from(KeyCode::Char('o')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().cursor_row, 2);
+        if let Mode::Multicursor {
+            anchor_row,
+            cursors,
+            ..
+        } = &app.mode
+        {
+            assert_eq!(*anchor_row, 0);
+            assert_eq!(cursors.len(), 2);
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // 4. Finder Ctrl-o refuses to open an unrelated entry if target was removed in dirty buffer
+        app.active_buffer_mut().cursor_row = 1; // alpha.txt
+        let beta_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "beta.txt")
+            .unwrap();
+        app.active_buffer_mut().lines.remove(beta_pos);
+        app.open_find_modal(FindFilter::Files, "beta".to_string());
+        app.find_session = Some(FindSession::from_entries(
+            temp_dir.clone(),
+            vec![FindEntry {
+                rel_path: "beta.txt".to_string(),
+                abs_path: temp_dir.join("beta.txt"),
+                kind: FindEntryKind::File,
+                depth: 0,
+            }],
+            "beta",
+            FindFilter::Files,
+        ));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("unavailable in uncommitted buffer edits")));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

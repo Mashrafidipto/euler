@@ -131,7 +131,7 @@ pub fn run() -> Result<()> {
 
     if let Err(e) = app.run(&mut terminal) {
         let _ = terminal.restore();
-        eprintln!("Euler runtime error: {}", e);
+        return Err(e);
     }
 
     terminal.restore()?;

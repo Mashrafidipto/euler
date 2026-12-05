@@ -1509,7 +1509,7 @@ impl Terminal {
                             SetForegroundColor(if is_sel { Color::Yellow } else { Color::Cyan }),
                             SetAttribute(Attribute::Bold),
                             Print(ch),
-                            SetAttribute(Attribute::Reset)
+                            SetAttribute(Attribute::NoBold)
                         )?;
                     } else {
                         queue!(

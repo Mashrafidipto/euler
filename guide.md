@@ -127,7 +127,7 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
    - Supports Vim insert/edit operators across all cursors simultaneously: `i`/`a` (at/after each cursor), `I`/`A` (start/end of each line), `x`/`s`/`r<ch>`/`D`/`C`/`dd`/`cc`, motion-based `d<motion>`/`c<motion>` (`dw`, `de`, `cw`, `ct.`, etc.), plus `v` to toggle per-cursor visual selection (`o` swaps ends).
 5. **`MultiInsert`**: Live simultaneous multiline cursor editing (`Mode::MultiInsert { cursors, primary_idx }`):
    - Every typed char, `Backspace`, `Delete`, `Ctrl-w`, and `Ctrl-u` applies immediately across all tracked `(row, col)` cursors via `DirectoryBuffer`'s `*_at` helpers; `Esc` or `Enter` exits cleanly to `Normal`, and a single `u` reverts the whole session.
-6. **`Command`**: Parses `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:e`/`:edit`, `:find [query]`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
+6. **`Command`**: Parses `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:find [query]`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
 7. **`Search`**: `/pattern` collects all case-insensitive matches across `App::visible_col_range()` (`find_visible_matches`); `n` / `N` cycle across all visible columns.
 8. **`Flash`**: Activated by `zk`. `build_flash_matches()` finds matches across all visible columns, inspects every match's *next* character, excludes both cases of those continuation characters from `FLASH_LABELS`, and assigns single-key jump labels so you can either keep typing to narrow matches or press a label key to jump immediately.
 9. **`OpenWith`**: `go` prompts for a program name; `App::is_terminal_program()` decides whether to suspend the TUI (e.g. `vim`, `less`, `man`) or spawn detached with stderr monitoring.
@@ -196,7 +196,7 @@ When you run `:d` or `:w`:
 ### Step 5: Global Undo & Redo (`GlobalUndoEntry` & [src/engine/undo.rs](src/engine/undo.rs))
 Euler keeps a single chronological stack (`undo_history` / `redo_history`) across all columns:
 - **`GlobalUndoEntry::BufferEdit`:** Full snapshot `(columns, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` saved before every in-buffer edit. Pressing `u` restores the exact visible + stashed multi-column state and focus even if the edit happened in a different pane.
-- **`GlobalUndoEntry::FsCommit`:** Produced when `:w` commits to disk (clearing older uncommitted `BufferEdit` entries since those edits are now on disk). Stores `Vec<UndoAction>` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Trashed`). Pressing `u` calls `revert()` in reverse order; `Ctrl-r` calls `reapply()` in forward order, and `reload_columns_after_fs_change()` calls `DirectoryBuffer::reload()`, which keeps each cursor positioned on the previously selected/created item name even when natural sorting reorders it.
+- **`GlobalUndoEntry::FsCommit`:** Produced when `:w` commits to disk (clearing older uncommitted `BufferEdit` entries since those edits are now on disk). Stores `Vec<UndoAction>` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Extracted`, `Compressed`, `ConvertedArchive`, `Trashed`). Pressing `u` calls `revert()` in reverse order; `Ctrl-r` calls `reapply()` in forward order, and `reload_columns_after_fs_change()` calls `DirectoryBuffer::reload()`, which keeps each cursor positioned on the previously selected/created item name even when natural sorting reorders it.
 
 ---
 

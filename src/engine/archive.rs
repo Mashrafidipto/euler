@@ -4,6 +4,8 @@ use crate::ui::Terminal;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, File};
 use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -131,13 +133,28 @@ pub fn is_archive_format_mismatch(from: &Path, to: &Path) -> Option<(ArchiveForm
     }
 }
 
-/// Check whether a CLI binary is present on `PATH`.
+/// Return `true` when `path` points to a regular executable file (following symlinks).
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Check whether an executable CLI binary is present on `PATH`.
 fn find_command_in_path(bin: &str) -> bool {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path_var).any(|dir| {
-        let candidate = dir.join(bin);
-        candidate.is_file()
-    })
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
 /// Create a temporary staging path next to `target` for atomic archive operations.
@@ -562,7 +579,7 @@ fn compress_entries_to_archive(
     let res = match fmt {
         ArchiveFormat::Zip => {
             if find_command_in_path("zip") {
-                let mut args = vec!["-rq".to_string(), staging_str.clone()];
+                let mut args = vec!["-rq".to_string(), staging_str.clone(), "--".to_string()];
                 args.extend(entries.iter().cloned());
                 run_tool_in_dir("zip", &args, src_dir)
             } else if let Some(bin) = find_7z_binary() {
@@ -571,6 +588,7 @@ fn compress_entries_to_archive(
                     "-tzip".to_string(),
                     "-y".to_string(),
                     staging_str.clone(),
+                    "--".to_string(),
                 ];
                 args.extend(entries.iter().cloned());
                 run_tool_in_dir(bin, &args, src_dir)
@@ -587,6 +605,7 @@ fn compress_entries_to_archive(
                 "-t7z".to_string(),
                 "-y".to_string(),
                 staging_str.clone(),
+                "--".to_string(),
             ];
             args.extend(entries.iter().cloned());
             run_tool_in_dir(bin, &args, src_dir)
@@ -595,7 +614,12 @@ fn compress_entries_to_archive(
             if !find_command_in_path("rar") {
                 bail!("Missing compression tool 'rar': install 'rar' to create .rar archives");
             }
-            let mut args = vec!["a".to_string(), "-inul".to_string(), staging_str.clone()];
+            let mut args = vec![
+                "a".to_string(),
+                "-inul".to_string(),
+                staging_str.clone(),
+                "--".to_string(),
+            ];
             args.extend(entries.iter().cloned());
             run_tool_in_dir("rar", &args, src_dir)
         }
@@ -619,6 +643,7 @@ fn compress_entries_to_archive(
             args.push(staging_str.clone());
             args.push("-C".to_string());
             args.push(src_dir.to_string_lossy().to_string());
+            args.push("--".to_string());
             args.extend(entries.iter().cloned());
             run_simple_tool("tar", &args)
         }
@@ -776,6 +801,31 @@ mod tests {
         let err = compress_to_archive(&folder, &temp_dir.join("docs.gz"), ArchiveFormat::Gz)
             .unwrap_err();
         assert!(err.to_string().contains("single-file format"));
+
+        // Filenames starting with '-' must not be interpreted as tar/zip flags
+        let dash_file = temp_dir.join("-dash.txt");
+        fs::write(&dash_file, "dash content").unwrap();
+        let dash_tar = temp_dir.join("dash.tar.gz");
+        compress_to_archive(&dash_file, &dash_tar, ArchiveFormat::TarGz).unwrap();
+        let dash_out = temp_dir.join("dash_out");
+        extract_archive(&dash_tar, &dash_out, ArchiveFormat::TarGz, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(dash_out.join("-dash.txt")).unwrap(),
+            "dash content"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_exec = temp_dir.join("unzip");
+            fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&non_exec, perms.clone()).unwrap();
+            assert!(!is_executable_file(&non_exec));
+            perms.set_mode(0o755);
+            fs::set_permissions(&non_exec, perms).unwrap();
+            assert!(is_executable_file(&non_exec));
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

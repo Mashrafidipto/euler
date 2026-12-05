@@ -498,3 +498,115 @@ fn test_cross_column_relative_move_into_vacated_target_succeeds() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_archive_extract_compress_convert_redo_preserves_contents() {
+    use euler::engine::{ArchiveFormat, ArchiveResolutionChoice};
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_arch_redo_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let folder = temp_dir.join("src_dir");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("data.txt"), "real archive bytes").unwrap();
+
+    // 1. Compress folder -> bundle.zip (keep source), undo removes zip, redo recreates valid non-empty zip
+    let zip_path = temp_dir.join("bundle.zip");
+    let compress_plan = euler::engine::FsPlan {
+        actions: vec![FsAction::Compress {
+            source: folder.clone(),
+            archive: zip_path.clone(),
+            format: ArchiveFormat::Zip,
+            remove_source: false,
+        }],
+    };
+    let c_undo = execute_plan(&compress_plan, false).unwrap();
+    assert!(zip_path.exists());
+    for a in c_undo.iter().rev() {
+        a.revert().unwrap();
+    }
+    assert!(!zip_path.exists());
+    for a in &c_undo {
+        a.reapply().unwrap();
+    }
+    assert!(fs::metadata(&zip_path).unwrap().len() > 0);
+
+    // 2. Convert bundle.zip -> bundle.tar.gz, undo removes .tar.gz, redo recreates valid .tar.gz
+    let tar_path = temp_dir.join("bundle.tar.gz");
+    let convert_plan = euler::engine::FsPlan {
+        actions: vec![FsAction::ConvertArchive {
+            from: zip_path.clone(),
+            to: tar_path.clone(),
+            from_format: ArchiveFormat::Zip,
+            to_format: ArchiveFormat::TarGz,
+            remove_source: false,
+        }],
+    };
+    let cv_undo = execute_plan(&convert_plan, false).unwrap();
+    for a in cv_undo.iter().rev() {
+        a.revert().unwrap();
+    }
+    assert!(!tar_path.exists());
+    for a in &cv_undo {
+        a.reapply().unwrap();
+    }
+    assert!(fs::metadata(&tar_path).unwrap().len() > 0);
+
+    // 3. Extract bundle.tar.gz -> unpacked, undo removes unpacked/, redo restores unpacked/data.txt
+    let unpacked = temp_dir.join("unpacked");
+    let extract_plan = euler::engine::FsPlan {
+        actions: vec![FsAction::Extract {
+            archive: tar_path.clone(),
+            dest_dir: unpacked.clone(),
+            format: ArchiveFormat::TarGz,
+            remove_source: false,
+        }],
+    };
+    let ex_undo = execute_plan(&extract_plan, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(unpacked.join("data.txt")).unwrap(),
+        "real archive bytes"
+    );
+    for a in ex_undo.iter().rev() {
+        a.revert().unwrap();
+    }
+    assert!(!unpacked.exists());
+    for a in &ex_undo {
+        a.reapply().unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(unpacked.join("data.txt")).unwrap(),
+        "real archive bytes"
+    );
+
+    // 4. Resolving ArchiveMismatch onto an already-occupied disk file surfaces an error
+    let occupied = temp_dir.join("occupied.zip");
+    fs::write(&occupied, "existing").unwrap();
+    let mut conflict_plan = euler::engine::FsPlan {
+        actions: vec![FsAction::ArchiveMismatch {
+            from: tar_path.clone(),
+            to: occupied,
+            from_format: ArchiveFormat::TarGz,
+            to_format: ArchiveFormat::Zip,
+            remove_source: true,
+        }],
+    };
+    assert!(conflict_plan
+        .resolve_next_archive_mismatch(ArchiveResolutionChoice::Convert)
+        .is_err());
+
+    // 5. Lexical './name' rewrite on entry_id-only line emits no action
+    let mut base = BTreeMap::new();
+    base.insert(
+        EntryId(1),
+        ("occupied.zip".to_string(), dummy_meta(FileType::File)),
+    );
+    let mut id_only_line = BufferLine::new_empty();
+    id_only_line.entry_id = Some(EntryId(1));
+    id_only_line.text = "./occupied.zip".to_string();
+    assert!(compute_diff(&temp_dir, &base, &[id_only_line])
+        .unwrap()
+        .is_empty());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

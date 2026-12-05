@@ -123,7 +123,11 @@ fn execute_single_action(
             remove_source,
         } => {
             extract_archive(archive, dest_dir, *format, terminal)?;
-            undo_log.push(UndoAction::CreatedDir(dest_dir.clone()));
+            undo_log.push(UndoAction::Extracted {
+                archive: archive.clone(),
+                dest_dir: dest_dir.clone(),
+                format: *format,
+            });
             if *remove_source {
                 remove_path_with_undo(archive, false, trash_deletes, undo_log)?;
             }
@@ -136,7 +140,11 @@ fn execute_single_action(
             remove_source,
         } => {
             compress_to_archive(source, archive, *format)?;
-            undo_log.push(UndoAction::CreatedFile(archive.clone()));
+            undo_log.push(UndoAction::Compressed {
+                source: source.clone(),
+                archive: archive.clone(),
+                format: *format,
+            });
             if *remove_source {
                 remove_path_with_undo(source, source.is_dir(), trash_deletes, undo_log)?;
             }
@@ -158,7 +166,12 @@ fn execute_single_action(
             remove_source,
         } => {
             convert_archive(from, to, *from_format, *to_format, terminal)?;
-            undo_log.push(UndoAction::CreatedFile(to.clone()));
+            undo_log.push(UndoAction::ConvertedArchive {
+                from: from.clone(),
+                to: to.clone(),
+                from_format: *from_format,
+                to_format: *to_format,
+            });
             if *remove_source {
                 remove_path_with_undo(from, false, trash_deletes, undo_log)?;
             }
@@ -214,11 +227,9 @@ fn move_to_trash(target: &Path) -> Result<PathBuf> {
 
     // Avoid trash collisions (using symlink_metadata so broken symlinks are not overwritten)
     let mut dest_file = files_dir.join(&file_name);
-    let mut base_name = file_name.clone();
     let mut counter = 1;
     while dest_file.symlink_metadata().is_ok() {
-        base_name = format!("{}.{}", file_name, counter);
-        dest_file = files_dir.join(&base_name);
+        dest_file = files_dir.join(format!("{}.{}", file_name, counter));
         counter += 1;
     }
 
@@ -230,23 +241,45 @@ fn move_to_trash(target: &Path) -> Result<PathBuf> {
         .with_context(|| format!("Failed to move {:?} to trash", target))?;
 
     // Write XDG spec .trashinfo file
-    let info_file = info_dir.join(format!("{}.trashinfo", base_name));
+    write_trash_info(&original_path, &dest_file);
+
+    Ok(dest_file)
+}
+
+/// Compute the XDG `.trashinfo` path matching a trashed entry under `.../Trash/files/`.
+pub(crate) fn trash_info_path_for(trash_file: &Path) -> Option<PathBuf> {
+    let files_dir = trash_file.parent()?;
+    if files_dir.file_name()? != "files" {
+        return None;
+    }
+    let trash_root = files_dir.parent()?;
+    let mut info_name = trash_file.file_name()?.to_os_string();
+    info_name.push(".trashinfo");
+    Some(trash_root.join("info").join(info_name))
+}
+
+/// Write XDG `.trashinfo` metadata recording `original_path` and the current UTC timestamp.
+pub(crate) fn write_trash_info(original_path: &Path, trash_file: &Path) {
+    let Some(info_file) = trash_info_path_for(trash_file) else {
+        return;
+    };
+    if let Some(info_dir) = info_file.parent() {
+        let _ = fs::create_dir_all(info_dir);
+    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let info_content = format!(
         "[Trash Info]\nPath={}\nDeletionTimestamp={}\n",
-        percent_encode_trash_path(&original_path),
+        percent_encode_trash_path(original_path),
         format_unix_timestamp_iso8601(secs)
     );
     let _ = fs::write(info_file, info_content);
-
-    Ok(dest_file)
 }
 
 /// Resolve `target` to its canonical parent + filename so symlinks and pre-move paths are preserved.
-fn canonicalize_parent_preserving_leaf(target: &Path) -> PathBuf {
+pub(crate) fn canonicalize_parent_preserving_leaf(target: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
         let abs_parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -420,5 +453,47 @@ mod tests {
             format_unix_timestamp_iso8601(1_700_000_000),
             "2023-11-14T22:13:20"
         );
+    }
+
+    #[test]
+    fn test_trashed_undo_removes_trashinfo_and_redo_restores_it() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_trashinfo_undo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let files_dir = temp_dir.join("Trash/files");
+        let info_dir = temp_dir.join("Trash/info");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&info_dir).unwrap();
+
+        let orig = work_dir.join("victim.txt");
+        let trashed = files_dir.join("victim.txt");
+        let expected_info = info_dir.join("victim.txt.trashinfo");
+        fs::write(&trashed, "payload").unwrap();
+        write_trash_info(&orig, &trashed);
+        assert!(expected_info.exists());
+
+        let action = UndoAction::Trashed {
+            original_path: orig.clone(),
+            trash_path: trashed.clone(),
+        };
+        action.revert().unwrap();
+        assert!(orig.exists());
+        assert!(!trashed.exists());
+        assert!(
+            !expected_info.exists(),
+            "Undoing trashed file must delete orphaned .trashinfo metadata"
+        );
+
+        action.reapply().unwrap();
+        assert!(!orig.exists());
+        assert!(trashed.exists());
+        assert!(
+            expected_info.exists(),
+            "Redoing trashed file must recreate .trashinfo metadata"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

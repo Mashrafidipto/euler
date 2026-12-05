@@ -37,7 +37,7 @@ src/
 │   ├── diff.rs           # compute_diff_actions, finalize_plan_actions, FsAction, FsPlan, cycle staging & DAG sort
 │   ├── executor.rs       # execute_plan_with_terminal, PartialExecutionError rollback, EXDEV fallback, XDG Trash
 │   ├── finder.rs         # FindSession parallel ignore-aware walker & fuzzy scorer
-│   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Trashed)
+│   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Extracted, Compressed, ConvertedArchive, Trashed)
 ├── input/
 │   ├── mod.rs
 │   ├── mode.rs           # Mode enum (14 interactive modes) and FlashMatch

@@ -3,7 +3,7 @@
 use super::archive::{
     is_archive_format_mismatch, is_compress_transition, is_extract_transition, ArchiveFormat,
 };
-use crate::buffer::{BufferLine, EntryId, ItemMeta};
+use crate::buffer::{dir_buffer::normalize_lexical_path, BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -235,13 +235,13 @@ impl FsPlan {
     }
 
     /// Resolve the first `ArchiveMismatch` action in the plan using the user's choice.
-    pub fn resolve_next_archive_mismatch(&mut self, choice: ArchiveResolutionChoice) -> bool {
+    pub fn resolve_next_archive_mismatch(&mut self, choice: ArchiveResolutionChoice) -> Result<bool> {
         let Some(idx) = self
             .actions
             .iter()
             .position(|a| matches!(a, FsAction::ArchiveMismatch { .. }))
         else {
-            return false;
+            return Ok(false);
         };
 
         let replacement = match self.actions[idx].clone() {
@@ -279,19 +279,15 @@ impl FsPlan {
                     }
                 }
             },
-            _ => return false,
+            _ => return Ok(false),
         };
 
         self.actions[idx] = replacement;
         if !self.has_archive_mismatches() {
             let current = std::mem::take(&mut self.actions);
-            if let Ok(reordered) = finalize_plan_actions(current.clone()) {
-                self.actions = reordered.actions;
-            } else {
-                self.actions = current;
-            }
+            self.actions = finalize_plan_actions(current)?.actions;
         }
-        true
+        Ok(true)
     }
 }
 
@@ -339,27 +335,6 @@ fn classify_transfer_action(from: PathBuf, to: PathBuf, raw_text: &str, is_copy:
     } else {
         FsAction::Move { from, to }
     }
-}
-
-/// Normalize lexical `.` and `..` segments in `path` without requiring the target to exist on disk.
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.push(comp.as_os_str());
-                } else {
-                    out.pop();
-                }
-            }
-            Component::Normal(s) => out.push(s),
-            Component::RootDir | Component::Prefix(_) => out.push(comp.as_os_str()),
-        }
-    }
-    out
 }
 
 /// Compare the baseline snapshot against current buffer lines and generate raw [`FsAction`] items
@@ -413,7 +388,7 @@ pub fn compute_diff_actions(
                 true,
             ))
         } else if let Some(ref from) = line.source_path {
-            if from != &target_path {
+            if normalize_lexical_path(from) != target_path {
                 Some(classify_transfer_action(
                     from.clone(),
                     target_path,
@@ -426,14 +401,10 @@ pub fn compute_diff_actions(
         } else if let Some(id) = line.entry_id {
             baseline
                 .get(&id)
-                .filter(|(original_name, _)| text != original_name)
-                .map(|(original_name, _)| {
-                    classify_transfer_action(
-                        current_dir.join(original_name),
-                        target_path,
-                        &line.text,
-                        false,
-                    )
+                .map(|(original_name, _)| normalize_lexical_path(&current_dir.join(original_name)))
+                .filter(|orig_path| orig_path != &target_path)
+                .map(|orig_path| {
+                    classify_transfer_action(orig_path, target_path, &line.text, false)
                 })
         } else if line.is_dir() {
             Some(FsAction::CreateDir { path: target_path })

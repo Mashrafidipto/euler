@@ -112,7 +112,6 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 | `:q` / `:quit` | Quit Euler (blocked with status warning if any column is dirty) |
 | `:q!` | Force quit immediately, discarding uncommitted edits |
 | `:wq` / `:x` | Save all dirty columns (prompting only on deletions if `confirm_diff: true`) and quit |
-| `:e` / `:edit` | Reload active directory column from disk, discarding its uncommitted edits |
 | `:find [query]` | Open recursive fuzzy Finder (`[All]`), optionally pre-filled with `[query]` |
 | `:!<cmd>` | Run `<cmd>` via `$SHELL -c` in the active directory and pause for `<Enter>` |
 | `:!` / `:sh` / `:shell` | Open an interactive `$SHELL` in the active directory |
