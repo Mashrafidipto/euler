@@ -2456,7 +2456,15 @@ impl App {
 
         let mut results = Vec::new();
         for col_idx in self.visible_col_range() {
-            for (row_idx, line) in self.columns[col_idx].lines.iter().enumerate() {
+            let visible_rows: Vec<usize> = if col_idx == self.active_col
+                && let Some(rows) = self.active_filtered_rows()
+            {
+                rows.into_iter().map(|r| r.line_idx).collect()
+            } else {
+                (0..self.columns[col_idx].lines.len()).collect()
+            };
+            for row_idx in visible_rows {
+                let line = &self.columns[col_idx].lines[row_idx];
                 if line.is_current_dir {
                     continue;
                 }
@@ -2530,6 +2538,9 @@ impl App {
 
     /// Move focus and cursor directly to the selected [`FlashMatch`] target and refresh child preview.
     fn jump_to_flash_match(&mut self, m: &FlashMatch) {
+        if m.col_idx != self.active_col {
+            self.active_filter = None;
+        }
         self.active_col = m.col_idx;
         self.active_buffer_mut().cursor_row = m.row_idx;
         self.active_buffer_mut().cursor_col = m.char_col;
@@ -2997,6 +3008,19 @@ impl App {
 
     /// Close group `0` (dropping its dirty panes unless shared by remaining groups) and open `dir`.
     fn close_first_group_and_open(&mut self, dir: &Path) -> Result<()> {
+        // Validate/load the target directory before mutating open groups so a load failure
+        // (e.g., folder deleted or unreadable after confirmation opened) preserves group 0 intact.
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let preloaded = if self.stashed_buffers.contains_key(&canon) {
+            None
+        } else {
+            Some(DirectoryBuffer::load(
+                &canon,
+                self.config.show_hidden,
+                self.config.natural_sort,
+            )?)
+        };
+
         self.stash_active_group();
 
         let closed = self.group_slots.remove(0);
@@ -3014,20 +3038,9 @@ impl App {
             }
         }
 
-        let new_buf = match self.load_or_unstash_buffer(dir) {
-            Ok(b) => b,
-            Err(e) => {
-                // Keep state consistent on unexpected load error by focusing the remaining first group
-                if let Some(g) = self.group_slots.get_mut(0).and_then(Option::take) {
-                    self.columns = g.columns;
-                    self.active_col = g.active_col;
-                    self.view_offset = g.view_offset;
-                    self.active_group = 0;
-                }
-                self.rebalance_all_group_viewports();
-                self.mode = Mode::Normal;
-                return Err(e);
-            }
+        let new_buf = match preloaded {
+            Some(b) => b,
+            None => self.load_or_unstash_buffer(dir)?,
         };
 
         self.push_focused_group(new_buf);
@@ -3556,7 +3569,7 @@ impl App {
                 );
             }
         }
-        self.ensure_child_preview();
+        self.sync_cursor_to_filtered_view(false);
     }
 
     /// Focus or load the child directory column on the right, stashing any closed dirty panes.
@@ -7330,6 +7343,111 @@ mod tests {
         assert_eq!(app.dirty_dir_count(), 1);
         app.execute_colon_command("d", &mut term).unwrap();
         assert!(matches!(app.mode, Mode::DiffModal { .. }));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_flash_respects_active_filter_dotfile_reload_sync_and_failed_5th_split_preserves_group0()
+    {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_audit_fixes_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root = temp_dir.join("root");
+        let sub = root.join("sub_folder");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("sub_target.txt"), "sub").unwrap();
+        fs::write(root.join("alpha.txt"), "a").unwrap();
+        fs::write(root.join("notes.md"), "n").unwrap();
+        fs::write(root.join(".secret_file"), "s").unwrap();
+
+        let g2 = temp_dir.join("g2");
+        let g3 = temp_dir.join("g3");
+        let g4 = temp_dir.join("g4");
+        let g5 = temp_dir.join("g5");
+        for dir in [&g2, &g3, &g4, &g5] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("f.txt"), "f").unwrap();
+        }
+
+        let mut app = App::new(&root, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1. Focus sub_folder so child preview column exists in col 1, apply '/.md' in col 0
+        let sub_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "sub_folder")
+            .unwrap();
+        app.move_cursor_row(sub_pos);
+        assert_eq!(app.columns.len(), 2);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in "*.md".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.active_filter.as_deref(), Some("*.md"));
+
+        // Flash search in filtered pane only matches visible filtered rows in col 0 (never hidden 'alpha.txt')
+        let txt_flash = app.build_flash_matches("alpha");
+        assert!(txt_flash.iter().all(|m| m.col_idx != 0));
+        let sub_flash = app.build_flash_matches("sub_target");
+        assert!(sub_flash.iter().any(|m| m.col_idx == 1));
+        app.jump_to_flash_match(&sub_flash[0]);
+        assert_eq!(app.active_col, 1);
+        assert!(app.active_filter.is_none());
+
+        // 2. Filtering '.secret_file' then toggling dotfiles ('g.') syncs cursor back to visible '.'
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in "secret".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            ".secret_file"
+        );
+        app.config.show_hidden = false;
+        app.reload_clean_columns();
+        assert_eq!(app.active_buffer().cursor_row, 0);
+        assert!(app.active_buffer().current_line().unwrap().is_current_dir);
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // 3. Failing 5th ':e' after ConfirmCloseGroupModal opened preserves Group 0 and its dirty edit
+        let alpha_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "alpha.txt")
+            .unwrap();
+        app.active_buffer_mut().lines[alpha_pos].text = "alpha_dirty.txt".to_string();
+        for dir in [&g2, &g3, &g4] {
+            let cmd = format!("e {}", dir.display());
+            app.execute_colon_command(&cmd, &mut term).unwrap();
+        }
+        assert_eq!(app.group_slots.len(), 4);
+
+        let g5_cmd = format!("e {}", g5.display());
+        app.execute_colon_command(&g5_cmd, &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmCloseGroupModal { .. }));
+
+        // Remove g5 externally before pressing 'y' -> error must keep Group 0 intact
+        fs::remove_dir_all(&g5).unwrap();
+        let res = app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term);
+        assert!(res.is_err());
+        assert_eq!(app.group_slots.len(), 4);
+        assert_eq!(app.dirty_dir_count(), 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
