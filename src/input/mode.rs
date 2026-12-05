@@ -68,6 +68,13 @@ pub enum Mode {
     /// Diff Confirmation Modal: review pending changes across directories before writing to disk.
     ConfirmModal { scroll: usize },
 
+    /// Split-Group Limit Modal: confirm closing the first opened `:e` folder group when opening a 5th.
+    ConfirmCloseGroupModal {
+        first_dir: String,
+        target_dir: std::path::PathBuf,
+        dirty_panes: usize,
+    },
+
     /// Pending Diff Preview Modal (:d): inspect pending changes across directories without committing.
     DiffModal { scroll: usize },
 
@@ -103,7 +110,7 @@ impl Mode {
             Mode::Search { .. } => "SEARCH",
             Mode::Flash { .. } => "FLASH",
             Mode::OpenWith { .. } => "OPEN WITH",
-            Mode::ConfirmModal { .. } => "CONFIRM",
+            Mode::ConfirmModal { .. } | Mode::ConfirmCloseGroupModal { .. } => "CONFIRM",
             Mode::DiffModal { .. } => "DIFF",
             Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
             Mode::FindModal { .. } => "FIND",

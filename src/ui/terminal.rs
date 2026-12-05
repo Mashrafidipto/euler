@@ -16,11 +16,11 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
-const MAX_HELP_LINES: usize = 17;
+const MAX_HELP_LINES: usize = 18;
 
 const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
-    "  Ctrl-h / Ctrl-l Switch visible pane without shifting layout",
+    "  Ctrl-h / Ctrl-l Switch visible pane (crosses :e split groups)",
     "  j / k / gg / G  Move down / up / first / last",
     "  w / b / e       Word forward / backward / end of word",
     "  f<c>/F<c>/;/,   Find char on line forward / backward / repeat",
@@ -35,8 +35,18 @@ const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  gf / gd / gs    Find files / folders / all (:find [query])",
     "  g. / gx / go    Dotfiles / xdg-open / open with program",
     "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
+    "  :e [dir]        Open folder in split workspace group (up to 4)",
     "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
 ];
+
+/// Borrowed view of one open `:e` workspace group for multi-pane rendering.
+pub struct RenderGroup<'a> {
+    pub columns: &'a mut [DirectoryBuffer],
+    pub active_col: usize,
+    pub view_offset: usize,
+    pub budget: usize,
+    pub is_active_group: bool,
+}
 
 /// Terminal wrapper managing raw mode, alternate screen, buffered ANSI output, and modal rendering.
 pub struct Terminal {
@@ -158,22 +168,25 @@ impl Terminal {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
-        columns: &mut [DirectoryBuffer],
-        active_col: usize,
-        view_offset: usize,
+        groups: &mut [RenderGroup<'_>],
+        active_group: usize,
         mode: &Mode,
         pending_plan: Option<&FsPlan>,
         find_session: Option<&FindSession>,
         active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
-        stashed_dirty: usize,
+        total_dirty: usize,
     ) -> Result<()> {
         let (width, height) = self.size();
         if (width, height) != self.last_size {
             self.last_size = (width, height);
             queue!(self.stdout, Clear(ClearType::All))?;
         }
-        if width < 30 || height < 6 || columns.is_empty() {
+        if width < 30
+            || height < 6
+            || groups.is_empty()
+            || groups.get(active_group).is_none_or(|g| g.columns.is_empty())
+        {
             return Ok(());
         }
 
@@ -183,14 +196,28 @@ impl Terminal {
         let status_row = height.saturating_sub(2);
         let cmd_row = height.saturating_sub(1);
 
-        let active_buf = &columns[active_col];
-        let active_dir = active_buf.current_dir.clone();
-        let total_dirty: usize = columns.iter().filter(|c| c.is_dirty()).count() + stashed_dirty;
+        let total_groups = groups.len();
+        let active_col_in_group = groups[active_group]
+            .active_col
+            .min(groups[active_group].columns.len() - 1);
+        let active_group_total_cols = groups[active_group].columns.len();
+        let active_dir = groups[active_group].columns[active_col_in_group]
+            .current_dir
+            .clone();
 
         // 1. Draw Global Top Header
-        self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
+        self.draw_global_header(
+            &active_dir,
+            active_group,
+            total_groups,
+            active_col_in_group,
+            active_group_total_cols,
+            total_dirty,
+            width,
+            header_row,
+        )?;
 
-        // 2. Draw Multi-Column Panes (Up to 4 directories side-by-side)
+        // 2. Draw Multi-Group / Multi-Column Panes (up to 4 panes across open `:e` groups)
         let (
             active_col_x,
             active_prefix_cols,
@@ -198,9 +225,7 @@ impl Terminal {
             active_max_text_cols,
             active_cursor_vis_row,
         ) = self.draw_columns(
-            columns,
-            active_col,
-            view_offset,
+            groups,
             mode,
             active_filter,
             width,
@@ -208,11 +233,15 @@ impl Terminal {
             content_height,
         )?;
 
+        let active_buf = &groups[active_group].columns[active_col_in_group];
+
         // 3. Draw Status Bar
         self.draw_status_bar(
-            &columns[active_col],
-            active_col,
-            columns.len(),
+            active_buf,
+            active_group,
+            total_groups,
+            active_col_in_group,
+            active_group_total_cols,
             mode,
             active_filter,
             active_cursor_vis_row,
@@ -222,7 +251,7 @@ impl Terminal {
 
         // 4. Draw Command Line / Message Bar
         self.draw_command_line(
-            &columns[active_col],
+            active_buf,
             mode,
             active_filter,
             status_msg,
@@ -244,6 +273,19 @@ impl Terminal {
                         height,
                     )?;
                 }
+            }
+            Mode::ConfirmCloseGroupModal {
+                first_dir,
+                target_dir,
+                dirty_panes,
+            } => {
+                self.draw_confirm_close_group_modal(
+                    first_dir,
+                    target_dir,
+                    *dirty_panes,
+                    width,
+                    height,
+                )?;
             }
             Mode::DiffModal { scroll } => {
                 if let Some(plan) = pending_plan {
@@ -297,7 +339,7 @@ impl Terminal {
         // Hardware cursor positioning for Insert / MultiInsert / Command / Search / Flash / OpenWith / FindModal modes
         match mode {
             Mode::Insert | Mode::MultiInsert { .. } => {
-                let active = &columns[active_col];
+                let active = &groups[active_group].columns[active_col_in_group];
                 let visible_chars = active
                     .lines
                     .get(active.cursor_row)
@@ -357,9 +399,12 @@ impl Terminal {
     }
 
     /// Draw global header.
+    #[allow(clippy::too_many_arguments)]
     fn draw_global_header(
         &mut self,
         active_dir: &std::path::Path,
+        active_group: usize,
+        total_groups: usize,
         active_col: usize,
         total_cols: usize,
         total_dirty: usize,
@@ -380,7 +425,17 @@ impl Terminal {
         };
 
         let title = format!(" 📁 {}{}", active_dir.display(), dirty_str);
-        let pane_info = format!("Pane {}/{} ", active_col + 1, total_cols);
+        let pane_info = if total_groups > 1 {
+            format!(
+                "Group {}/{} · Pane {}/{} ",
+                active_group + 1,
+                total_groups,
+                active_col + 1,
+                total_cols
+            )
+        } else {
+            format!("Pane {}/{} ", active_col + 1, total_cols)
+        };
 
         let w = width as usize;
         let pane_cols = str_display_width(&pane_info);
@@ -394,25 +449,38 @@ impl Terminal {
         Ok(())
     }
 
-    /// Render directory panes side-by-side in columns (up to 4 columns in a row).
+    /// Render directory panes side-by-side across all open `:e` workspace groups (up to 4 panes total).
     /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll, active_max_text_cols, active_cursor_vis_row)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_columns(
         &mut self,
-        columns: &mut [DirectoryBuffer],
-        active_col: usize,
-        view_offset: usize,
+        groups: &mut [RenderGroup<'_>],
         mode: &Mode,
         active_filter: Option<(&str, &[FilteredRow])>,
         width: u16,
         start_row: u16,
         content_height: usize,
     ) -> Result<(u16, usize, usize, usize, usize)> {
-        let max_visible_cols = 4.min(columns.len());
-        let max_start = columns.len().saturating_sub(max_visible_cols);
-        let visible_start = view_offset.min(max_start);
-        let visible_end = (visible_start + max_visible_cols).min(columns.len());
-        let num_visible = visible_end - visible_start;
+        let total_groups = groups.len();
+        let mut flat_panes: Vec<(usize, usize, bool)> = Vec::new();
+        for (g_idx, group) in groups.iter().enumerate() {
+            let len = group.columns.len();
+            if len == 0 {
+                continue;
+            }
+            let max_visible = group.budget.max(1).min(len);
+            let max_start = len.saturating_sub(max_visible);
+            let visible_start = group.view_offset.min(max_start);
+            let visible_end = (visible_start + max_visible).min(len);
+            for (offset_idx, col_idx) in (visible_start..visible_end).enumerate() {
+                flat_panes.push((g_idx, col_idx, offset_idx == 0));
+            }
+        }
+
+        let num_visible = flat_panes.len();
+        if num_visible == 0 {
+            return Ok((0, 7, 0, 0, 0));
+        }
 
         let total_sep_width = (num_visible as u16).saturating_sub(1);
         let base_col_width = (width.saturating_sub(total_sep_width)) / (num_visible as u16);
@@ -423,20 +491,23 @@ impl Terminal {
         let mut active_max_text_cols = 0;
         let mut active_cursor_vis_row = 0;
 
-        for (v_idx, col_idx) in (visible_start..visible_end).enumerate() {
+        for (v_idx, &(g_idx, col_idx, first_in_group)) in flat_panes.iter().enumerate() {
             let col_x = v_idx as u16 * (base_col_width + 1);
             let col_width = if v_idx + 1 == num_visible {
                 width.saturating_sub(col_x)
             } else {
                 base_col_width
             };
-            let is_active = col_idx == active_col;
+
+            let is_active_group = groups[g_idx].is_active_group;
+            let group_active_col = groups[g_idx].active_col;
+            let is_active = is_active_group && col_idx == group_active_col;
 
             if is_active {
                 active_screen_x = col_x;
             }
 
-            let buf = &mut columns[col_idx];
+            let buf = &mut groups[g_idx].columns[col_idx];
             let filtered_slice = if is_active {
                 active_filter.map(|(_, rows)| rows)
             } else {
@@ -469,6 +540,11 @@ impl Terminal {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "/".to_string());
 
+            let group_tag = if total_groups > 1 && first_in_group {
+                format!(" [G{}]", g_idx + 1)
+            } else {
+                String::new()
+            };
             let filter_badge = if is_active && let Some((pat, rows)) = active_filter {
                 let matched = rows
                     .iter()
@@ -480,7 +556,7 @@ impl Terminal {
                 String::new()
             };
             let dirty_mark = if buf.is_dirty() { " [+]" } else { "" };
-            let title = format!(" 📂 {}{}{}", folder_name, filter_badge, dirty_mark);
+            let title = format!("{} 📂 {}{}{}", group_tag, folder_name, filter_badge, dirty_mark);
 
             if is_active {
                 queue!(
@@ -634,12 +710,16 @@ impl Terminal {
                 } else {
                     0
                 };
-                let flash_on_line: Vec<&FlashMatch> = match mode {
-                    Mode::Flash { matches, .. } => matches
-                        .iter()
-                        .filter(|m| m.col_idx == col_idx && m.row_idx == line_idx)
-                        .collect(),
-                    _ => Vec::new(),
+                let flash_on_line: Vec<&FlashMatch> = if is_active_group {
+                    match mode {
+                        Mode::Flash { matches, .. } => matches
+                            .iter()
+                            .filter(|m| m.col_idx == col_idx && m.row_idx == line_idx)
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
                 };
 
                 self.draw_line_text(
@@ -660,15 +740,21 @@ impl Terminal {
                 )?;
             }
 
-            // Draw vertical separator on the right (except for rightmost visible column)
+            // Draw vertical separator on the right (use distinct divider across different ':e' groups)
             if v_idx + 1 < num_visible {
+                let next_group = flat_panes[v_idx + 1].0;
+                let (sep_ch, sep_fg) = if next_group != g_idx {
+                    ("║", self.theme.border_color)
+                } else {
+                    ("│", Color::DarkGrey)
+                };
                 let sep_x = col_x + col_width;
                 for row_y in start_row..start_row + content_height as u16 {
                     queue!(
                         self.stdout,
                         MoveTo(sep_x, row_y),
-                        SetForegroundColor(Color::DarkGrey),
-                        Print("│"),
+                        SetForegroundColor(sep_fg),
+                        Print(sep_ch),
                         ResetColor
                     )?;
                 }
@@ -894,6 +980,8 @@ impl Terminal {
     fn draw_status_bar(
         &mut self,
         active_buffer: &DirectoryBuffer,
+        active_group: usize,
+        total_groups: usize,
         active_col: usize,
         total_cols: usize,
         mode: &Mode,
@@ -910,7 +998,9 @@ impl Terminal {
             Mode::Search { .. } => (Color::Blue, Color::White),
             Mode::Flash { .. } => (Color::Magenta, Color::White),
             Mode::OpenWith { .. } => (Color::Yellow, Color::Black),
-            Mode::ConfirmModal { .. } => (Color::Red, Color::White),
+            Mode::ConfirmModal { .. } | Mode::ConfirmCloseGroupModal { .. } => {
+                (Color::Red, Color::White)
+            }
             Mode::DiffModal { .. } => (Color::Blue, Color::White),
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
             Mode::FindModal { .. } => (Color::Blue, Color::White),
@@ -949,7 +1039,17 @@ impl Terminal {
         } else {
             format!(" {} items ", total_items)
         };
-        let col_info = format!(" Column {}/{} ", active_col + 1, total_cols);
+        let col_info = if total_groups > 1 {
+            format!(
+                " Group {}/{} · Column {}/{} ",
+                active_group + 1,
+                total_groups,
+                active_col + 1,
+                total_cols
+            )
+        } else {
+            format!(" Column {}/{} ", active_col + 1, total_cols)
+        };
         let pos_info = format!(
             " Ln {}, Col {} ",
             active_cursor_vis_row + 1,
@@ -1365,6 +1465,111 @@ impl Terminal {
         )?;
 
         let footer = safe_truncate(" [1] Convert  [2] Wrap  [r] Rename  [n / Esc] Cancel ", inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::White),
+            Print(format!("{:^width$}", footer, width = inner_w)),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("└"),
+            Print("─".repeat(inner_w)),
+            Print("┘"),
+            ResetColor
+        )?;
+
+        Ok(())
+    }
+
+    /// Draw confirmation modal when opening a 5th `:e` split requires closing the 1st group.
+    fn draw_confirm_close_group_modal(
+        &mut self,
+        first_dir: &str,
+        target_dir: &std::path::Path,
+        dirty_panes: usize,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let box_w = (width.saturating_sub(8)).min(78) as usize;
+        let box_h = 8usize.min(height as usize);
+        if box_w < 24 || box_h < 7 {
+            return Ok(());
+        }
+
+        let start_x = (width as usize).saturating_sub(box_w) / 2;
+        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        let inner_w = box_w - 2;
+
+        let title = safe_truncate(" 4 Folder Splits Already Open (:e) ", inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, start_y as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("┌"),
+            Print(format!("{:─^width$}", title, width = inner_w)),
+            Print("┐")
+        )?;
+
+        let prompt_line = format!(" Close 1st group: {}", first_dir);
+        let open_line = format!(" And open:        {}", target_dir.display());
+        let warn_line = if dirty_panes > 0 {
+            (
+                Color::Red,
+                format!(
+                    " Warning: 1st group has {} unsaved pane(s) that will be discarded!",
+                    dirty_panes
+                ),
+            )
+        } else {
+            (
+                Color::DarkGrey,
+                " The 1st opened group has no unsaved edits.".to_string(),
+            )
+        };
+
+        let body = [
+            (Color::White, prompt_line),
+            (Color::Cyan, open_line),
+            warn_line,
+            (Color::White, String::new()),
+        ];
+
+        for (i, (fg, text)) in body.iter().enumerate() {
+            if i >= box_h - 4 {
+                break;
+            }
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, (start_y + 1 + i) as u16),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│"),
+                SetForegroundColor(*fg),
+                Print(safe_pad_truncate(text, inner_w)),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+        }
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let footer = safe_truncate(" [y / Enter] Close 1st & Open    [n / Esc] Cancel ", inner_w);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),

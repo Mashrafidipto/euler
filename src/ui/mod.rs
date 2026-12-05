@@ -3,4 +3,4 @@
 pub mod terminal;
 pub mod theme;
 
-pub use terminal::Terminal;
+pub use terminal::{RenderGroup, Terminal};

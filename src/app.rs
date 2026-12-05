@@ -12,7 +12,7 @@ use crate::input::{
     visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FlashMatch, LineMotion,
     Mode,
 };
-use crate::ui::Terminal;
+use crate::ui::{RenderGroup, Terminal};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, HashSet};
@@ -26,6 +26,24 @@ use std::time::{Duration, Instant};
 
 const MAX_COLUMNS: usize = 4;
 
+/// Visible column budget allocated to group `group_idx` out of `total_groups` (at most 4 total panes).
+pub fn group_pane_budget(group_idx: usize, total_groups: usize) -> usize {
+    match total_groups {
+        0 | 1 => MAX_COLUMNS,
+        2 => 2,
+        3 => usize::from(group_idx == 0) + 1,
+        _ => 1,
+    }
+}
+
+/// Directory column stack owned by one opened `:e` workspace group.
+#[derive(Debug, Clone)]
+pub struct PaneGroup {
+    pub columns: Vec<DirectoryBuffer>,
+    pub active_col: usize,
+    pub view_offset: usize,
+}
+
 /// An item stored in the Euler clipboard from a delete (cut) or yank (copy) operation.
 #[derive(Debug, Clone)]
 pub struct ClipboardItem {
@@ -38,6 +56,8 @@ pub struct ClipboardItem {
 pub enum GlobalUndoEntry {
     BufferEdit {
         columns: Vec<DirectoryBuffer>,
+        group_slots: Vec<Option<PaneGroup>>,
+        active_group: usize,
         stashed_buffers: BTreeMap<PathBuf, DirectoryBuffer>,
         active_col: usize,
         view_offset: usize,
@@ -51,8 +71,15 @@ pub enum GlobalUndoEntry {
 
 /// Top-level application state owning open directory columns, editing modes, clipboards, and global undo/redo history.
 pub struct App {
-    /// Active directory columns open side-by-side (up to 4 in a row like mini.files).
+    /// Active directory columns open side-by-side in the focused workspace group.
     pub columns: Vec<DirectoryBuffer>,
+
+    /// All open `:e` workspace groups (`group_slots[active_group]` is `None` because its live state
+    /// lives directly in `columns`, `active_col`, and `view_offset`).
+    pub group_slots: Vec<Option<PaneGroup>>,
+
+    /// Index of the focused workspace group in `group_slots`.
+    pub active_group: usize,
 
     /// Dirty directory buffers closed/replaced during navigation, preserved in memory until `:w`.
     pub stashed_buffers: BTreeMap<PathBuf, DirectoryBuffer>,
@@ -88,6 +115,8 @@ impl App {
         let (opener_tx, opener_rx) = mpsc::channel();
         let mut app = Self {
             columns: vec![root_buffer],
+            group_slots: vec![None],
+            active_group: 0,
             stashed_buffers: BTreeMap::new(),
             active_col: 0,
             view_offset: 0,
@@ -157,10 +186,156 @@ impl App {
         DirectoryBuffer::load(&canon, self.config.show_hidden, self.config.natural_sort)
     }
 
-    /// Count all dirty directory buffers across visible panes and stashed background buffers.
+    /// Iterate over all live open buffers across every open `:e` group.
+    fn all_open_columns(&self) -> impl Iterator<Item = &DirectoryBuffer> {
+        self.columns.iter().chain(
+            self.group_slots
+                .iter()
+                .filter_map(|slot| slot.as_ref())
+                .flat_map(|g| g.columns.iter()),
+        )
+    }
+
+    /// Count unique dirty directories across all open groups and stashed background buffers.
     fn dirty_dir_count(&self) -> usize {
-        self.columns.iter().filter(|c| c.is_dirty()).count()
-            + self.stashed_buffers.values().filter(|c| c.is_dirty()).count()
+        let mut seen: HashSet<&PathBuf> = HashSet::new();
+        for col in self.all_open_columns().chain(self.stashed_buffers.values()) {
+            if col.is_dirty() {
+                seen.insert(&col.current_dir);
+            }
+        }
+        seen.len()
+    }
+
+    /// Pane budget currently allocated to the active workspace group.
+    fn active_group_budget(&self) -> usize {
+        group_pane_budget(self.active_group, self.group_slots.len())
+    }
+
+    /// Visible range `[start..end)` inside a column list given its viewport offset and budget.
+    fn group_visible_range(
+        len: usize,
+        view_offset: usize,
+        budget: usize,
+    ) -> std::ops::Range<usize> {
+        let max_visible = budget.min(len);
+        let max_start = len.saturating_sub(max_visible);
+        let start = view_offset.min(max_start);
+        let end = (start + max_visible).min(len);
+        start..end
+    }
+
+    /// Compute a valid sliding `view_offset` keeping `active_col` visible within `budget` panes.
+    fn compute_view_offset(
+        len: usize,
+        active_col: usize,
+        cur_offset: usize,
+        budget: usize,
+    ) -> usize {
+        if budget <= 1 {
+            return active_col.min(len.saturating_sub(1));
+        }
+        if len <= budget {
+            return 0;
+        }
+        let max_offset = len - budget;
+        let mut offset = cur_offset.min(max_offset);
+        if active_col >= offset + budget - 1 && offset < max_offset {
+            offset = (active_col + 2 - budget).min(max_offset);
+        }
+        if active_col <= offset && offset > 0 {
+            offset = active_col.saturating_sub(1);
+        }
+        if active_col < offset {
+            offset = active_col;
+        } else if active_col >= offset + budget {
+            offset = active_col + 1 - budget;
+        }
+        offset.min(max_offset)
+    }
+
+    /// Re-clamp `view_offset` on all open `:e` groups after budgets change.
+    fn rebalance_all_group_viewports(&mut self) {
+        let total = self.group_slots.len();
+        let active_budget = group_pane_budget(self.active_group, total);
+        self.view_offset = Self::compute_view_offset(
+            self.columns.len(),
+            self.active_col,
+            self.view_offset,
+            active_budget,
+        );
+        for (g_idx, slot) in self.group_slots.iter_mut().enumerate() {
+            if let Some(g) = slot {
+                let budget = group_pane_budget(g_idx, total);
+                g.view_offset = Self::compute_view_offset(
+                    g.columns.len(),
+                    g.active_col,
+                    g.view_offset,
+                    budget,
+                );
+            }
+        }
+    }
+
+    /// Switch focus to workspace group `target_idx`, swapping live state with `group_slots`.
+    fn focus_group(&mut self, target_idx: usize) {
+        if target_idx == self.active_group || target_idx >= self.group_slots.len() {
+            return;
+        }
+        let outgoing = PaneGroup {
+            columns: std::mem::take(&mut self.columns),
+            active_col: self.active_col,
+            view_offset: self.view_offset,
+        };
+        let Some(incoming) = self.group_slots[target_idx].take() else {
+            self.columns = outgoing.columns;
+            return;
+        };
+        self.group_slots[self.active_group] = Some(outgoing);
+        self.columns = incoming.columns;
+        self.active_col = incoming.active_col.min(self.columns.len().saturating_sub(1));
+        self.view_offset = incoming.view_offset;
+        self.active_group = target_idx;
+        self.active_filter = None;
+    }
+
+    /// Move focus left (`right == false`, Ctrl-h) or right (`Ctrl-l`) across all currently visible panes
+    /// on screen, crossing `:e` workspace group boundaries seamlessly without changing pane layouts.
+    fn move_visible_pane_focus(&mut self, right: bool) {
+        let total = self.group_slots.len();
+        let mut flat: Vec<(usize, usize)> = Vec::new();
+        for (g_idx, slot) in self.group_slots.iter().enumerate() {
+            let budget = group_pane_budget(g_idx, total);
+            let (len, offset) = match slot {
+                Some(g) => (g.columns.len(), g.view_offset),
+                None => (self.columns.len(), self.view_offset),
+            };
+            for c_idx in Self::group_visible_range(len, offset, budget) {
+                flat.push((g_idx, c_idx));
+            }
+        }
+        let Some(pos) = flat
+            .iter()
+            .position(|&(g, c)| g == self.active_group && c == self.active_col)
+        else {
+            return;
+        };
+        let target = if right {
+            flat.get(pos + 1).copied()
+        } else if pos > 0 {
+            flat.get(pos - 1).copied()
+        } else {
+            None
+        };
+        if let Some((tg, tc)) = target {
+            if tg == self.active_group {
+                self.active_col = tc;
+                self.active_filter = None;
+            } else {
+                self.focus_group(tg);
+                self.active_col = tc;
+            }
+        }
     }
 
     /// Ensure the column to the right shows the directory under the active cursor.
@@ -215,36 +390,11 @@ impl App {
         // Adjacent columns are only updated when the cursor moves to a new folder.
     }
 
-    /// Slide the 4-column viewport (`view_offset`) so that when 4 folders are open and
-    /// navigating deeper, the 1st folder hides and the new one shows on the right, keeping
-    /// the active cursor in screen column 2 or 3 whenever adjacent columns exist.
+    /// Slide the active group's viewport (`view_offset`) within its allocated pane budget.
     fn adjust_viewport_for_active_col(&mut self) {
-        if self.columns.len() <= MAX_COLUMNS {
-            self.view_offset = 0;
-            return;
-        }
-
-        let max_offset = self.columns.len() - MAX_COLUMNS;
-
-        // Moving right onto the 4th visible slot while another folder exists on the right:
-        // shift viewport right so cursor stays in column 3.
-        if self.active_col >= self.view_offset + MAX_COLUMNS - 1 && self.view_offset < max_offset {
-            self.view_offset = (self.active_col + 2 - MAX_COLUMNS).min(max_offset);
-        }
-
-        // Moving left onto the 1st visible slot while parent folders exist to the left:
-        // shift viewport left so cursor stays in column 2.
-        if self.active_col <= self.view_offset && self.view_offset > 0 {
-            self.view_offset = self.active_col.saturating_sub(1);
-        }
-
-        // Hard clamp to keep active_col inside the visible window
-        if self.active_col < self.view_offset {
-            self.view_offset = self.active_col;
-        } else if self.active_col >= self.view_offset + MAX_COLUMNS {
-            self.view_offset = self.active_col + 1 - MAX_COLUMNS;
-        }
-        self.view_offset = self.view_offset.min(max_offset);
+        let budget = self.active_group_budget();
+        self.view_offset =
+            Self::compute_view_offset(self.columns.len(), self.active_col, self.view_offset, budget);
     }
 
     /// Main application loop with event-driven rendering.
@@ -269,7 +419,7 @@ impl App {
 
             if needs_render {
                 terminal.cursorline = self.config.cursorline;
-                let stashed_dirty = self.stashed_buffers.values().filter(|c| c.is_dirty()).count();
+                let total_dirty = self.dirty_dir_count();
                 let filter_view = self
                     .current_filter_query()
                     .map(str::to_string)
@@ -277,16 +427,44 @@ impl App {
                 let active_filter_ref = filter_view
                     .as_ref()
                     .map(|(q, rows)| (q.as_str(), rows.as_slice()));
+                let total_groups = self.group_slots.len();
+                let active_group = self.active_group;
+                let active_col = self.active_col;
+                let active_view_offset = self.view_offset;
+                let mut active_cols_opt = Some(&mut self.columns);
+                let mut render_groups: Vec<RenderGroup<'_>> = Vec::with_capacity(total_groups);
+                for (g_idx, slot) in self.group_slots.iter_mut().enumerate() {
+                    let budget = group_pane_budget(g_idx, total_groups);
+                    match slot {
+                        Some(g) => render_groups.push(RenderGroup {
+                            columns: &mut g.columns,
+                            active_col: g.active_col,
+                            view_offset: g.view_offset,
+                            budget,
+                            is_active_group: false,
+                        }),
+                        None => {
+                            if let Some(cols) = active_cols_opt.take() {
+                                render_groups.push(RenderGroup {
+                                    columns: cols,
+                                    active_col,
+                                    view_offset: active_view_offset,
+                                    budget,
+                                    is_active_group: g_idx == active_group,
+                                });
+                            }
+                        }
+                    }
+                }
                 terminal.render(
-                    &mut self.columns,
-                    self.active_col,
-                    self.view_offset,
+                    &mut render_groups,
+                    active_group,
                     &self.mode,
                     self.pending_plan.as_ref(),
                     self.find_session.as_ref(),
                     active_filter_ref,
                     status_msg.as_deref(),
-                    stashed_dirty,
+                    total_dirty,
                 )?;
                 needs_render = false;
             }
@@ -394,6 +572,13 @@ impl App {
                 let s = *scroll;
                 self.handle_confirm_modal(key, s, terminal)?;
             }
+            Mode::ConfirmCloseGroupModal {
+                target_dir,
+                ..
+            } => {
+                let target = target_dir.clone();
+                self.handle_confirm_close_group_modal(key, &target)?;
+            }
             Mode::DiffModal { scroll } => {
                 let s = *scroll;
                 self.handle_diff_modal(key, s, terminal)?;
@@ -435,19 +620,12 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::ALT)
         {
             match key.code {
-                // Ctrl-h / Ctrl-l: move cursor focus between visible columns WITHOUT changing layout
+                // Ctrl-h / Ctrl-l: move cursor focus across visible panes (including split ':e' groups)
                 KeyCode::Char('h') => {
-                    if self.active_col > self.view_offset {
-                        self.active_filter = None;
-                        self.active_col -= 1;
-                    }
+                    self.move_visible_pane_focus(false);
                 }
                 KeyCode::Char('l') => {
-                    let visible_end = (self.view_offset + MAX_COLUMNS).min(self.columns.len());
-                    if self.active_col + 1 < visible_end {
-                        self.active_filter = None;
-                        self.active_col += 1;
-                    }
+                    self.move_visible_pane_focus(true);
                 }
                 // Scrolling: Ctrl-d / Ctrl-u
                 KeyCode::Char('d') => {
@@ -1939,8 +2117,8 @@ impl App {
         let mut combined_actions = Vec::new();
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
-        for col in self.columns.iter().chain(self.stashed_buffers.values()) {
-            if seen_dirs.insert(col.current_dir.clone()) && col.is_dirty() {
+        for col in self.all_open_columns().chain(self.stashed_buffers.values()) {
+            if col.is_dirty() && seen_dirs.insert(col.current_dir.clone()) {
                 let actions = compute_diff_actions(&col.current_dir, &col.baseline, &col.lines)?;
                 combined_actions.extend(actions);
             }
@@ -1995,6 +2173,18 @@ impl App {
             } else {
                 self.run_in_terminal_shell(Some(shell_cmd), terminal)?;
             }
+            return Ok(());
+        }
+
+        if trimmed == "e" || trimmed == "edit" {
+            self.handle_edit_folder_command(None)?;
+            return Ok(());
+        }
+        if let Some(arg) = trimmed
+            .strip_prefix("e ")
+            .or_else(|| trimmed.strip_prefix("edit "))
+        {
+            self.handle_edit_folder_command(Some(arg))?;
             return Ok(());
         }
 
@@ -2231,13 +2421,13 @@ impl App {
         Ok(())
     }
 
-    /// Range of column indices currently visible in the 4-column viewport.
+    /// Range of column indices currently visible in the active group's pane budget.
     pub fn visible_col_range(&self) -> std::ops::Range<usize> {
-        let max_visible = MAX_COLUMNS.min(self.columns.len());
-        let max_start = self.columns.len().saturating_sub(max_visible);
-        let start = self.view_offset.min(max_start);
-        let end = (start + max_visible).min(self.columns.len());
-        start..end
+        Self::group_visible_range(
+            self.columns.len(),
+            self.view_offset,
+            self.active_group_budget(),
+        )
     }
 
     /// Fold a string with full Unicode case folding paired with original character indices.
@@ -2652,6 +2842,201 @@ impl App {
         }
         let max_scroll = terminal.plan_modal_max_scroll(len);
         Self::advance_scroll(scroll, delta, max_scroll)
+    }
+
+    /// Confirm closing the first opened `:e` folder group before opening a 5th split.
+    fn handle_confirm_close_group_modal(
+        &mut self,
+        key: KeyEvent,
+        target_dir: &Path,
+    ) -> Result<()> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                self.close_first_group_and_open(target_dir)?;
+            }
+            KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::Normal;
+                self.set_status("Cancelled opening folder");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Inspect columns belonging to group `g_idx`.
+    fn group_columns(&self, g_idx: usize) -> &[DirectoryBuffer] {
+        if g_idx == self.active_group {
+            &self.columns
+        } else if let Some(Some(g)) = self.group_slots.get(g_idx) {
+            &g.columns
+        } else {
+            &[]
+        }
+    }
+
+    /// Resolve `:e [folder]` argument (or folder under cursor when omitted) to a canonical directory path.
+    fn resolve_edit_folder_target(&mut self, arg: Option<&str>) -> Option<PathBuf> {
+        if let Some(raw_arg) = arg {
+            let mut pat = raw_arg.trim();
+            if pat.len() >= 2
+                && ((pat.starts_with('"') && pat.ends_with('"'))
+                    || (pat.starts_with('\'') && pat.ends_with('\'')))
+            {
+                pat = &pat[1..pat.len() - 1];
+            }
+            if pat.is_empty() {
+                return self.resolve_edit_folder_target(None);
+            }
+            let home = resolve_home_dir();
+            let expanded = expand_tilde(pat, home.as_deref());
+            let candidate = Path::new(&expanded);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                self.active_buffer().current_dir.join(candidate)
+            };
+            match std::fs::metadata(&joined) {
+                Ok(meta) if meta.is_dir() => Some(joined.canonicalize().unwrap_or(joined)),
+                Ok(_) => {
+                    self.set_status(format!("Error: '{}' is not a directory", pat));
+                    None
+                }
+                Err(e) => {
+                    self.set_status(format!("Error: cannot open folder '{}': {}", pat, e));
+                    None
+                }
+            }
+        } else {
+            if self
+                .active_buffer()
+                .current_line()
+                .is_some_and(|l| l.is_current_dir)
+            {
+                return Some(self.active_buffer().current_dir.clone());
+            }
+            if !self
+                .active_buffer()
+                .current_line()
+                .is_some_and(|l| l.is_dir() || l.is_symlink())
+            {
+                self.set_status("Error: usage :e <folder> (or place cursor on a folder)");
+                return None;
+            }
+            let resolved = self.resolve_selected_target()?;
+            if resolved.is_dir() {
+                Some(resolved)
+            } else {
+                self.set_status("Error: usage :e <folder> (or place cursor on a folder)");
+                None
+            }
+        }
+    }
+
+    /// Handle `:e [folder]` / `:edit [folder]`: divide panes `[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`,
+    /// prompting to close the first opened group when a 5th split is requested.
+    fn handle_edit_folder_command(&mut self, arg: Option<&str>) -> Result<()> {
+        let Some(target_dir) = self.resolve_edit_folder_target(arg) else {
+            self.mode = Mode::Normal;
+            return Ok(());
+        };
+
+        if self.group_slots.len() < MAX_COLUMNS {
+            self.open_folder_in_new_group(&target_dir)?;
+            self.mode = Mode::Normal;
+        } else {
+            let g0_cols = self.group_columns(0);
+            let dirty_panes = g0_cols.iter().filter(|c| c.is_dirty()).count();
+            let first_dir = g0_cols
+                .first()
+                .map(|c| c.current_dir.display().to_string())
+                .unwrap_or_else(|| "group 1".to_string());
+            self.mode = Mode::ConfirmCloseGroupModal {
+                first_dir,
+                target_dir,
+                dirty_panes,
+            };
+        }
+        Ok(())
+    }
+
+    /// Park the currently active group back into its slot before switching or removing a group.
+    fn stash_active_group(&mut self) {
+        let outgoing = PaneGroup {
+            columns: std::mem::take(&mut self.columns),
+            active_col: self.active_col,
+            view_offset: self.view_offset,
+        };
+        self.group_slots[self.active_group] = Some(outgoing);
+    }
+
+    /// Append `new_buf` as the newly focused last workspace group and rebalance budgets.
+    fn push_focused_group(&mut self, new_buf: DirectoryBuffer) {
+        self.active_filter = None;
+        self.columns = vec![new_buf];
+        self.active_col = 0;
+        self.view_offset = 0;
+        self.group_slots.push(None);
+        self.active_group = self.group_slots.len() - 1;
+        self.ensure_child_preview();
+        self.rebalance_all_group_viewports();
+    }
+
+    /// Append `dir` as a new `:e` workspace group and focus it cleanly.
+    fn open_folder_in_new_group(&mut self, dir: &Path) -> Result<()> {
+        let new_buf = self.load_or_unstash_buffer(dir)?;
+        self.stash_active_group();
+        self.push_focused_group(new_buf);
+        self.set_status(format!(
+            "Opened '{}' in group {}/{}",
+            dir.display(),
+            self.active_group + 1,
+            self.group_slots.len()
+        ));
+        Ok(())
+    }
+
+    /// Close group `0` (dropping its dirty panes unless shared by remaining groups) and open `dir`.
+    fn close_first_group_and_open(&mut self, dir: &Path) -> Result<()> {
+        self.stash_active_group();
+
+        let closed = self.group_slots.remove(0);
+        let remaining_dirs: HashSet<PathBuf> = self
+            .group_slots
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .flat_map(|g| g.columns.iter().map(|c| c.current_dir.clone()))
+            .collect();
+        if let Some(removed) = closed {
+            for col in removed.columns {
+                if !remaining_dirs.contains(&col.current_dir) {
+                    self.stashed_buffers.remove(&col.current_dir);
+                }
+            }
+        }
+
+        let new_buf = match self.load_or_unstash_buffer(dir) {
+            Ok(b) => b,
+            Err(e) => {
+                // Keep state consistent on unexpected load error by focusing the remaining first group
+                if let Some(g) = self.group_slots.get_mut(0).and_then(Option::take) {
+                    self.columns = g.columns;
+                    self.active_col = g.active_col;
+                    self.view_offset = g.view_offset;
+                    self.active_group = 0;
+                }
+                self.rebalance_all_group_viewports();
+                self.mode = Mode::Normal;
+                return Err(e);
+            }
+        };
+
+        self.push_focused_group(new_buf);
+        self.mode = Mode::Normal;
+        self.set_status(format!(
+            "Closed 1st group and opened '{}'",
+            dir.display()
+        ));
+        Ok(())
     }
 
     /// Diff Confirmation Modal event dispatching.
@@ -3120,25 +3505,57 @@ impl App {
         Ok(())
     }
 
-    /// Reload all unmodified columns from disk, prune deleted right-hand clean panes, and refresh child preview.
-    fn reload_clean_columns(&mut self) {
-        let show_hidden = self.config.show_hidden;
-        let natural_sort = self.config.natural_sort;
+    /// Reload clean panes in one group, pruning deleted child columns cleanly.
+    fn reload_clean_group(
+        cols: &mut Vec<DirectoryBuffer>,
+        active_col: &mut usize,
+        view_offset: &mut usize,
+        budget: usize,
+        show_hidden: bool,
+        natural_sort: bool,
+    ) {
         let mut idx = 0usize;
-        while idx < self.columns.len() {
-            if !self.columns[idx].is_dirty()
-                && self.columns[idx].reload(show_hidden, natural_sort).is_err()
-                && idx > 0
+        while idx < cols.len() {
+            if !cols[idx].is_dirty() && cols[idx].reload(show_hidden, natural_sort).is_err() && idx > 0
             {
-                self.columns.remove(idx);
+                cols.remove(idx);
                 continue;
             }
             idx += 1;
         }
-        if !self.columns.is_empty() {
-            self.active_col = self.active_col.min(self.columns.len() - 1);
+        if !cols.is_empty() {
+            *active_col = (*active_col).min(cols.len() - 1);
         }
-        self.adjust_viewport_for_active_col();
+        *view_offset = Self::compute_view_offset(cols.len(), *active_col, *view_offset, budget);
+    }
+
+    /// Reload all unmodified columns across all open groups, pruning deleted child panes and refreshing preview.
+    fn reload_clean_columns(&mut self) {
+        let show_hidden = self.config.show_hidden;
+        let natural_sort = self.config.natural_sort;
+        let total = self.group_slots.len();
+        let active_budget = self.active_group_budget();
+        Self::reload_clean_group(
+            &mut self.columns,
+            &mut self.active_col,
+            &mut self.view_offset,
+            active_budget,
+            show_hidden,
+            natural_sort,
+        );
+        for (g_idx, slot) in self.group_slots.iter_mut().enumerate() {
+            if let Some(g) = slot {
+                let budget = group_pane_budget(g_idx, total);
+                Self::reload_clean_group(
+                    &mut g.columns,
+                    &mut g.active_col,
+                    &mut g.view_offset,
+                    budget,
+                    show_hidden,
+                    natural_sort,
+                );
+            }
+        }
         self.ensure_child_preview();
     }
 
@@ -3180,10 +3597,12 @@ impl App {
         self.redo_history.clear();
     }
 
-    /// Capture a full snapshot of columns, stashed buffers, viewport focus, and clipboards as a [`GlobalUndoEntry::BufferEdit`].
+    /// Capture a full snapshot of columns, split groups, stashed buffers, focus, and clipboards.
     fn capture_buffer_snapshot(&self) -> GlobalUndoEntry {
         GlobalUndoEntry::BufferEdit {
             columns: self.columns.clone(),
+            group_slots: self.group_slots.clone(),
+            active_group: self.active_group,
             stashed_buffers: self.stashed_buffers.clone(),
             active_col: self.active_col,
             view_offset: self.view_offset,
@@ -3197,6 +3616,8 @@ impl App {
         let current = self.capture_buffer_snapshot();
         if let GlobalUndoEntry::BufferEdit {
             columns,
+            group_slots,
+            active_group,
             stashed_buffers,
             active_col,
             view_offset,
@@ -3205,12 +3626,14 @@ impl App {
         } = entry
         {
             self.columns = columns;
+            self.group_slots = group_slots;
+            self.active_group = active_group;
             self.stashed_buffers = stashed_buffers;
             self.active_col = active_col;
             self.view_offset = view_offset;
             self.clipboard = clipboard;
             self.text_clipboard = text_clipboard;
-            self.adjust_viewport_for_active_col();
+            self.rebalance_all_group_viewports();
         }
         current
     }
@@ -3220,7 +3643,7 @@ impl App {
         let prev_loc = self
             .columns
             .get(self.active_col)
-            .map(|c| (self.active_col, c.current_dir.clone()));
+            .map(|c| (self.active_group, self.active_col, c.current_dir.clone()));
         match self.undo_history.pop() {
             Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
                 let prev = self.restore_buffer_snapshot(entry);
@@ -3228,7 +3651,7 @@ impl App {
                 let cur_loc = self
                     .columns
                     .get(self.active_col)
-                    .map(|c| (self.active_col, c.current_dir.clone()));
+                    .map(|c| (self.active_group, self.active_col, c.current_dir.clone()));
                 if prev_loc != cur_loc {
                     self.active_filter = None;
                 } else {
@@ -3261,7 +3684,7 @@ impl App {
         let prev_loc = self
             .columns
             .get(self.active_col)
-            .map(|c| (self.active_col, c.current_dir.clone()));
+            .map(|c| (self.active_group, self.active_col, c.current_dir.clone()));
         match self.redo_history.pop() {
             Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
                 let prev = self.restore_buffer_snapshot(entry);
@@ -3269,7 +3692,7 @@ impl App {
                 let cur_loc = self
                     .columns
                     .get(self.active_col)
-                    .map(|c| (self.active_col, c.current_dir.clone()));
+                    .map(|c| (self.active_group, self.active_col, c.current_dir.clone()));
                 if prev_loc != cur_loc {
                     self.active_filter = None;
                 } else {
@@ -3347,14 +3770,18 @@ impl App {
         Ok(())
     }
 
-    /// Reload open directory columns after a disk transaction (`:w`, `u`, `Ctrl-r`),
-    /// pruning any child columns whose directories were deleted or renamed.
-    fn reload_columns_after_fs_change(&mut self) {
-        let show_hidden = self.config.show_hidden;
-        let natural_sort = self.config.natural_sort;
-
+    /// Reload one group's column chain after disk changes, walking up to an existing parent if col 0 disappeared.
+    /// Returns `true` when col 0 fell back to an ancestor directory.
+    fn reload_group_after_fs_change(
+        cols: &mut Vec<DirectoryBuffer>,
+        active_col: &mut usize,
+        view_offset: &mut usize,
+        budget: usize,
+        show_hidden: bool,
+        natural_sort: bool,
+    ) -> bool {
         let mut valid_len = 0;
-        for col in &mut self.columns {
+        for col in cols.iter_mut() {
             if col.reload(show_hidden, natural_sort).is_ok() {
                 valid_len += 1;
             } else {
@@ -3362,9 +3789,10 @@ impl App {
             }
         }
 
-        if valid_len == 0 && !self.columns.is_empty() {
-            // Walk up to nearest existing parent if column 0 was deleted/renamed
-            let mut probe = self.columns[0].current_dir.clone();
+        let mut fell_back = false;
+        if valid_len == 0 && !cols.is_empty() {
+            fell_back = true;
+            let mut probe = cols[0].current_dir.clone();
             while !probe.is_dir() {
                 if let Some(p) = probe.parent() {
                     probe = p.to_path_buf();
@@ -3373,17 +3801,50 @@ impl App {
                 }
             }
             if let Ok(buf) = DirectoryBuffer::load(&probe, show_hidden, natural_sort) {
-                self.columns = vec![buf];
-                self.active_filter = None;
+                *cols = vec![buf];
             }
-        } else if valid_len < self.columns.len() {
-            self.columns.truncate(valid_len);
+        } else if valid_len < cols.len() {
+            cols.truncate(valid_len);
         }
 
-        if !self.columns.is_empty() {
-            self.active_col = self.active_col.min(self.columns.len() - 1);
+        if !cols.is_empty() {
+            *active_col = (*active_col).min(cols.len() - 1);
         }
-        self.adjust_viewport_for_active_col();
+        *view_offset = Self::compute_view_offset(cols.len(), *active_col, *view_offset, budget);
+        fell_back
+    }
+
+    /// Reload open directory columns across all open `:e` groups after a disk transaction (`:w`, `u`, `Ctrl-r`),
+    /// pruning any child columns whose directories were deleted or renamed.
+    fn reload_columns_after_fs_change(&mut self) {
+        let show_hidden = self.config.show_hidden;
+        let natural_sort = self.config.natural_sort;
+        let total = self.group_slots.len();
+        let active_budget = self.active_group_budget();
+
+        if Self::reload_group_after_fs_change(
+            &mut self.columns,
+            &mut self.active_col,
+            &mut self.view_offset,
+            active_budget,
+            show_hidden,
+            natural_sort,
+        ) {
+            self.active_filter = None;
+        }
+        for (g_idx, slot) in self.group_slots.iter_mut().enumerate() {
+            if let Some(g) = slot {
+                let budget = group_pane_budget(g_idx, total);
+                Self::reload_group_after_fs_change(
+                    &mut g.columns,
+                    &mut g.active_col,
+                    &mut g.view_offset,
+                    budget,
+                    show_hidden,
+                    natural_sort,
+                );
+            }
+        }
 
         // Refresh clipboard cut/copy state so already-committed or reloaded items
         // don't carry stale EntryIds or nonexistent source paths.
@@ -3404,6 +3865,8 @@ impl App {
 
         self.sync_cursor_to_filtered_view(false);
     }
+
+    /// Safely paste clipboard items (or inline text from char-wise Visual yank/cut)
     /// after (`after == true`, 'p') or before ('P') the cursor.
     fn paste_clipboard(&mut self, after: bool) {
         if let Some(inline_text) = self.text_clipboard.clone() {
@@ -3553,7 +4016,6 @@ impl App {
             }
         }
 
-        self.active_buffer_mut().clamp_cursor_normal();
         self.sync_cursor_to_filtered_view(false);
     }
 
@@ -4101,6 +4563,8 @@ mod tests {
         let (opener_tx, opener_rx) = mpsc::channel();
         let mut app = App {
             columns: vec![buf_a, buf_b],
+            group_slots: vec![None],
+            active_group: 0,
             stashed_buffers: BTreeMap::new(),
             active_col: 0,
             view_offset: 0,
@@ -6402,7 +6866,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bug_fixes_colon_e_removed_guards_multicursor_dot_o_and_finder_ctrl_o() {
+    fn test_bug_fixes_colon_e_validation_guards_multicursor_dot_o_and_finder_ctrl_o() {
         use crate::engine::{FindEntry, FindEntryKind, FindSession};
 
         let temp_dir =
@@ -6419,19 +6883,25 @@ mod tests {
         let mut app = App::new(&temp_dir, cfg).unwrap();
         let mut term = Terminal::headless();
 
-        // 1. :e and :edit are removed completely and do not discard dirty edits
+        // 1. :e and :edit validate folder targets and do not discard dirty edits
         app.active_buffer_mut().lines[1].text = "alpha_edited.txt".to_string();
         assert!(app.active_buffer().is_dirty());
         app.execute_colon_command("e", &mut term).unwrap();
         assert_eq!(
             app.status_msg.as_ref().map(|(s, _)| s.as_str()),
-            Some("Not an editor command: e")
+            Some("Error: usage :e <folder> (or place cursor on a folder)")
         );
-        app.execute_colon_command("edit", &mut term).unwrap();
+        app.execute_colon_command("edit alpha.txt", &mut term).unwrap();
         assert_eq!(
             app.status_msg.as_ref().map(|(s, _)| s.as_str()),
-            Some("Not an editor command: edit")
+            Some("Error: 'alpha.txt' is not a directory")
         );
+        app.execute_colon_command("e missing_dir", &mut term).unwrap();
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.starts_with("Error: cannot open folder 'missing_dir'")));
+        assert_eq!(app.group_slots.len(), 1);
         assert_eq!(app.active_buffer().lines[1].text, "alpha_edited.txt");
         app.active_buffer_mut().lines[1].text = "alpha.txt".to_string();
 
@@ -6680,6 +7150,186 @@ mod tests {
         let flash = app.build_flash_matches("txt");
         assert!(flash.iter().any(|m| m.col_idx == 0));
         assert!(flash.iter().any(|m| m.col_idx == 1));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_colon_e_multi_group_pane_budgets_ctrl_hl_and_fifth_confirm() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_colon_e_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root = temp_dir.join("g1_root");
+        let g2 = temp_dir.join("g 2");
+        let g3 = temp_dir.join("g3");
+        let g4 = temp_dir.join("g4");
+        let g5 = temp_dir.join("g5");
+        for dir in [&root, &g2, &g3, &g4, &g5] {
+            let sub = dir.join("aaa_sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("inside.txt"), "inside").unwrap();
+            fs::write(dir.join("item.txt"), "item").unwrap();
+        }
+        let cursor_sub = root.join("bbb_cursor_dir");
+        fs::create_dir_all(&cursor_sub).unwrap();
+        fs::write(cursor_sub.join("nested.txt"), "nested").unwrap();
+
+        let mut app = App::new(&root, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1 group open -> budget is [4]; select aaa_sub so child preview col exists
+        assert_eq!(app.group_slots.len(), 1);
+        assert_eq!(group_pane_budget(0, 1), 4);
+        let root_sub_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "aaa_sub")
+            .unwrap();
+        app.move_cursor_row(root_sub_pos);
+        assert_eq!(app.columns.len(), 2);
+        assert_eq!(app.visible_col_range(), 0..2);
+
+        // 2 groups -> :edit relative quoted path `"../g 2"` splits [2, 2]
+        app.execute_colon_command(r#"edit "../g 2""#, &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 2);
+        assert_eq!(app.active_group, 1);
+        assert_eq!((group_pane_budget(0, 2), group_pane_budget(1, 2)), (2, 2));
+        assert_eq!(
+            app.active_buffer().current_dir,
+            g2.canonicalize().unwrap_or_else(|_| g2.clone())
+        );
+        let g2_sub_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "aaa_sub")
+            .unwrap();
+        app.move_cursor_row(g2_sub_pos);
+        assert_eq!(app.columns.len(), 2);
+        assert_eq!(app.visible_col_range(), 0..2);
+
+        // Ctrl-l / Ctrl-h traverse across visible panes AND group boundaries
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!((app.active_group, app.active_col), (1, 1));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!((app.active_group, app.active_col), (1, 0));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!((app.active_group, app.active_col), (0, 1));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!((app.active_group, app.active_col), (0, 0));
+
+        // 3 groups -> bare `:e` with cursor on bbb_cursor_dir opens [2, 1, 1]
+        let cursor_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "bbb_cursor_dir")
+            .unwrap();
+        app.move_cursor_row(cursor_pos);
+        app.execute_colon_command("e", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 3);
+        assert_eq!(app.active_group, 2);
+        assert_eq!(
+            (
+                group_pane_budget(0, 3),
+                group_pane_budget(1, 3),
+                group_pane_budget(2, 3)
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            app.active_buffer().current_dir,
+            cursor_sub.canonicalize().unwrap_or_else(|_| cursor_sub.clone())
+        );
+
+        // 4 groups -> `:e <abs path>` splits [1, 1, 1, 1]
+        let g4_cmd = format!("e {}", g4.display());
+        app.execute_colon_command(&g4_cmd, &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 4);
+        assert_eq!(app.active_group, 3);
+        assert_eq!(
+            (0..4)
+                .map(|i| group_pane_budget(i, 4))
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
+        // Active group has budget 1 so only 1 pane is visible in its viewport
+        assert_eq!(app.visible_col_range().len(), 1);
+
+        // Ctrl-h moves backward across all 4 groups; Ctrl-l advances back
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 0);
+
+        // Dirty an entry in group 0 (active) AND group 1 to verify warning + :d aggregation
+        let item_pos_0 = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "item.txt")
+            .unwrap();
+        app.active_buffer_mut().lines[item_pos_0].text = "item_g0_renamed.txt".to_string();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 1);
+        let item_pos_1 = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "item.txt")
+            .unwrap();
+        app.active_buffer_mut().lines[item_pos_1].text = "item_g1_renamed.txt".to_string();
+        assert_eq!(app.dirty_dir_count(), 2);
+
+        // Opening 5th folder triggers ConfirmCloseGroupModal reporting group 0's dirty pane count
+        let g5_cmd = format!("e {}", g5.display());
+        app.execute_colon_command(&g5_cmd, &mut term).unwrap();
+        match &app.mode {
+            Mode::ConfirmCloseGroupModal {
+                first_dir,
+                dirty_panes,
+                ..
+            } => {
+                assert!(first_dir.contains("g1_root"));
+                assert_eq!(*dirty_panes, 1);
+            }
+            other => panic!("Expected ConfirmCloseGroupModal, got {:?}", other),
+        }
+
+        // Pressing 'n' aborts leaving all 4 groups intact
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.group_slots.len(), 4);
+        assert_eq!(app.dirty_dir_count(), 2);
+
+        // Trigger again and confirm with 'y': closes 1st group (root) & opens g5 as 4th group
+        app.execute_colon_command(&g5_cmd, &mut term).unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.group_slots.len(), 4);
+        assert_eq!(app.active_group, 3);
+        assert_eq!(
+            app.active_buffer().current_dir,
+            g5.canonicalize().unwrap_or_else(|_| g5.clone())
+        );
+        // Group 0 (g1_root) was closed so only group g2's dirty pane remains
+        assert_eq!(app.dirty_dir_count(), 1);
+        app.execute_colon_command("d", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::DiffModal { .. }));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
