@@ -30,6 +30,7 @@ src/
 ├── buffer/
 │   ├── mod.rs
 │   ├── line.rs           # BufferLine, EntryId, FileType, ItemMeta
+│   ├── filter.rs         # Live '/' glob/substring filter & match-part ranking
 │   └── dir_buffer.rs     # DirectoryBuffer: disk loading (files before folders), baseline snapshot, dirty check, line edits
 ├── engine/
 │   ├── mod.rs
@@ -40,7 +41,7 @@ src/
 │   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Extracted, Compressed, ConvertedArchive, Trashed)
 ├── input/
 │   ├── mod.rs
-│   ├── mode.rs           # Mode enum (14 interactive modes) and FlashMatch
+│   ├── mode.rs           # Mode enum (15 interactive modes) and FlashMatch
 │   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, Multicursor & Visual range helpers
 └── ui/
     ├── mod.rs

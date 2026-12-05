@@ -2,13 +2,13 @@
 
 ## Multi-Column Layout (`mini.files` style)
 
-`App` maintains `columns: Vec<DirectoryBuffer>`, `active_col: usize`, and `view_offset: usize`, rendering up to `MAX_COLUMNS = 4` panes side-by-side.
+`App` maintains `columns: Vec<DirectoryBuffer>`, `active_col: usize`, `view_offset: usize`, plus `group_slots: Vec<Option<PaneGroup>>` and `active_group: usize` for `:e` split folders, sharing a `MAX_COLUMNS = 4` screen budget across open groups (`[4]`, `[2, 2]`, `[2, 1, 1]`, `[1, 1, 1, 1]`).
 
 ### Sliding Viewport (`adjust_viewport_for_active_col`)
-- When 4 or fewer columns exist, `view_offset` is `0`.
-- When navigating deeper beyond 4 columns, `view_offset` slides right so the leftmost directory hides and the new child appears on the right, keeping the active cursor in visible slot 2 or 3 (1-indexed: column 3) while adjacent columns exist.
-- Moving back left (`h`) slides `view_offset` left so the active cursor remains in column 2 whenever parent columns exist to the left.
-- **`Ctrl-h` / `Ctrl-l`** move focus across currently visible columns **without** altering `view_offset` or closing columns.
+- Within a single group with 4 or fewer columns, `view_offset` is `0`. With multiple `:e` groups, each group allocates its own pane budget (`group_pane_budget`) separated by `║`.
+- When navigating deeper beyond a group's visible pane budget, `view_offset` slides right so the leftmost directory hides and the new child appears on the right, keeping the active cursor near the right/middle slots of its group window.
+- Moving back left (`h`) slides `view_offset` left once you hit the left boundary of the group's visible window.
+- **`Ctrl-h` / `Ctrl-l`** move focus across all currently visible screen panes (and across `:e` group boundaries) **without** altering viewports or closing columns.
 
 ### Child Preview & Dirty Pane Stashing (`ensure_child_preview` / `stashed_buffers`)
 - Every pane includes a read-only `.` entry (`is_current_dir`) pinned at row `0`, followed by files (and file/broken symlinks) sorted before folders (and directory symlinks); when a directory has entries, the cursor starts on row `1` (the first real item). Moving onto `.` leaves already-open right-hand columns visible (it never opens `.` recursively into a child preview).

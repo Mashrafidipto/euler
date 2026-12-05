@@ -14,7 +14,7 @@ Euler is a **Linux-only**, modal, buffer-centric terminal file manager written i
 
 ## Highlights
 
-- **Multi-column browsing (`mini.files` style):** Up to 4 directories open side-by-side with free navigation (`h` / `l` / `Ctrl-h` / `Ctrl-l`) and preserved in-memory edits.
+- **Multi-column browsing (`mini.files` style) & `:e` split folders:** Up to 4 directories or split workspace groups open side-by-side (`[4]` -> `[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`) with free navigation (`h` / `l` / `Ctrl-h` / `Ctrl-l`) and preserved in-memory edits.
 - **Buffer-as-filesystem (`oil.nvim` style):** Create (`o`, `O`, trailing `/` for dirs), rename, move (`dd` + `p`), real file/folder copy (`yy` + `p`), and delete using Vim motions.
 - **Archives & compression:** Extract archives (`.zip`, `.tar.*`, `.7z`, `.rar`, `.gz`/`.xz`/`.zst`) by stripping their extension or adding `/`; compress folders/files by adding an archive extension (e.g. `folder` → `folder.zip`). Works via rename, cut, or `yy`+`p` copy, and prompts interactively for encrypted archives.
 - **Terminal integration:** Run `:!<cmd>` in the active directory or open an interactive `$SHELL` with `:!`, `:sh`, or `gt` (exports `EULER_LEVEL` to prevent accidental nested `el` launches; use `--new` to override).
@@ -44,16 +44,18 @@ euler --help
 | :--- | :--- |
 | `h` / `l` | Parent column / enter directory or open file in `$EDITOR` |
 | `<Enter>` | Enter directory or open file with `xdg-open` |
-| `Ctrl-h` / `Ctrl-l` | Switch focus across visible columns without shifting layout |
+| `Ctrl-h` / `Ctrl-l` | Switch focus across visible panes (and `:e` split groups) without shifting layout |
 | `j` / `k` | Move cursor down / up |
 | `w` / `e` / `b` / `f`/`F`/`t`/`T` | Word & inline character-find motions (`;` / `,` repeat) |
-| `/` / `n` / `N` / `zk` | Screen-wide search & `flash.nvim`-style jump labels across visible columns |
+| `/` / `n` / `N` / `Esc` | Live active-pane filter (glob `*.md` or name part), step matches, clear filter |
+| `zk` | `flash.nvim`-style jump labels across visible columns |
 | `gf` / `gd` / `gs` | Recursive fuzzy find files / folders / all (`:find [query]`) |
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
 | `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise Visual, or Multicursor |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
-| `:d` / `:w` / `:q` / `:!<cmd>` | Preview pending diff / save changes / quit / run shell command |
+| `:e [dir]` / `:d` / `:w` / `:q` | Open folder in split group / preview diff / save / quit |
+| `:!<cmd>` / `:sh` | Run shell command in active dir / interactive `$SHELL` |
 
 ## Configuration
 
