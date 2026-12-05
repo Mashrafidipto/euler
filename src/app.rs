@@ -4,7 +4,7 @@ use crate::buffer::{BufferLine, DirectoryBuffer};
 use crate::config::Config;
 use crate::engine::{
     compute_diff_actions, execute_plan_with_terminal, finalize_plan_actions,
-    ArchiveResolutionChoice, FsAction, FsPlan, UndoAction,
+    ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan, UndoAction,
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
@@ -65,6 +65,7 @@ pub struct App {
     pub config: Config,
     pub mode: Mode,
     pub pending_plan: Option<FsPlan>,
+    pub find_session: Option<FindSession>,
     pub undo_history: Vec<GlobalUndoEntry>,
     pub redo_history: Vec<GlobalUndoEntry>,
     pub clipboard: Vec<ClipboardItem>,
@@ -91,6 +92,7 @@ impl App {
             config,
             mode: Mode::Normal,
             pending_plan: None,
+            find_session: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             clipboard: Vec::new(),
@@ -253,6 +255,13 @@ impl App {
                 needs_render = true;
             }
 
+            if let Some(session) = &mut self.find_session
+                && let Mode::FindModal { query, filter, .. } = &self.mode
+                && session.drain_messages(query, *filter)
+            {
+                needs_render = true;
+            }
+
             let status_msg = self.current_status();
 
             if needs_render {
@@ -264,13 +273,17 @@ impl App {
                     self.view_offset,
                     &self.mode,
                     self.pending_plan.as_ref(),
+                    self.find_session.as_ref(),
                     status_msg.as_deref(),
                     stashed_dirty,
                 )?;
                 needs_render = false;
             }
 
-            let poll_duration = if self.status_msg.is_some() {
+            let scanning_finder = self.find_session.as_ref().is_some_and(|s| s.scanning);
+            let poll_duration = if scanning_finder {
+                Duration::from_millis(50)
+            } else if self.status_msg.is_some() {
                 Duration::from_millis(150)
             } else {
                 Duration::from_secs(60)
@@ -283,6 +296,7 @@ impl App {
                             if let Err(e) = self.handle_key(key, terminal) {
                                 self.set_status(format!("Error: {}", e));
                                 self.pending_plan = None;
+                                self.find_session = None;
                                 self.quit_after_confirm = false;
                                 self.mode = Mode::Normal;
                             }
@@ -376,6 +390,22 @@ impl App {
             Mode::ArchiveChoiceModal { selected, force } => {
                 let (sel, f) = (*selected, *force);
                 self.handle_archive_choice_modal(key, sel, f, terminal)?;
+            }
+            Mode::FindModal {
+                query,
+                filter,
+                include_ignored,
+                selected,
+                scroll,
+            } => {
+                let (q, flt, inc, sel, sc) = (
+                    query.clone(),
+                    *filter,
+                    *include_ignored,
+                    *selected,
+                    *scroll,
+                );
+                self.handle_find_modal(key, q, flt, inc, sel, sc, terminal)?;
             }
             Mode::HelpModal { scroll } => {
                 let s = *scroll;
@@ -500,6 +530,15 @@ impl App {
                             }
                             KeyCode::Char('t') => {
                                 self.run_in_terminal_shell(None, terminal)?;
+                            }
+                            KeyCode::Char('f') => {
+                                self.open_find_modal(FindFilter::Files, String::new());
+                            }
+                            KeyCode::Char('d') => {
+                                self.open_find_modal(FindFilter::Folders, String::new());
+                            }
+                            KeyCode::Char('s') => {
+                                self.open_find_modal(FindFilter::All, String::new());
                             }
                             _ => {}
                         }
@@ -1924,6 +1963,15 @@ impl App {
             return Ok(());
         }
 
+        if trimmed == "find" {
+            self.open_find_modal(FindFilter::All, String::new());
+            return Ok(());
+        }
+        if let Some(query_rest) = trimmed.strip_prefix("find ") {
+            self.open_find_modal(FindFilter::All, query_rest.trim().to_string());
+            return Ok(());
+        }
+
         match trimmed {
             // :d / :diff to inspect pending filesystem changes without committing
             "d" | "diff" => {
@@ -2528,6 +2576,251 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Launch the recursive Finder modal (`gf`, `gd`, `gs`, `:find`) rooted at the active directory.
+    fn open_find_modal(&mut self, filter: FindFilter, initial_query: String) {
+        let root = self.active_buffer().current_dir.clone();
+        self.find_session = Some(FindSession::start(
+            root,
+            self.config.show_hidden,
+            true,
+            &initial_query,
+            filter,
+        ));
+        self.mode = Mode::FindModal {
+            query: initial_query,
+            filter,
+            include_ignored: false,
+            selected: 0,
+            scroll: 0,
+        };
+    }
+
+    /// Remove trailing whitespace and the preceding word from `s` (for `Ctrl-w` in Finder).
+    fn pop_last_word(s: &mut String) {
+        while s.chars().last().is_some_and(char::is_whitespace) {
+            s.pop();
+        }
+        while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
+            s.pop();
+        }
+    }
+
+    /// Confirm the highlighted Finder selection, navigate columns to it (and open if `open == true`).
+    fn confirm_find_selection(
+        &mut self,
+        selected: usize,
+        open: bool,
+        terminal: &mut Terminal,
+    ) -> Result<bool> {
+        let target = self.find_session.as_ref().and_then(|s| {
+            let idx = selected.min(s.matches.len().saturating_sub(1));
+            s.matches
+                .get(idx)
+                .map(|m| s.entries[m.entry_idx].abs_path.clone())
+        });
+        let Some(abs_path) = target else {
+            return Ok(false);
+        };
+        self.find_session = None;
+        self.mode = Mode::Normal;
+        self.navigate_to_found_path(&abs_path);
+        if open {
+            self.open_selected_or_enter(true, terminal)?;
+        }
+        Ok(true)
+    }
+
+    /// Finder Modal event dispatching: live typing, `Ctrl-n`/`Ctrl-p`, `Tab`, `Ctrl-h`, `Enter`/`Ctrl-o`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_find_modal(
+        &mut self,
+        key: KeyEvent,
+        mut query: String,
+        mut filter: FindFilter,
+        mut include_ignored: bool,
+        mut selected: usize,
+        mut scroll: usize,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        if let Some(session) = &mut self.find_session {
+            session.drain_messages(&query, filter);
+        }
+
+        let total_matches = self.find_session.as_ref().map_or(0, |s| s.matches.len());
+        let visible_h = terminal.find_modal_list_height();
+
+        let mut refilter = false;
+
+        match key.code {
+            KeyCode::Esc => {
+                self.find_session = None;
+                self.mode = Mode::Normal;
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                if self.confirm_find_selection(selected, false, terminal)? {
+                    return Ok(());
+                }
+            }
+            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if self.confirm_find_selection(selected, true, terminal)? {
+                    return Ok(());
+                }
+            }
+            KeyCode::Down => {
+                if total_matches > 0 {
+                    selected = (selected + 1).min(total_matches - 1);
+                }
+            }
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if total_matches > 0 {
+                    selected = (selected + 1).min(total_matches - 1);
+                }
+            }
+            KeyCode::Up => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Tab => {
+                filter = filter.next();
+                refilter = true;
+            }
+            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                filter = filter.next();
+                refilter = true;
+            }
+            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                include_ignored = !include_ignored;
+                let root = self
+                    .find_session
+                    .as_ref()
+                    .map(|s| s.root.clone())
+                    .unwrap_or_else(|| self.active_buffer().current_dir.clone());
+                let show_hidden = include_ignored || self.config.show_hidden;
+                let respect_ignore = !include_ignored;
+                self.find_session = Some(FindSession::start(
+                    root,
+                    show_hidden,
+                    respect_ignore,
+                    &query,
+                    filter,
+                ));
+                selected = 0;
+                scroll = 0;
+            }
+            KeyCode::Backspace => {
+                if query.pop().is_some() {
+                    refilter = true;
+                }
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !query.is_empty() {
+                    Self::pop_last_word(&mut query);
+                    refilter = true;
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if !query.is_empty() {
+                    query.clear();
+                    refilter = true;
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                query.push(c);
+                refilter = true;
+            }
+            _ => {}
+        }
+
+        if refilter {
+            if let Some(session) = &mut self.find_session {
+                session.refilter(&query, filter);
+            }
+            selected = 0;
+            scroll = 0;
+        }
+
+        let new_total = self.find_session.as_ref().map_or(0, |s| s.matches.len());
+        if new_total == 0 {
+            selected = 0;
+            scroll = 0;
+        } else {
+            selected = selected.min(new_total - 1);
+            if selected < scroll {
+                scroll = selected;
+            } else if selected >= scroll + visible_h {
+                scroll = selected + 1 - visible_h;
+            }
+        }
+
+        self.mode = Mode::FindModal {
+            query,
+            filter,
+            include_ignored,
+            selected,
+            scroll,
+        };
+        Ok(())
+    }
+
+    /// Navigate Euler's multi-column panes cleanly to a file or folder selected in Finder,
+    /// stashing any replaced dirty panes and loading/unstashing intermediate directories.
+    fn navigate_to_found_path(&mut self, abs_path: &Path) {
+        let root = self.active_buffer().current_dir.clone();
+        let Ok(rel) = abs_path.strip_prefix(&root) else {
+            return;
+        };
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        if comps.is_empty() {
+            return;
+        }
+
+        if comps.iter().any(|c| c.starts_with('.')) && !self.config.show_hidden {
+            self.config.show_hidden = true;
+            self.reload_clean_columns();
+        }
+
+        if comps.len() > 1 && self.active_col + 1 < self.columns.len() {
+            let removed: Vec<DirectoryBuffer> =
+                self.columns.drain((self.active_col + 1)..).collect();
+            for old in removed {
+                self.stash_if_dirty(old);
+            }
+        }
+
+        for (idx, comp) in comps.iter().enumerate() {
+            let cur_col = self.active_col;
+            if let Some(pos) = self.columns[cur_col]
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == comp)
+            {
+                self.columns[cur_col].cursor_row = pos;
+                self.columns[cur_col].clamp_cursor_normal();
+            }
+            if idx + 1 < comps.len() {
+                let next_dir = self.columns[cur_col].current_dir.join(comp);
+                if let Ok(buf) = self.load_or_unstash_buffer(&next_dir) {
+                    self.columns.push(buf);
+                    self.active_col += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.ensure_child_preview();
     }
 
     // --- Helpers ---
@@ -3586,6 +3879,7 @@ mod tests {
             config,
             mode: Mode::Normal,
             pending_plan: None,
+            find_session: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
             clipboard: Vec::new(),
@@ -5637,6 +5931,243 @@ mod tests {
 
         let izmir_matches = app.find_visible_matches("i\u{0307}z");
         assert_eq!(izmir_matches, vec![(0, 3, 0, 2)]);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_finder_modal_filters_navigation_ignore_toggle_and_stashed_preservation() {
+        use crate::engine::{FindEntry, FindEntryKind, FindSession};
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_finder_app_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join(".git")).unwrap();
+        fs::create_dir_all(temp_dir.join("dirty_sub")).unwrap();
+        fs::create_dir_all(temp_dir.join("src/ui")).unwrap();
+        fs::create_dir_all(temp_dir.join("ignored_dir")).unwrap();
+        fs::write(temp_dir.join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(temp_dir.join(".secret_cfg"), "k=v\n").unwrap();
+        fs::write(temp_dir.join("dirty_sub/existing.txt"), "").unwrap();
+        fs::write(temp_dir.join("src/app.rs"), "").unwrap();
+        fs::write(temp_dir.join("src/ui/terminal.rs"), "").unwrap();
+        fs::write(temp_dir.join("ignored_dir/cache.bin"), "").unwrap();
+
+        let cfg = Config {
+            show_hidden: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, cfg).unwrap();
+        let mut term = Terminal::headless();
+
+        // Make a dirty edit inside dirty_sub (row 2 after src? sorted: dirty_sub, src), then go back to col 0
+        let dirty_idx = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "dirty_sub")
+            .unwrap();
+        app.move_cursor_row(dirty_idx);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        app.active_buffer_mut().insert_line_below();
+        for ch in "unsaved_file.txt".chars() {
+            app.active_buffer_mut().insert_char(ch);
+        }
+        assert!(app.active_buffer().is_dirty());
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_col, 0);
+
+        // 1. :find ui opens FIND modal pre-filled with "ui"; attach deterministic entries and test Tab/Ctrl-n/p/w/u
+        app.execute_colon_command("find term", &mut term).unwrap();
+        assert_eq!(app.mode.name(), "FIND");
+        app.find_session = Some(FindSession::from_entries(
+            temp_dir.clone(),
+            vec![
+                FindEntry {
+                    rel_path: "src/app.rs".to_string(),
+                    abs_path: temp_dir.join("src/app.rs"),
+                    kind: FindEntryKind::File,
+                    depth: 1,
+                },
+                FindEntry {
+                    rel_path: "src/ui/terminal.rs".to_string(),
+                    abs_path: temp_dir.join("src/ui/terminal.rs"),
+                    kind: FindEntryKind::File,
+                    depth: 2,
+                },
+                FindEntry {
+                    rel_path: "src/ui".to_string(),
+                    abs_path: temp_dir.join("src/ui"),
+                    kind: FindEntryKind::Directory,
+                    depth: 1,
+                },
+            ],
+            "term",
+            FindFilter::All,
+        ));
+        assert_eq!(app.find_session.as_ref().unwrap().matches.len(), 1);
+
+        // Ctrl-u clears query -> all 3 entries match; Ctrl-n / Ctrl-p move selection
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.find_session.as_ref().unwrap().matches.len(), 3);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        if let Mode::FindModal { selected, .. } = app.mode {
+            assert_eq!(selected, 1);
+        } else {
+            panic!("expected FindModal");
+        }
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        if let Mode::FindModal { selected, .. } = app.mode {
+            assert_eq!(selected, 0);
+        } else {
+            panic!("expected FindModal");
+        }
+
+        // Arrow keys remain ignored while disable_arrow_keys: true
+        app.handle_key(KeyEvent::from(KeyCode::Down), &mut term)
+            .unwrap();
+        if let Mode::FindModal { selected, .. } = app.mode {
+            assert_eq!(selected, 0);
+        }
+
+        // Ctrl-j / Ctrl-k should NOT navigate results (type into query or no-op, not move selection)
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        if let Mode::FindModal { selected, .. } = app.mode {
+            assert_eq!(selected, 0);
+        }
+
+        // Tab cycles [All] -> [Files] -> [Folders]; 'src' + Ctrl-w clears word
+        app.handle_key(KeyEvent::from(KeyCode::Tab), &mut term)
+            .unwrap();
+        if let Mode::FindModal { filter, .. } = app.mode {
+            assert_eq!(filter, FindFilter::Files);
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Tab), &mut term)
+            .unwrap();
+        if let Mode::FindModal { filter, .. } = app.mode {
+            assert_eq!(filter, FindFilter::Folders);
+            assert_eq!(app.find_session.as_ref().unwrap().matches.len(), 1);
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Char('u')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')), &mut term)
+            .unwrap();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        if let Mode::FindModal { ref query, .. } = app.mode {
+            assert_eq!(query, "");
+        }
+
+        // Backspace + Tab back to Files + type "terminal" + Enter jumps columns to src/ui/terminal.rs
+        // while keeping dirty_sub stashed in memory
+        app.handle_key(KeyEvent::from(KeyCode::Tab), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Tab), &mut term)
+            .unwrap();
+        for ch in "terminal".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.find_session.is_none());
+        assert_eq!(app.active_col, 2);
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "terminal.rs"
+        );
+        assert_eq!(app.dirty_dir_count(), 1);
+        assert!(app
+            .stashed_buffers
+            .contains_key(&temp_dir.join("dirty_sub").canonicalize().unwrap()));
+
+        // 2. Ctrl-o on a nested directory jumps to it and immediately enters it
+        app.active_col = 0;
+        app.open_find_modal(FindFilter::Folders, "src/ui".to_string());
+        app.find_session = Some(FindSession::from_entries(
+            temp_dir.clone(),
+            vec![FindEntry {
+                rel_path: "src/ui".to_string(),
+                abs_path: temp_dir.join("src/ui"),
+                kind: FindEntryKind::Directory,
+                depth: 1,
+            }],
+            "src/ui",
+            FindFilter::Folders,
+        ));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.active_buffer().current_dir,
+            temp_dir.join("src/ui").canonicalize().unwrap()
+        );
+
+        // 3. Ctrl-h toggles hidden/.gitignore inclusion and jumping to a hidden dotfile enables show_hidden
+        app.active_col = 0;
+        app.open_find_modal(FindFilter::All, String::new());
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.find_session.as_ref().is_some_and(|s| s.scanning)
+            && std::time::Instant::now() < deadline
+        {
+            if let Some(s) = &mut app.find_session {
+                s.drain_messages("", FindFilter::All);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(s) = &mut app.find_session {
+            s.drain_messages("", FindFilter::All);
+        }
+        for ch in "secret_cfg".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert!(app.config.show_hidden);
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            ".secret_cfg"
+        );
+
+        // 4. Esc cancels Finder modal cleanly without moving cursor
+        let saved_row = app.active_buffer().cursor_row;
+        app.open_find_modal(FindFilter::Files, "app".to_string());
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.find_session.is_none());
+        assert_eq!(app.active_buffer().cursor_row, saved_row);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

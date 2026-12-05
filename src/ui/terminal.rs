@@ -2,7 +2,7 @@
 
 use super::theme::Theme;
 use crate::buffer::DirectoryBuffer;
-use crate::engine::FsPlan;
+use crate::engine::{archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsPlan};
 use crate::input::{per_cursor_selection_range, visual_char_range_for_row, FlashMatch, Mode};
 use anyhow::Result;
 use crossterm::{
@@ -16,7 +16,7 @@ use crossterm::{
 };
 use std::io::{stdout, BufWriter, Stdout, Write};
 
-const MAX_HELP_LINES: usize = 16;
+const MAX_HELP_LINES: usize = 17;
 
 const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  h / l / Enter   Left dir / Enter dir or $EDITOR / xdg-open",
@@ -32,6 +32,7 @@ const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  u / Ctrl-r      Global Undo / Redo across panes & commits",
     "  / / n / N       Search visible screen / next / prev match",
     "  zk              Flash jump across visible screen",
+    "  gf / gd / gs    Find files / folders / all (:find [query])",
     "  g. / gx / go    Dotfiles / xdg-open / open with program",
     "  gt / :sh / :!   Interactive $SHELL / :!<cmd> in active dir",
     "  :d / :w / :q    Pending diff / Commit / Quit (:q! force)",
@@ -146,6 +147,13 @@ impl Terminal {
         HELP_LINES.len().saturating_sub(inner_h)
     }
 
+    /// Number of visible result rows inside the Finder modal at the current terminal height.
+    pub fn find_modal_list_height(&self) -> usize {
+        let (_, height) = self.size();
+        let box_h = 22usize.min(height.saturating_sub(2) as usize);
+        box_h.saturating_sub(6).max(1)
+    }
+
     /// Render multi-column view (up to 4 directories in a row like mini.files).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -155,6 +163,7 @@ impl Terminal {
         view_offset: usize,
         mode: &Mode,
         pending_plan: Option<&FsPlan>,
+        find_session: Option<&FindSession>,
         status_msg: Option<&str>,
         stashed_dirty: usize,
     ) -> Result<()> {
@@ -199,6 +208,7 @@ impl Terminal {
         self.draw_command_line(mode, status_msg, width, cmd_row)?;
 
         // 5. Draw Overlays / Modals (if active)
+        let mut find_cursor_pos: Option<(u16, u16)> = None;
         match mode {
             Mode::ConfirmModal { scroll } => {
                 if let Some(plan) = pending_plan {
@@ -237,13 +247,31 @@ impl Terminal {
                     self.draw_archive_choice_modal(mismatch, *selected, width, height)?;
                 }
             }
+            Mode::FindModal {
+                query,
+                filter,
+                include_ignored,
+                selected,
+                scroll,
+            } => {
+                find_cursor_pos = self.draw_find_modal(
+                    query,
+                    *filter,
+                    *include_ignored,
+                    *selected,
+                    *scroll,
+                    find_session,
+                    width,
+                    height,
+                )?;
+            }
             Mode::HelpModal { scroll } => {
                 self.draw_help_modal(*scroll, width, height)?;
             }
             _ => {}
         }
 
-        // Hardware cursor positioning for Insert / MultiInsert / Command / Search / Flash / OpenWith modes
+        // Hardware cursor positioning for Insert / MultiInsert / Command / Search / Flash / OpenWith / FindModal modes
         match mode {
             Mode::Insert | Mode::MultiInsert { .. } => {
                 let active = &columns[active_col];
@@ -287,6 +315,13 @@ impl Terminal {
                 let cursor_x = (prompt_len + str_display_width(input))
                     .min(width.saturating_sub(1) as usize) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
+            }
+            Mode::FindModal { .. } => {
+                if let Some((cx, cy)) = find_cursor_pos {
+                    queue!(self.stdout, Show, MoveTo(cx, cy))?;
+                } else {
+                    queue!(self.stdout, Hide)?;
+                }
             }
             _ => {
                 queue!(self.stdout, Hide)?;
@@ -780,6 +815,7 @@ impl Terminal {
             Mode::ConfirmModal { .. } => (Color::Red, Color::White),
             Mode::DiffModal { .. } => (Color::Blue, Color::White),
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
+            Mode::FindModal { .. } => (Color::Blue, Color::White),
             Mode::HelpModal { .. } => (Color::DarkGrey, Color::White),
         };
 
@@ -1267,6 +1303,278 @@ impl Terminal {
         )?;
 
         Ok(())
+    }
+
+    /// Draw the recursive fuzzy Finder modal (`gf`/`gd`/`gs`/`:find`) and return query cursor coordinates.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_find_modal(
+        &mut self,
+        query: &str,
+        filter: FindFilter,
+        include_ignored: bool,
+        selected: usize,
+        scroll: usize,
+        find_session: Option<&FindSession>,
+        width: u16,
+        height: u16,
+    ) -> Result<Option<(u16, u16)>> {
+        let box_w = ((width as usize * 4) / 5)
+            .max(64usize.min(width as usize))
+            .min(96)
+            .min(width as usize);
+        let box_h = 22usize.min(height.saturating_sub(2) as usize);
+        if box_w < 16 || box_h < 7 {
+            return Ok(None);
+        }
+        let start_x = (width as usize).saturating_sub(box_w) / 2;
+        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        let inner_w = box_w - 2;
+        let list_h = box_h - 6;
+
+        let scan_tag = match find_session {
+            Some(s) if s.scanning => " [scanning...]",
+            Some(s) if s.truncated => " [capped]",
+            _ => "",
+        };
+        let root_str = find_session
+            .map(|s| s.root.display().to_string())
+            .unwrap_or_default();
+        let raw_title = format!(" Find [{}]{} — {} ", filter.label(), scan_tag, root_str);
+        let title = safe_truncate(&raw_title, inner_w);
+        let title_w = str_display_width(title);
+        let pad_left = inner_w.saturating_sub(title_w) / 2;
+        let pad_right = inner_w.saturating_sub(title_w + pad_left);
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, start_y as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("┌"),
+            Print("─".repeat(pad_left)),
+            Print(title),
+            Print("─".repeat(pad_right)),
+            Print("┐")
+        )?;
+
+        // Prompt input row
+        let scope_tag = if include_ignored { "+all" } else { "std" };
+        let (shown_count, total_count) = find_session
+            .map(|s| (s.matches.len(), s.entries.len()))
+            .unwrap_or((0, 0));
+        let raw_badge = format!(" {}/{} [{}] ", shown_count, total_count, scope_tag);
+        let badge = if inner_w >= str_display_width(&raw_badge) + 8 {
+            raw_badge
+        } else {
+            String::new()
+        };
+        let badge_w = str_display_width(&badge);
+        let prompt_prefix = "> ";
+        let query_max_w = inner_w.saturating_sub(prompt_prefix.len() + badge_w);
+
+        let q_chars: Vec<char> = query.chars().collect();
+        let mut q_start = 0usize;
+        let mut q_w: usize = q_chars
+            .iter()
+            .map(|&c| char_display_width(sanitize_display_char(c)))
+            .sum();
+        while q_start < q_chars.len() && q_w >= query_max_w && query_max_w > 0 {
+            q_w = q_w.saturating_sub(char_display_width(sanitize_display_char(q_chars[q_start])));
+            q_start += 1;
+        }
+        let shown_query_str: String = q_chars[q_start..]
+            .iter()
+            .map(|&c| sanitize_display_char(c))
+            .collect();
+        let shown_query = safe_truncate(&shown_query_str, query_max_w);
+        let shown_query_w = str_display_width(shown_query);
+        let mid_pad = query_max_w.saturating_sub(shown_query_w);
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + 1) as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::Cyan),
+            SetAttribute(Attribute::Bold),
+            Print(prompt_prefix),
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(Color::White),
+            Print(shown_query),
+            Print(" ".repeat(mid_pad)),
+            SetForegroundColor(Color::DarkGrey),
+            Print(&badge),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        let cursor_pos = (
+            (start_x + 1 + prompt_prefix.len() + shown_query_w).min(start_x + inner_w) as u16,
+            (start_y + 1) as u16,
+        );
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        // Ranked matches viewport
+        let matches = find_session.map(|s| s.matches.as_slice()).unwrap_or(&[]);
+        let entries = find_session.map(|s| s.entries.as_slice()).unwrap_or(&[]);
+        let clamped_sel = selected.min(matches.len().saturating_sub(1));
+        let max_scroll = matches.len().saturating_sub(list_h);
+        let mut clamped_scroll = scroll.min(max_scroll);
+        if clamped_sel < clamped_scroll {
+            clamped_scroll = clamped_sel;
+        } else if clamped_sel >= clamped_scroll + list_h {
+            clamped_scroll = clamped_sel + 1 - list_h;
+        }
+
+        for i in 0..list_h {
+            let row_y = (start_y + 3 + i) as u16;
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, row_y),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+
+            if matches.is_empty() {
+                let empty_msg = if i == 0 {
+                    if find_session.is_some_and(|s| s.scanning) {
+                        "  (scanning directory...)"
+                    } else {
+                        "  (no matching files or folders)"
+                    }
+                } else {
+                    ""
+                };
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(safe_pad_truncate(empty_msg, inner_w))
+                )?;
+            } else if let Some(m) = matches.get(clamped_scroll + i) {
+                let entry = &entries[m.entry_idx];
+                let is_sel = (clamped_scroll + i) == clamped_sel;
+                let row_bg = if is_sel {
+                    self.theme.cursor_line_bg
+                } else {
+                    Color::Black
+                };
+                let (icon, item_fg) = match entry.kind {
+                    FindEntryKind::Directory => ("📁 ", self.theme.dir_color),
+                    FindEntryKind::Symlink { .. } => ("🔗 ", self.theme.symlink_color),
+                    FindEntryKind::File => {
+                        let name = entry.rel_path.rsplit('/').next().unwrap_or(&entry.rel_path);
+                        if strip_archive_extension(name).is_some() {
+                            ("📦 ", self.theme.archive_color)
+                        } else if name.starts_with('.') {
+                            ("📄 ", self.theme.hidden_color)
+                        } else {
+                            ("📄 ", self.theme.file_color)
+                        }
+                    }
+                };
+                let marker = if is_sel { "▶ " } else { "  " };
+                let prefix = format!("{}{}", marker, icon);
+                let prefix_shown = safe_truncate(&prefix, inner_w);
+                let mut used_w = str_display_width(prefix_shown);
+
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(row_bg),
+                    SetForegroundColor(if is_sel { Color::Yellow } else { item_fg }),
+                    Print(prefix_shown)
+                )?;
+
+                for (c_idx, raw_ch) in entry.rel_path.chars().enumerate() {
+                    let ch = sanitize_display_char(raw_ch);
+                    let ch_w = char_display_width(ch);
+                    if used_w + ch_w > inner_w {
+                        break;
+                    }
+                    let is_hit = m.matched_indices.binary_search(&c_idx).is_ok();
+                    if is_hit {
+                        queue!(
+                            self.stdout,
+                            SetBackgroundColor(row_bg),
+                            SetForegroundColor(if is_sel { Color::Yellow } else { Color::Cyan }),
+                            SetAttribute(Attribute::Bold),
+                            Print(ch),
+                            SetAttribute(Attribute::Reset)
+                        )?;
+                    } else {
+                        queue!(
+                            self.stdout,
+                            SetBackgroundColor(row_bg),
+                            SetForegroundColor(item_fg),
+                            Print(ch)
+                        )?;
+                    }
+                    used_w += ch_w;
+                }
+
+                let pad = inner_w.saturating_sub(used_w);
+                if pad > 0 {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(row_bg),
+                        Print(" ".repeat(pad))
+                    )?;
+                }
+                queue!(self.stdout, SetBackgroundColor(Color::Black))?;
+            } else {
+                queue!(self.stdout, Print(" ".repeat(inner_w)))?;
+            }
+
+            queue!(
+                self.stdout,
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+        }
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let footer = " Ctrl-n/p Move  Tab Filter  Ctrl-h +All  Enter Jump  C-o Open  Esc Close ";
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::White),
+            Print(safe_pad_truncate(footer, inner_w)),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("└"),
+            Print("─".repeat(inner_w)),
+            Print("┘"),
+            ResetColor
+        )?;
+
+        Ok(Some(cursor_pos))
     }
 }
 

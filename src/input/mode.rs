@@ -1,5 +1,7 @@
 //! Application operating modes.
 
+use crate::engine::FindFilter;
+
 /// A single jump target highlighted across visible columns during Flash (`zk`) mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashMatch {
@@ -72,6 +74,15 @@ pub enum Mode {
     /// Archive Format Mismatch Modal: warn and choose Convert (1), Wrap (2), or Rename (r).
     ArchiveChoiceModal { selected: usize, force: bool },
 
+    /// Recursive Fuzzy Finder Modal (`gf`, `gd`, `gs`, `:find`): locate files and folders.
+    FindModal {
+        query: String,
+        filter: FindFilter,
+        include_ignored: bool,
+        selected: usize,
+        scroll: usize,
+    },
+
     /// Help Modal: quick reference cheat sheet.
     HelpModal { scroll: usize },
 }
@@ -95,6 +106,7 @@ impl Mode {
             Mode::ConfirmModal { .. } => "CONFIRM",
             Mode::DiffModal { .. } => "DIFF",
             Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
+            Mode::FindModal { .. } => "FIND",
             Mode::HelpModal { .. } => "HELP",
         }
     }

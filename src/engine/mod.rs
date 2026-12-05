@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod diff;
 pub mod executor;
+pub mod finder;
 pub mod undo;
 
 pub use archive::ArchiveFormat;
@@ -11,4 +12,5 @@ pub use diff::{
     FsPlan,
 };
 pub use executor::{execute_plan, execute_plan_with_terminal, PartialExecutionError};
+pub use finder::{FindEntry, FindEntryKind, FindFilter, FindMatch, FindSession};
 pub use undo::UndoAction;

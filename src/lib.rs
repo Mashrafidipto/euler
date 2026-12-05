@@ -31,7 +31,8 @@ Keybindings (Normal Mode):
     0, $                Jump to start / end of filename
     f/F/t/T<c>, ;/,     Find / till character on line and repeat
     /, n, N             Search across visible columns (next / prev)
-    zk                  Flash jump mode across visible columns
+    zk                  Flash jump labels across visible columns
+    gf / gd / gs        Recursive fuzzy find files / folders / all (:find [q])
     v, V, Ctrl-v        Visual mode / Visual Line / Multicursor (w/e/v/i/a/I/A/d/c/r)
     i, a                Insert before / after cursor
     o, O                Insert line below / above (trailing / creates dir)
