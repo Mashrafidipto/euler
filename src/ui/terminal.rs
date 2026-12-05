@@ -1,7 +1,7 @@
 //! Terminal lifecycle and multi-column buffered rendering engine.
 
 use super::theme::Theme;
-use crate::buffer::DirectoryBuffer;
+use crate::buffer::{DirectoryBuffer, FilteredRow};
 use crate::engine::{archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsPlan};
 use crate::input::{per_cursor_selection_range, visual_char_range_for_row, FlashMatch, Mode};
 use anyhow::Result;
@@ -30,7 +30,7 @@ const HELP_LINES: [&str; MAX_HELP_LINES] = [
     "  dd / yy / p / P Cut / yank / paste below / paste above",
     "  cw / C / cc / r Change word / to end / whole line / replace",
     "  u / Ctrl-r      Global Undo / Redo across panes & commits",
-    "  / / n / N       Search visible screen / next / prev match",
+    "  / / n / N       Filter active pane (e.g. *.md) / next / prev, Esc clear",
     "  zk              Flash jump across visible screen",
     "  gf / gd / gs    Find files / folders / all (:find [query])",
     "  g. / gx / go    Dotfiles / xdg-open / open with program",
@@ -164,6 +164,7 @@ impl Terminal {
         mode: &Mode,
         pending_plan: Option<&FsPlan>,
         find_session: Option<&FindSession>,
+        active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
         stashed_dirty: usize,
     ) -> Result<()> {
@@ -190,22 +191,44 @@ impl Terminal {
         self.draw_global_header(&active_dir, active_col, columns.len(), total_dirty, width, header_row)?;
 
         // 2. Draw Multi-Column Panes (Up to 4 directories side-by-side)
-        let (active_col_x, active_prefix_cols, active_h_scroll, active_max_text_cols) =
-            self.draw_columns(
-                columns,
-                active_col,
-                view_offset,
-                mode,
-                width,
-                content_start_row,
-                content_height,
-            )?;
+        let (
+            active_col_x,
+            active_prefix_cols,
+            active_h_scroll,
+            active_max_text_cols,
+            active_cursor_vis_row,
+        ) = self.draw_columns(
+            columns,
+            active_col,
+            view_offset,
+            mode,
+            active_filter,
+            width,
+            content_start_row,
+            content_height,
+        )?;
 
         // 3. Draw Status Bar
-        self.draw_status_bar(&columns[active_col], active_col, columns.len(), mode, width, status_row)?;
+        self.draw_status_bar(
+            &columns[active_col],
+            active_col,
+            columns.len(),
+            mode,
+            active_filter,
+            active_cursor_vis_row,
+            width,
+            status_row,
+        )?;
 
         // 4. Draw Command Line / Message Bar
-        self.draw_command_line(mode, status_msg, width, cmd_row)?;
+        self.draw_command_line(
+            &columns[active_col],
+            mode,
+            active_filter,
+            status_msg,
+            width,
+            cmd_row,
+        )?;
 
         // 5. Draw Overlays / Modals (if active)
         let mut find_cursor_pos: Option<(u16, u16)> = None;
@@ -292,8 +315,9 @@ impl Terminal {
                 let cursor_x = (active_col_x as usize + active_prefix_cols + visible_chars)
                     .min(max_col_x)
                     .min(width.saturating_sub(1) as usize) as u16;
-                let cursor_y =
-                    content_start_row + 1 + (active.cursor_row.saturating_sub(active.scroll_offset)) as u16;
+                let cursor_y = content_start_row
+                    + 1
+                    + (active_cursor_vis_row.saturating_sub(active.scroll_offset)) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cursor_y))?;
             }
             Mode::Command { input } => {
@@ -371,7 +395,7 @@ impl Terminal {
     }
 
     /// Render directory panes side-by-side in columns (up to 4 columns in a row).
-    /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll, active_max_text_cols)`.
+    /// Returns `(active_screen_x, active_prefix_cols, active_h_scroll, active_max_text_cols, active_cursor_vis_row)`.
     #[allow(clippy::too_many_arguments)]
     fn draw_columns(
         &mut self,
@@ -379,10 +403,11 @@ impl Terminal {
         active_col: usize,
         view_offset: usize,
         mode: &Mode,
+        active_filter: Option<(&str, &[FilteredRow])>,
         width: u16,
         start_row: u16,
         content_height: usize,
-    ) -> Result<(u16, usize, usize, usize)> {
+    ) -> Result<(u16, usize, usize, usize, usize)> {
         let max_visible_cols = 4.min(columns.len());
         let max_start = columns.len().saturating_sub(max_visible_cols);
         let visible_start = view_offset.min(max_start);
@@ -396,6 +421,7 @@ impl Terminal {
         let mut active_prefix_cols = 7;
         let mut active_h_scroll = 0;
         let mut active_max_text_cols = 0;
+        let mut active_cursor_vis_row = 0;
 
         for (v_idx, col_idx) in (visible_start..visible_end).enumerate() {
             let col_x = v_idx as u16 * (base_col_width + 1);
@@ -411,13 +437,28 @@ impl Terminal {
             }
 
             let buf = &mut columns[col_idx];
+            let filtered_slice = if is_active {
+                active_filter.map(|(_, rows)| rows)
+            } else {
+                None
+            };
+            let cursor_vis_row = if let Some(rows) = filtered_slice {
+                rows.iter()
+                    .position(|r| r.line_idx == buf.cursor_row)
+                    .unwrap_or(0)
+            } else {
+                buf.cursor_row
+            };
+            if is_active {
+                active_cursor_vis_row = cursor_vis_row;
+            }
 
             // Adjust vertical scroll offset for this buffer
             let list_height = content_height.saturating_sub(1); // 1 row for pane header
-            if buf.cursor_row < buf.scroll_offset {
-                buf.scroll_offset = buf.cursor_row;
-            } else if buf.cursor_row >= buf.scroll_offset + list_height {
-                buf.scroll_offset = buf.cursor_row + 1 - list_height;
+            if cursor_vis_row < buf.scroll_offset {
+                buf.scroll_offset = cursor_vis_row;
+            } else if list_height > 0 && cursor_vis_row >= buf.scroll_offset + list_height {
+                buf.scroll_offset = cursor_vis_row + 1 - list_height;
             }
 
             // 1. Draw Column Title Row
@@ -428,8 +469,18 @@ impl Terminal {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "/".to_string());
 
+            let filter_badge = if is_active && let Some((pat, rows)) = active_filter {
+                let matched = rows
+                    .iter()
+                    .filter(|r| !buf.lines[r.line_idx].is_current_dir)
+                    .count();
+                let total = buf.lines.iter().filter(|l| !l.is_current_dir).count();
+                format!(" [/{} {}/{}]", pat, matched, total)
+            } else {
+                String::new()
+            };
             let dirty_mark = if buf.is_dirty() { " [+]" } else { "" };
-            let title = format!(" 📂 {}{}", folder_name, dirty_mark);
+            let title = format!(" 📂 {}{}{}", folder_name, filter_badge, dirty_mark);
 
             if is_active {
                 queue!(
@@ -447,14 +498,26 @@ impl Terminal {
             let padded_title = safe_pad_truncate(&title, col_width as usize);
             queue!(self.stdout, Print(&padded_title), ResetColor)?;
 
+            let visual_start_vis = if let (Some(rows), Mode::Visual { start_row, .. }) =
+                (filtered_slice, mode)
+            {
+                rows.iter().position(|r| r.line_idx == *start_row)
+            } else if let Mode::Visual { start_row, .. } = mode {
+                Some(*start_row)
+            } else {
+                None
+            };
+
+            let visible_len = filtered_slice.map_or(buf.lines.len(), |r| r.len());
+
             // 2. Draw Column Buffer Lines
             for row_idx in 0..list_height {
-                let line_idx = buf.scroll_offset + row_idx;
+                let vis_idx = buf.scroll_offset + row_idx;
                 let screen_y = start_row + 1 + row_idx as u16;
 
                 queue!(self.stdout, MoveTo(col_x, screen_y))?;
 
-                if line_idx >= buf.lines.len() {
+                if vis_idx >= visible_len {
                     queue!(
                         self.stdout,
                         SetForegroundColor(Color::DarkGrey),
@@ -465,14 +528,23 @@ impl Terminal {
                     continue;
                 }
 
+                let (line_idx, filter_hits): (usize, &[usize]) = if let Some(rows) = filtered_slice {
+                    (rows[vis_idx].line_idx, rows[vis_idx].matched_indices.as_slice())
+                } else {
+                    (vis_idx, &[])
+                };
+
                 let line = &buf.lines[line_idx];
                 let chars: Vec<char> = line.text.chars().collect();
                 let is_cursor_row = line_idx == buf.cursor_row;
 
-                let (visual_sel, visual_line_wise) = compute_visual_selection(
+                let (visual_sel, visual_line_wise) = compute_visual_selection_at(
                     mode,
                     buf,
                     line_idx,
+                    vis_idx,
+                    visual_start_vis,
+                    cursor_vis_row,
                     chars.len(),
                     is_active,
                     line.is_current_dir,
@@ -497,7 +569,7 @@ impl Terminal {
                     && visual_sel.is_none()
                     && (is_cursor_row || multi_cursor_col.is_some());
 
-                let line_num_str = format!("{:>3} ", line_idx + 1);
+                let line_num_str = format!("{:>3} ", vis_idx + 1);
                 let line_num_cols = line_num_str.len();
                 if apply_cursorline {
                     queue!(
@@ -581,6 +653,7 @@ impl Terminal {
                     visual_line_wise,
                     multi_cursor_col,
                     &flash_on_line,
+                    filter_hits,
                     mode,
                     item_color,
                     max_text_cols,
@@ -607,6 +680,7 @@ impl Terminal {
             active_prefix_cols,
             active_h_scroll,
             active_max_text_cols,
+            active_cursor_vis_row,
         ))
     }
 
@@ -624,6 +698,7 @@ impl Terminal {
         visual_line_wise: bool,
         multi_cursor_col: Option<usize>,
         flash_matches: &[&FlashMatch],
+        filter_hits: &[usize],
         mode: &Mode,
         item_color: Color,
         max_text_cols: usize,
@@ -683,6 +758,7 @@ impl Terminal {
                 if printed_cols + ch_w > max_text_cols {
                     break;
                 }
+                let in_filter_match = filter_hits.binary_search(&c_idx).is_ok();
                 let in_flash_match = flash_matches
                     .iter()
                     .any(|m| c_idx >= m.char_col && c_idx < m.char_col + m.match_len);
@@ -731,6 +807,25 @@ impl Terminal {
                         SetBackgroundColor(Color::DarkMagenta),
                         SetForegroundColor(Color::White),
                         Print(ch),
+                        ResetColor
+                    )?;
+                } else if in_filter_match {
+                    if let Some(bg) = base_bg {
+                        queue!(self.stdout, SetBackgroundColor(bg))?;
+                    } else {
+                        queue!(self.stdout, SetBackgroundColor(Color::Reset))?;
+                    }
+                    let fg = if apply_cursorline {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    };
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(fg),
+                        SetAttribute(Attribute::Bold),
+                        Print(ch),
+                        SetAttribute(Attribute::NoBold),
                         ResetColor
                     )?;
                 } else {
@@ -795,12 +890,15 @@ impl Terminal {
     }
 
     /// Draw status bar.
+    #[allow(clippy::too_many_arguments)]
     fn draw_status_bar(
         &mut self,
         active_buffer: &DirectoryBuffer,
         active_col: usize,
         total_cols: usize,
         mode: &Mode,
+        active_filter: Option<(&str, &[FilteredRow])>,
+        active_cursor_vis_row: usize,
         width: u16,
         row: u16,
     ) -> Result<()> {
@@ -837,14 +935,26 @@ impl Terminal {
             SetForegroundColor(Color::White)
         )?;
 
-        let item_count = active_buffer
+        let total_items = active_buffer
             .lines
             .iter()
             .filter(|l| !l.is_current_dir)
             .count();
-        let item_info = format!(" {} items ", item_count);
+        let item_info = if let Some((_, rows)) = active_filter {
+            let matched = rows
+                .iter()
+                .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
+                .count();
+            format!(" {}/{} items ", matched, total_items)
+        } else {
+            format!(" {} items ", total_items)
+        };
         let col_info = format!(" Column {}/{} ", active_col + 1, total_cols);
-        let pos_info = format!(" Ln {}, Col {} ", active_buffer.cursor_row + 1, active_buffer.cursor_col + 1);
+        let pos_info = format!(
+            " Ln {}, Col {} ",
+            active_cursor_vis_row + 1,
+            active_buffer.cursor_col + 1
+        );
 
         let used_prefix = str_display_width(&mode_tag);
         let remaining = w.saturating_sub(used_prefix);
@@ -873,7 +983,9 @@ impl Terminal {
     /// Draw bottom command line bar.
     fn draw_command_line(
         &mut self,
+        active_buffer: &DirectoryBuffer,
         mode: &Mode,
+        active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
         width: u16,
         row: u16,
@@ -897,15 +1009,28 @@ impl Terminal {
             }
             Mode::Search { input } => {
                 let shown = safe_truncate(input, w.saturating_sub(1));
+                let input_w = str_display_width(shown);
+                let raw_info = if let Some((_, rows)) = active_filter {
+                    let matched = rows
+                        .iter()
+                        .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
+                        .count();
+                    format!("  ({} matches)", matched)
+                } else {
+                    String::new()
+                };
+                let shown_info = safe_truncate(&raw_info, w.saturating_sub(1 + input_w));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
                     Print("/"),
                     SetForegroundColor(Color::White),
                     Print(shown),
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(shown_info),
                     ResetColor
                 )?;
-                printed_len = 1 + str_display_width(shown);
+                printed_len = 1 + input_w + str_display_width(shown_info);
             }
             Mode::Flash { input, matches } => {
                 let prompt = "Flash: ";
@@ -960,6 +1085,20 @@ impl Terminal {
                         SetForegroundColor(color),
                         Print(shown),
                         SetAttribute(Attribute::Reset),
+                        ResetColor
+                    )?;
+                    printed_len = str_display_width(shown);
+                } else if let Some((pat, rows)) = active_filter {
+                    let matched = rows
+                        .iter()
+                        .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
+                        .count();
+                    let hint = format!("Filter: /{}  ({} matches, Esc to clear)", pat, matched);
+                    let shown = safe_truncate(&hint, w);
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(Color::Cyan),
+                        Print(shown),
                         ResetColor
                     )?;
                     printed_len = str_display_width(shown);
@@ -1621,11 +1760,16 @@ fn compute_h_scroll(
 }
 
 /// Compute the highlighted visual selection range and whether line-wide padding should highlight.
-/// Always returns `(None, false)` for inactive panes or the synthetic `.` current-directory row.
-fn compute_visual_selection(
+/// Uses visual row positions (`row_vis`, `start_vis`, `cursor_vis`) so filtered/reordered panes
+/// highlight only visible spans accurately.
+#[allow(clippy::too_many_arguments)]
+fn compute_visual_selection_at(
     mode: &Mode,
     buf: &DirectoryBuffer,
     line_idx: usize,
+    row_vis: usize,
+    start_vis: Option<usize>,
+    cursor_vis: usize,
     line_len: usize,
     is_active: bool,
     is_current_dir: bool,
@@ -1639,16 +1783,20 @@ fn compute_visual_selection(
             start_col,
             line_wise,
         } => {
+            let Some(s_vis) = start_vis else {
+                return (None, false);
+            };
             let sel = visual_char_range_for_row(
-                *start_row,
+                s_vis,
                 *start_col,
-                buf.cursor_row,
+                cursor_vis,
                 buf.cursor_col,
                 *line_wise,
-                line_idx,
+                row_vis,
                 line_len,
             );
-            let full_line = (*line_wise || *start_row != buf.cursor_row) && sel.is_some();
+            let full_line =
+                (*line_wise || *start_row != buf.cursor_row) && sel.is_some();
             (sel, full_line)
         }
         Mode::Multicursor { cursors, .. } => {
@@ -1662,6 +1810,33 @@ fn compute_visual_selection(
         }
         _ => (None, false),
     }
+}
+
+/// Convenience wrapper for unfiltered row coordinates (`start_row`, `buf.cursor_row`, `line_idx`).
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_visual_selection(
+    mode: &Mode,
+    buf: &DirectoryBuffer,
+    line_idx: usize,
+    line_len: usize,
+    is_active: bool,
+    is_current_dir: bool,
+) -> (Option<std::ops::Range<usize>>, bool) {
+    let start_vis = match mode {
+        Mode::Visual { start_row, .. } => Some(*start_row),
+        _ => None,
+    };
+    compute_visual_selection_at(
+        mode,
+        buf,
+        line_idx,
+        line_idx,
+        start_vis,
+        buf.cursor_row,
+        line_len,
+        is_active,
+        is_current_dir,
+    )
 }
 
 /// Replace control characters (tabs, newlines, raw escapes) with a safe space for rendering.

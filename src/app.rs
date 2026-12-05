@@ -1,6 +1,6 @@
 //! Application controller: owns multi-column directory state and handles user input.
 
-use crate::buffer::{BufferLine, DirectoryBuffer};
+use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, FilteredRow};
 use crate::config::Config;
 use crate::engine::{
     archive::is_executable_file, compute_diff_actions, execute_plan_with_terminal,
@@ -73,6 +73,7 @@ pub struct App {
     pub text_clipboard: Option<String>,
     pub last_char_find: Option<CharFind>,
     pub search_query: Option<String>,
+    pub active_filter: Option<String>,
     pub status_msg: Option<(String, Instant)>,
     pub opener_tx: Sender<String>,
     pub opener_rx: Receiver<String>,
@@ -100,6 +101,7 @@ impl App {
             text_clipboard: None,
             last_char_find: None,
             search_query: None,
+            active_filter: None,
             status_msg: None,
             opener_tx,
             opener_rx,
@@ -268,6 +270,13 @@ impl App {
             if needs_render {
                 terminal.cursorline = self.config.cursorline;
                 let stashed_dirty = self.stashed_buffers.values().filter(|c| c.is_dirty()).count();
+                let filter_view = self
+                    .current_filter_query()
+                    .map(str::to_string)
+                    .zip(self.active_filtered_rows());
+                let active_filter_ref = filter_view
+                    .as_ref()
+                    .map(|(q, rows)| (q.as_str(), rows.as_slice()));
                 terminal.render(
                     &mut self.columns,
                     self.active_col,
@@ -275,6 +284,7 @@ impl App {
                     &self.mode,
                     self.pending_plan.as_ref(),
                     self.find_session.as_ref(),
+                    active_filter_ref,
                     status_msg.as_deref(),
                     stashed_dirty,
                 )?;
@@ -428,26 +438,23 @@ impl App {
                 // Ctrl-h / Ctrl-l: move cursor focus between visible columns WITHOUT changing layout
                 KeyCode::Char('h') => {
                     if self.active_col > self.view_offset {
+                        self.active_filter = None;
                         self.active_col -= 1;
                     }
                 }
                 KeyCode::Char('l') => {
                     let visible_end = (self.view_offset + MAX_COLUMNS).min(self.columns.len());
                     if self.active_col + 1 < visible_end {
+                        self.active_filter = None;
                         self.active_col += 1;
                     }
                 }
                 // Scrolling: Ctrl-d / Ctrl-u
                 KeyCode::Char('d') => {
-                    let total = self.active_buffer().lines.len();
-                    if total > 0 {
-                        let next = (self.active_buffer().cursor_row + 10).min(total - 1);
-                        self.move_cursor_row(next);
-                    }
+                    self.step_vertical_in_view(10, true);
                 }
                 KeyCode::Char('u') => {
-                    let prev = self.active_buffer().cursor_row.saturating_sub(10);
-                    self.move_cursor_row(prev);
+                    self.step_vertical_in_view(-10, true);
                 }
                 // Enter Multicursor mode: Ctrl-v
                 KeyCode::Char('v') => {
@@ -471,11 +478,20 @@ impl App {
         }
 
         match key.code {
+            // Esc in Normal mode clears any active '/' filter
+            KeyCode::Esc => {
+                if self.active_filter.take().is_some() {
+                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.ensure_child_preview();
+                    self.set_status("Filter cleared");
+                }
+            }
 
             // Move to previous / parent column (left) without requiring save!
             KeyCode::Char('h') => {
                 if self.active_col > 0 {
                     // Move focus to left column; edits in current column are preserved in memory!
+                    self.active_filter = None;
                     self.active_col -= 1;
                     self.adjust_viewport_for_active_col();
                 } else {
@@ -503,6 +519,7 @@ impl App {
                                 parent_buf.clamp_cursor_normal();
                             }
 
+                            self.active_filter = None;
                             self.columns.insert(0, parent_buf);
                             self.active_col = 0;
                             self.view_offset = 0;
@@ -542,7 +559,7 @@ impl App {
                 {
                         match next.code {
                             KeyCode::Char('g') => {
-                                self.move_cursor_row(0);
+                                self.jump_vertical_edge_in_view(false, true);
                             }
                             KeyCode::Char('.') => {
                                 self.config.show_hidden = !self.config.show_hidden;
@@ -598,15 +615,10 @@ impl App {
 
             // Vertical Motions: 'j', 'k'
             KeyCode::Char('j') => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    let next = (self.active_buffer().cursor_row + 1).min(total - 1);
-                    self.move_cursor_row(next);
-                }
+                self.step_vertical_in_view(1, true);
             }
             KeyCode::Char('k') => {
-                let prev = self.active_buffer().cursor_row.saturating_sub(1);
-                self.move_cursor_row(prev);
+                self.step_vertical_in_view(-1, true);
             }
 
             // Horizontal Motions: 'w', 'b', 'e', '0', '$', 'f', 'F', 't', 'T', ';', ','
@@ -625,10 +637,7 @@ impl App {
             }
 
             KeyCode::Char('G') => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    self.move_cursor_row(total - 1);
-                }
+                self.jump_vertical_edge_in_view(true, true);
             }
 
             // Entering Insert Mode
@@ -742,7 +751,7 @@ impl App {
                                 is_cut: true,
                             }];
                             self.text_clipboard = None;
-                            self.ensure_child_preview();
+                            self.sync_cursor_to_filtered_view(false);
                         }
                     }
             }
@@ -835,18 +844,10 @@ impl App {
                 };
             }
             KeyCode::Char('n') => {
-                if let Some(query) = self.search_query.clone() {
-                    self.jump_to_match(&query, true);
-                } else {
-                    self.set_status("No previous search query");
-                }
+                self.step_filtered_match(true);
             }
             KeyCode::Char('N') => {
-                if let Some(query) = self.search_query.clone() {
-                    self.jump_to_match(&query, false);
-                } else {
-                    self.set_status("No previous search query");
-                }
+                self.step_filtered_match(false);
             }
 
             _ => {}
@@ -861,7 +862,7 @@ impl App {
             KeyCode::Esc => {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
-                self.ensure_child_preview();
+                self.sync_cursor_to_filtered_view(false);
             }
             KeyCode::Backspace => {
                 self.active_buffer_mut().delete_char_before();
@@ -913,7 +914,7 @@ impl App {
                 }
                 buf.clamp_cursor_normal();
                 self.mode = Mode::Normal;
-                self.ensure_child_preview();
+                self.sync_cursor_to_filtered_view(false);
                 return Ok(());
             }
             KeyCode::Backspace => {
@@ -974,18 +975,11 @@ impl App {
         {
             match key.code {
                 KeyCode::Char('d') => {
-                    let total = self.active_buffer().lines.len();
-                    if total > 0 {
-                        self.active_buffer_mut().cursor_row =
-                            (self.active_buffer().cursor_row + 10).min(total - 1);
-                        self.active_buffer_mut().clamp_cursor_normal();
-                    }
+                    self.step_vertical_in_view(10, false);
                     return true;
                 }
                 KeyCode::Char('u') => {
-                    self.active_buffer_mut().cursor_row =
-                        self.active_buffer().cursor_row.saturating_sub(10);
-                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.step_vertical_in_view(-10, false);
                     return true;
                 }
                 _ => return false,
@@ -1000,18 +994,11 @@ impl App {
 
         match key.code {
             KeyCode::Char('j') => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    let next = (self.active_buffer().cursor_row + 1).min(total - 1);
-                    self.active_buffer_mut().cursor_row = next;
-                    self.active_buffer_mut().clamp_cursor_normal();
-                }
+                self.step_vertical_in_view(1, false);
                 true
             }
             KeyCode::Char('k') => {
-                self.active_buffer_mut().cursor_row =
-                    self.active_buffer().cursor_row.saturating_sub(1);
-                self.active_buffer_mut().clamp_cursor_normal();
+                self.step_vertical_in_view(-1, false);
                 true
             }
             KeyCode::Char('g') => {
@@ -1021,17 +1008,12 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && next.code == KeyCode::Char('g')
                 {
-                    self.active_buffer_mut().cursor_row = 0;
-                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.jump_vertical_edge_in_view(false, false);
                 }
                 true
             }
             KeyCode::Char('G') => {
-                let total = self.active_buffer().lines.len();
-                if total > 0 {
-                    self.active_buffer_mut().cursor_row = total - 1;
-                    self.active_buffer_mut().clamp_cursor_normal();
-                }
+                self.jump_vertical_edge_in_view(true, false);
                 true
             }
             _ => false,
@@ -1686,7 +1668,11 @@ impl App {
                 });
             }
         }
-        for &(r, _, _) in cursors.iter().rev() {
+        let mut raw_rows: Vec<usize> = cursors.iter().map(|&(r, _, _)| r).collect();
+        raw_rows.sort_unstable();
+        raw_rows.dedup();
+        let min_row = raw_rows[0];
+        for r in raw_rows.into_iter().rev() {
             if r < self.active_buffer().lines.len() {
                 self.active_buffer_mut().lines.remove(r);
             }
@@ -1694,10 +1680,10 @@ impl App {
         self.clipboard = deleted_items;
         self.text_clipboard = None;
         let max_row = self.active_buffer().lines.len().saturating_sub(1);
-        self.active_buffer_mut().cursor_row = cursors[0].0.min(max_row);
+        self.active_buffer_mut().cursor_row = min_row.min(max_row);
         self.active_buffer_mut().clamp_cursor_normal();
         self.mode = Mode::Normal;
-        self.ensure_child_preview();
+        self.sync_cursor_to_filtered_view(false);
     }
 
     /// Replace the character under each cursor (or all characters in active `v` selections) with `repl`.
@@ -1746,24 +1732,37 @@ impl App {
         };
     }
 
-    /// Collect sorted non-`.` row indices in the inclusive span between `start_row` and `cur_row`,
-    /// together with the index matching `cur_row` (default `0`).
+    /// Collect non-`.` row indices in display order spanning between `start_row` and `cur_row`,
+    /// together with the index matching `cur_row` (default `0`). When filtered, only visible rows
+    /// are included so hidden files are never touched.
     fn collect_editable_span_rows(&self, start_row: usize, cur_row: usize) -> (Vec<usize>, usize) {
         let lines = &self.active_buffer().lines;
         if lines.is_empty() {
             return (Vec::new(), 0);
         }
-        let max_row = lines.len() - 1;
-        let s_row = start_row.min(max_row);
-        let c_row = cur_row.min(max_row);
-        let (low_row, high_row) = if s_row <= c_row {
-            (s_row, c_row)
+        let visible = self.active_visible_row_indices();
+        let s_row = start_row.min(lines.len() - 1);
+        let c_row = cur_row.min(lines.len() - 1);
+        let rows: Vec<usize> = if let (Some(sp), Some(cp)) = (
+            visible.iter().position(|&r| r == s_row),
+            visible.iter().position(|&r| r == c_row),
+        ) {
+            let (low, high) = if sp <= cp { (sp, cp) } else { (cp, sp) };
+            visible[low..=high]
+                .iter()
+                .copied()
+                .filter(|&r| !lines[r].is_current_dir)
+                .collect()
         } else {
-            (c_row, s_row)
+            let (low_row, high_row) = if s_row <= c_row {
+                (s_row, c_row)
+            } else {
+                (c_row, s_row)
+            };
+            (low_row..=high_row)
+                .filter(|&r| !lines[r].is_current_dir)
+                .collect()
         };
-        let rows: Vec<usize> = (low_row..=high_row)
-            .filter(|&r| !lines[r].is_current_dir)
-            .collect();
         let primary_idx = rows.iter().position(|&r| r == c_row).unwrap_or(0);
         (rows, primary_idx)
     }
@@ -1841,10 +1840,8 @@ impl App {
             return;
         }
 
-        // Line-wise or multi-line Visual mode operates on whole directory entries (excluding `.`)
-        let target_rows: Vec<usize> = (low_row..=high_row)
-            .filter(|&r| !self.active_buffer().lines[r].is_current_dir)
-            .collect();
+        // Line-wise or multi-line Visual mode operates on whole visible directory entries (excluding `.`)
+        let (target_rows, _) = self.collect_editable_span_rows(s_row, cur_row);
         let Some(&first_row) = target_rows.first() else {
             self.set_status("Cannot modify or yank '.' entry");
             self.mode = Mode::Normal;
@@ -1866,32 +1863,38 @@ impl App {
             self.mode = Mode::Normal;
         } else {
             self.push_undo_snapshot();
-            let mut deleted_items = Vec::new();
-            for _ in 0..target_rows.len() {
-                if first_row < self.active_buffer().lines.len() {
-                    let removed = self.active_buffer_mut().lines.remove(first_row);
-                    deleted_items.push(ClipboardItem {
-                        line: removed,
-                        is_cut: true,
-                    });
+            let deleted_items: Vec<ClipboardItem> = target_rows
+                .iter()
+                .map(|&r| ClipboardItem {
+                    line: self.active_buffer().lines[r].clone(),
+                    is_cut: true,
+                })
+                .collect();
+            let mut del_rows = target_rows;
+            del_rows.sort_unstable();
+            del_rows.dedup();
+            let min_raw_row = del_rows[0];
+            for r in del_rows.into_iter().rev() {
+                if r < self.active_buffer().lines.len() {
+                    self.active_buffer_mut().lines.remove(r);
                 }
             }
             self.clipboard = deleted_items;
             self.text_clipboard = None;
 
             if is_change {
+                let insert_at = min_raw_row.min(self.active_buffer().lines.len());
                 self.active_buffer_mut()
                     .lines
-                    .insert(first_row, BufferLine::new_empty());
-                self.active_buffer_mut().cursor_row = first_row;
+                    .insert(insert_at, BufferLine::new_empty());
+                self.active_buffer_mut().cursor_row = insert_at;
                 self.active_buffer_mut().cursor_col = 0;
                 self.mode = Mode::Insert;
             } else {
                 self.active_buffer_mut().cursor_row =
-                    first_row.min(self.active_buffer().lines.len().saturating_sub(1));
-                self.active_buffer_mut().clamp_cursor_normal();
+                    min_raw_row.min(self.active_buffer().lines.len().saturating_sub(1));
                 self.mode = Mode::Normal;
-                self.ensure_child_preview();
+                self.sync_cursor_to_filtered_view(false);
             }
         }
     }
@@ -2086,15 +2089,32 @@ impl App {
         Ok(())
     }
 
-    /// Search Mode (/pattern) across all visible columns.
+    /// Live active-pane filter Mode (`/pattern`): narrows visible rows on every keystroke.
     fn handle_search_mode(&mut self, key: KeyEvent, mut input: String) -> Result<()> {
+        let on_dot = self
+            .active_buffer()
+            .current_line()
+            .is_some_and(|l| l.is_current_dir);
+        let mut updated = false;
+
         match key.code {
             KeyCode::Esc => {
+                self.active_filter = None;
                 self.mode = Mode::Normal;
+                self.active_buffer_mut().clamp_cursor_normal();
+                self.ensure_child_preview();
             }
             KeyCode::Backspace => {
                 input.pop();
-                self.mode = Mode::Search { input };
+                updated = true;
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                Self::pop_last_word(&mut input);
+                updated = true;
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                input.clear();
+                updated = true;
             }
             KeyCode::Char(c)
                 if !key
@@ -2102,16 +2122,29 @@ impl App {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 input.push(c);
-                self.mode = Mode::Search { input };
+                updated = true;
             }
             KeyCode::Enter => {
-                if !input.is_empty() {
-                    self.search_query = Some(input.clone());
-                    self.jump_to_match(&input, true);
+                let pat = input.trim().to_string();
+                if pat.is_empty() {
+                    self.active_filter = None;
+                    self.mode = Mode::Normal;
+                    self.active_buffer_mut().clamp_cursor_normal();
+                    self.ensure_child_preview();
+                } else {
+                    self.search_query = Some(pat.clone());
+                    self.active_filter = Some(pat);
+                    self.mode = Mode::Normal;
+                    self.sync_cursor_to_filtered_view(on_dot);
                 }
-                self.mode = Mode::Normal;
             }
             _ => {}
+        }
+
+        if updated {
+            let prefer_first = !input.trim().is_empty();
+            self.mode = Mode::Search { input };
+            self.sync_cursor_to_filtered_view(prefer_first);
         }
         Ok(())
     }
@@ -2318,7 +2351,159 @@ impl App {
         self.ensure_child_preview();
     }
 
+    /// Active query string currently filtering `self.columns[self.active_col]`, if any.
+    fn current_filter_query(&self) -> Option<&str> {
+        if let Mode::Search { ref input } = self.mode {
+            let trimmed = input.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else {
+            self.active_filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }
+    }
+
+    /// Rows currently under active `Insert` / `MultiInsert` editing so they never vanish mid-typing.
+    fn pinned_filter_rows(&self) -> Vec<usize> {
+        match &self.mode {
+            Mode::Insert => vec![self.active_buffer().cursor_row],
+            Mode::MultiInsert { cursors, .. } => cursors.iter().map(|&(r, _)| r).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Compute the filtered, ranked row list for the active column if a filter is active.
+    fn active_filtered_rows(&self) -> Option<Vec<FilteredRow>> {
+        let query = self.current_filter_query()?;
+        let pinned = self.pinned_filter_rows();
+        Some(compute_filtered_rows(
+            &self.active_buffer().lines,
+            query,
+            &pinned,
+        ))
+    }
+
+    /// Return ordered buffer line indices visible in the active pane (`0..len` when unfiltered).
+    fn active_visible_row_indices(&self) -> Vec<usize> {
+        if let Some(rows) = self.active_filtered_rows() {
+            rows.into_iter().map(|r| r.line_idx).collect()
+        } else {
+            (0..self.active_buffer().lines.len()).collect()
+        }
+    }
+
+    /// Ensure cursor stays on a valid visible row in the active (possibly filtered) pane and refresh preview.
+    fn sync_cursor_to_filtered_view(&mut self, prefer_first_match: bool) {
+        let visible = self.active_visible_row_indices();
+        if visible.is_empty() {
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.ensure_child_preview();
+            return;
+        }
+        let cur = self.active_buffer().cursor_row;
+        if prefer_first_match || !visible.contains(&cur) {
+            let target = visible
+                .iter()
+                .copied()
+                .find(|&r| !self.active_buffer().lines[r].is_current_dir)
+                .unwrap_or(visible[0]);
+            self.active_buffer_mut().cursor_row = target;
+        }
+        self.active_buffer_mut().clamp_cursor_normal();
+        self.ensure_child_preview();
+    }
+
+    /// Move cursor by `delta` steps inside `active_visible_row_indices()`.
+    fn step_vertical_in_view(&mut self, delta: isize, update_preview: bool) {
+        let visible = self.active_visible_row_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let cur = self.active_buffer().cursor_row;
+        let cur_pos = visible.iter().position(|&r| r == cur).unwrap_or(0);
+        let next_pos = if delta >= 0 {
+            (cur_pos + delta as usize).min(visible.len() - 1)
+        } else {
+            cur_pos.saturating_sub(delta.unsigned_abs())
+        };
+        self.active_buffer_mut().cursor_row = visible[next_pos];
+        self.active_buffer_mut().clamp_cursor_normal();
+        if update_preview {
+            self.ensure_child_preview();
+        }
+    }
+
+    /// Jump cursor to the top (`to_bottom == false`) or bottom (`true`) visible row.
+    fn jump_vertical_edge_in_view(&mut self, to_bottom: bool, update_preview: bool) {
+        let visible = self.active_visible_row_indices();
+        let Some(&target) = (if to_bottom {
+            visible.last()
+        } else {
+            visible.first()
+        }) else {
+            return;
+        };
+        self.active_buffer_mut().cursor_row = target;
+        self.active_buffer_mut().clamp_cursor_normal();
+        if update_preview {
+            self.ensure_child_preview();
+        }
+    }
+
+    /// Step to next/prev matched entry in the filtered active pane (re-applying `search_query` if cleared).
+    fn step_filtered_match(&mut self, forward: bool) {
+        let reapplied = self.active_filter.is_none();
+        if reapplied {
+            let Some(query) = self.search_query.clone() else {
+                self.set_status("No previous search query");
+                return;
+            };
+            self.active_filter = Some(query);
+        }
+
+        let visible = self.active_visible_row_indices();
+        let matches_only: Vec<usize> = visible
+            .into_iter()
+            .filter(|&r| !self.active_buffer().lines[r].is_current_dir)
+            .collect();
+        if matches_only.is_empty() {
+            self.active_buffer_mut().cursor_row = 0;
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.ensure_child_preview();
+            if let Some(q) = self.active_filter.as_deref() {
+                self.set_status(format!("Pattern not found: {}", q));
+            }
+            return;
+        }
+
+        let cur = self.active_buffer().cursor_row;
+        let next_row = if reapplied {
+            if forward {
+                matches_only[0]
+            } else {
+                *matches_only.last().unwrap()
+            }
+        } else if let Some(pos) = matches_only.iter().position(|&r| r == cur) {
+            let next_pos = if forward {
+                (pos + 1) % matches_only.len()
+            } else if pos == 0 {
+                matches_only.len() - 1
+            } else {
+                pos - 1
+            };
+            matches_only[next_pos]
+        } else if forward {
+            matches_only[0]
+        } else {
+            *matches_only.last().unwrap()
+        };
+
+        self.move_cursor_row(next_row);
+    }
+
     /// Jump to the next (`forward = true`) or previous (`forward = false`) match across all visible columns.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn jump_to_match(&mut self, query: &str, forward: bool) {
         let raw = self.find_visible_matches(query);
         if raw.is_empty() {
@@ -2813,6 +2998,8 @@ impl App {
             return false;
         }
 
+        self.active_filter = None;
+
         if comps.iter().any(|c| c.starts_with('.')) && !self.config.show_hidden {
             self.config.show_hidden = true;
             self.reload_clean_columns();
@@ -2959,6 +3146,7 @@ impl App {
     fn enter_child_dir(&mut self, target_path: &Path) {
         let next_col = self.active_col + 1;
         if next_col < self.columns.len() && self.columns[next_col].current_dir == target_path {
+            self.active_filter = None;
             self.active_col += 1;
             self.ensure_child_preview();
         } else {
@@ -2970,6 +3158,7 @@ impl App {
                             self.stash_if_dirty(old);
                         }
                     }
+                    self.active_filter = None;
                     self.columns.push(buf);
                     self.active_col += 1;
                     self.ensure_child_preview();
@@ -3028,10 +3217,23 @@ impl App {
 
     /// Global undo across all columns (uncommitted edits first, then committed filesystem changes).
     fn undo(&mut self) -> Result<bool> {
+        let prev_loc = self
+            .columns
+            .get(self.active_col)
+            .map(|c| (self.active_col, c.current_dir.clone()));
         match self.undo_history.pop() {
             Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
                 let prev = self.restore_buffer_snapshot(entry);
                 self.redo_history.push(prev);
+                let cur_loc = self
+                    .columns
+                    .get(self.active_col)
+                    .map(|c| (self.active_col, c.current_dir.clone()));
+                if prev_loc != cur_loc {
+                    self.active_filter = None;
+                } else {
+                    self.sync_cursor_to_filtered_view(false);
+                }
                 self.set_status("Undid edit");
                 Ok(true)
             }
@@ -3056,10 +3258,23 @@ impl App {
 
     /// Global redo across all columns (buffer edits and committed filesystem changes).
     fn redo(&mut self) -> Result<bool> {
+        let prev_loc = self
+            .columns
+            .get(self.active_col)
+            .map(|c| (self.active_col, c.current_dir.clone()));
         match self.redo_history.pop() {
             Some(entry @ GlobalUndoEntry::BufferEdit { .. }) => {
                 let prev = self.restore_buffer_snapshot(entry);
                 self.undo_history.push(prev);
+                let cur_loc = self
+                    .columns
+                    .get(self.active_col)
+                    .map(|c| (self.active_col, c.current_dir.clone()));
+                if prev_loc != cur_loc {
+                    self.active_filter = None;
+                } else {
+                    self.sync_cursor_to_filtered_view(false);
+                }
                 self.set_status("Redid edit");
                 Ok(true)
             }
@@ -3159,6 +3374,7 @@ impl App {
             }
             if let Ok(buf) = DirectoryBuffer::load(&probe, show_hidden, natural_sort) {
                 self.columns = vec![buf];
+                self.active_filter = None;
             }
         } else if valid_len < self.columns.len() {
             self.columns.truncate(valid_len);
@@ -3186,10 +3402,8 @@ impl App {
             }
         }
 
-        self.ensure_child_preview();
+        self.sync_cursor_to_filtered_view(false);
     }
-
-    /// Safely paste clipboard items (or inline text from char-wise Visual yank/cut)
     /// after (`after == true`, 'p') or before ('P') the cursor.
     fn paste_clipboard(&mut self, after: bool) {
         if let Some(inline_text) = self.text_clipboard.clone() {
@@ -3340,7 +3554,7 @@ impl App {
         }
 
         self.active_buffer_mut().clamp_cursor_normal();
-        self.ensure_child_preview();
+        self.sync_cursor_to_filtered_view(false);
     }
 
     /// Resolve the currently selected entry to its real filesystem path.
@@ -3900,6 +4114,7 @@ mod tests {
             text_clipboard: None,
             last_char_find: None,
             search_query: None,
+            active_filter: None,
             status_msg: None,
             opener_tx,
             opener_rx,
@@ -6329,6 +6544,142 @@ mod tests {
             .status_msg
             .as_ref()
             .is_some_and(|(s, _)| s.contains("unavailable in uncommitted buffer edits")));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_slash_live_filter_glob_name_part_and_safety() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_slash_filter_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let sub_dir = temp_dir.join("sub_dir");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("child.txt"), "c").unwrap();
+        fs::write(temp_dir.join("alpha.txt"), "a").unwrap();
+        fs::write(temp_dir.join("notes.md"), "n").unwrap();
+        fs::write(temp_dir.join("z_2025_01.md"), "z").unwrap();
+        fs::write(temp_dir.join("a_2025_10.md"), "x").unwrap();
+        fs::write(temp_dir.join("guide.rs"), "g").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+        let total_lines = app.active_buffer().lines.len();
+
+        // 1. Live typing '/ *.md' trims leading space and filters active pane only (no phantom deletions)
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in " *.md".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        let live_names: Vec<String> = app
+            .active_visible_row_indices()
+            .into_iter()
+            .map(|r| app.active_buffer().lines[r].clean_name().to_string())
+            .collect();
+        assert_eq!(
+            live_names,
+            vec![".", "a_2025_10.md", "notes.md", "z_2025_01.md"]
+        );
+        assert!(!app.active_buffer().is_dirty());
+        assert!(app.collect_all_diffs().unwrap().is_empty());
+
+        // Enter keeps filter active in Normal mode; j/k and n/N navigate matched items
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_filter.as_deref(), Some("*.md"));
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "a_2025_10.md"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "notes.md"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "z_2025_01.md"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('N')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "notes.md"
+        );
+
+        // Esc clears filter while keeping cursor on selected item; n re-applies last filter
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert!(app.active_filter.is_none());
+        assert_eq!(app.active_visible_row_indices().len(), total_lines);
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "notes.md"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_filter.as_deref(), Some("*.md"));
+        assert_eq!(
+            app.active_buffer().current_line().unwrap().clean_name(),
+            "a_2025_10.md"
+        );
+
+        // 2. '/2025' ranks by matched name part ('2025_01' before '2025_10') and Visual delete only removes visible items
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in "2025".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        let part_names: Vec<String> = app
+            .active_visible_row_indices()
+            .into_iter()
+            .map(|r| app.active_buffer().lines[r].clean_name().to_string())
+            .collect();
+        assert_eq!(part_names, vec![".", "z_2025_01.md", "a_2025_10.md"]);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')), &mut term)
+            .unwrap();
+        assert_eq!(app.clipboard.len(), 2);
+        // Hidden items like guide.rs and notes.md remain untouched in lines!
+        assert!(app
+            .active_buffer()
+            .lines
+            .iter()
+            .any(|l| l.clean_name() == "guide.rs"));
+        assert!(app
+            .active_buffer()
+            .lines
+            .iter()
+            .any(|l| l.clean_name() == "notes.md"));
+        assert!(app.undo().unwrap());
+
+        // 3. Clearing via Esc in Normal restores full view and zk Flash remains unchanged across visible columns
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        let sub_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "sub_dir")
+            .unwrap();
+        app.move_cursor_row(sub_pos);
+        assert_eq!(app.columns.len(), 2);
+        let flash = app.build_flash_matches("txt");
+        assert!(flash.iter().any(|m| m.col_idx == 0));
+        assert!(flash.iter().any(|m| m.col_idx == 1));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

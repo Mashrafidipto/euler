@@ -30,7 +30,7 @@ Keybindings (Normal Mode):
     w, e, b             Jump word forward / end of word / backward
     0, $                Jump to start / end of filename
     f/F/t/T<c>, ;/,     Find / till character on line and repeat
-    /, n, N             Search across visible columns (next / prev)
+    /, n, N             Live active-pane filter (glob e.g. *.md or name part), next / prev, Esc clear
     zk                  Flash jump labels across visible columns
     gf / gd / gs        Recursive fuzzy find files / folders / all (:find [q])
     v, V, Ctrl-v        Visual mode / Visual Line / Multicursor (w/e/v/i/a/I/A/d/c/r)
