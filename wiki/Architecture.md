@@ -14,6 +14,7 @@ Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](h
 | `natord` (`1.0.9`) | Natural version sorting (`2.txt` before `10.txt`) |
 | `serde` / `serde_yaml` (`1.0` / `0.9.34`) | Loading `~/.config/euler/config.yaml` |
 | `anyhow` (`1.0`) | Error propagation and context |
+| `ignore` (`0.4`) | Parallel `.gitignore`-aware recursive file/folder search (`FindSession`) |
 
 ---
 
@@ -35,10 +36,11 @@ src/
 │   ├── archive.rs        # Archive format detection, extraction (with encrypted TTY prompt), compression
 │   ├── diff.rs           # compute_diff_actions, finalize_plan_actions, FsAction, FsPlan, cycle staging & DAG sort
 │   ├── executor.rs       # execute_plan_with_terminal, PartialExecutionError rollback, EXDEV fallback, XDG Trash
+│   ├── finder.rs         # FindSession parallel ignore-aware walker & fuzzy scorer
 │   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Trashed)
 ├── input/
 │   ├── mod.rs
-│   ├── mode.rs           # Mode enum (13 interactive modes) and FlashMatch
+│   ├── mode.rs           # Mode enum (14 interactive modes) and FlashMatch
 │   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, Multicursor & Visual range helpers
 └── ui/
     ├── mod.rs

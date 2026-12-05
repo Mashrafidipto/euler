@@ -113,10 +113,10 @@ A column displays `[+]` and counts as dirty whenever its live non-empty real lin
 Inside `App::run` ([src/app.rs](src/app.rs)):
 - Rendering is **event-driven** (`needs_render` boolean) rather than burning CPU in a fixed FPS loop.
 - `event::poll` waits up to `60s` when idle, or `150ms` while a status message is active (status messages auto-expire after `4s` in `current_status()`).
-- Each loop iteration drains `opener_rx` so failures from background processes (`xdg-open` or GUI apps via `go`) appear immediately in the status bar.
+- Each loop iteration drains `opener_rx` and `find_session` (`FindSession::drain_messages`) so background opener failures appear immediately and recursive Finder batches stream live (`50ms` poll timeout while scanning).
 
-### The 13 Modes ([src/input/mode.rs](src/input/mode.rs))
-1. **`Normal`**: Navigation (`h`/`j`/`k`/`l`, `Ctrl-h`/`Ctrl-l`, `w`/`e`/`b`/`0`/`$`, `f`/`F`/`t`/`T`/`;`/`,`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`), chords (`dd`, `yy`, `cw`, `cc`, `r`, `g.`, `gx`, `go`, `gt`, `zk`), paste (`p`/`P`), undo/redo (`u`/`Ctrl-r`), search (`/`/`n`/`N`), and mode switches. Two-key chords use `App::read_next_key_press()` so terminal resize or key-release events don't cancel a sequence mid-chord, while `Control`/`Alt` modifiers are filtered so `d` + `Ctrl-d` doesn't fire `dd`.
+### The 14 Modes ([src/input/mode.rs](src/input/mode.rs))
+1. **`Normal`**: Navigation (`h`/`j`/`k`/`l`, `Ctrl-h`/`Ctrl-l`, `w`/`e`/`b`/`0`/`$`, `f`/`F`/`t`/`T`/`;`/`,`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`), chords (`dd`, `yy`, `cw`, `cc`, `r`, `gf`, `gd`, `gs`, `g.`, `gx`, `go`, `gt`, `zk`), paste (`p`/`P`), undo/redo (`u`/`Ctrl-r`), search (`/`/`n`/`N`), and mode switches. Two-key chords use `App::read_next_key_press()` so terminal resize or key-release events don't cancel a sequence mid-chord, while `Control`/`Alt` modifiers are filtered so `d` + `Ctrl-d` doesn't fire `dd`.
 2. **`Insert`**: Edits `BufferLine::text` directly (`insert_char`, `delete_char_before`, `delete_char_under`, `delete_word_before`, `clear_to_start`, `insert_line_below`). Returning to `Normal` via `Esc` clamps the cursor and refreshes child preview.
 3. **`Visual`**: Unified `Mode::Visual { start_row, start_col, line_wise }`:
    - `v` starts char-wise selection on a single row (`d`/`x`/`c`/`s`/`y` operate on the exact character slice and store into `text_clipboard` for inline `p`/`P`).
@@ -127,14 +127,15 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
    - Supports Vim insert/edit operators across all cursors simultaneously: `i`/`a` (at/after each cursor), `I`/`A` (start/end of each line), `x`/`s`/`r<ch>`/`D`/`C`/`dd`/`cc`, motion-based `d<motion>`/`c<motion>` (`dw`, `de`, `cw`, `ct.`, etc.), plus `v` to toggle per-cursor visual selection (`o` swaps ends).
 5. **`MultiInsert`**: Live simultaneous multiline cursor editing (`Mode::MultiInsert { cursors, primary_idx }`):
    - Every typed char, `Backspace`, `Delete`, `Ctrl-w`, and `Ctrl-u` applies immediately across all tracked `(row, col)` cursors via `DirectoryBuffer`'s `*_at` helpers; `Esc` or `Enter` exits cleanly to `Normal`, and a single `u` reverts the whole session.
-6. **`Command`**: Parses `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:e`/`:edit`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
+6. **`Command`**: Parses `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:e`/`:edit`, `:find [query]`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
 7. **`Search`**: `/pattern` collects all case-insensitive matches across `App::visible_col_range()` (`find_visible_matches`); `n` / `N` cycle across all visible columns.
 8. **`Flash`**: Activated by `zk`. `build_flash_matches()` finds matches across all visible columns, inspects every match's *next* character, excludes both cases of those continuation characters from `FLASH_LABELS`, and assigns single-key jump labels so you can either keep typing to narrow matches or press a label key to jump immediately.
 9. **`OpenWith`**: `go` prompts for a program name; `App::is_terminal_program()` decides whether to suspend the TUI (e.g. `vim`, `less`, `man`) or spawn detached with stderr monitoring.
 10. **`ConfirmModal`**: Shown by `:w`/`:wq` when deletions are present and `config.confirm_diff` is `true` (scroll with `j`/`k`/`Ctrl-d`/`Ctrl-u`, confirm with `y`/`Enter`, abort with `n`/`q`/`Esc`).
 11. **`DiffModal`**: Shown by `:d`/`:diff` to inspect all pending `FsPlan` actions without modifying disk (press `w` inside the modal to proceed to `:w`).
 12. **`ArchiveChoiceModal`**: Shown when renaming/copying an archive into a *different* archive format (e.g. `.tar.gz` → `.zip`), letting you pick `[1]` Convert, `[2]` Wrap, or `[r]` Plain rename/copy.
-13. **`HelpModal`**: Scrollable keybinding cheatsheet (`:h`/`:help`).
+13. **`FindModal`**: Activated by `gf` (files), `gd` (folders), `gs` (all), or `:find [query]`. `FindSession` ([src/engine/finder.rs](src/engine/finder.rs)) streams batched `ignore::WalkBuilder` results from a background thread over `mpsc` and fuzzy-ranks entries live; `Ctrl-n`/`Ctrl-p` navigate results, `Tab`/`Ctrl-t` cycle `[All]`/`[Files]`/`[Folders]`, `Ctrl-h` toggles hidden/`.gitignore`, `Enter` jumps columns via `navigate_to_found_path` (preserving dirty stashed panes), and `Ctrl-o` jumps and opens immediately.
+14. **`HelpModal`**: Scrollable keybinding cheatsheet (`:h`/`:help`).
 
 All horizontal motion, operator range, and visual range helpers live cleanly in [src/input/motions.rs](src/input/motions.rs) (`move_cursor_on_line`, `move_word_forward`, `move_word_end`, `move_word_backward`, `word_change_end`, `find_char_on_line`, `operator_motion_range`, `visual_char_range_for_row`, `per_cursor_selection_range`).
 
@@ -217,11 +218,12 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 | [src/app.rs](src/app.rs) | `App` controller, event loop, mode handlers, multi-column nav, global undo/redo, openers/subshells |
 | [src/buffer/line.rs](src/buffer/line.rs) | `EntryId`, `FileType`, `ItemMeta`, `BufferLine` |
 | [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading (files before folders), natural sort, `is_dirty`, inline buffer mutations |
-| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (13 modes) and `FlashMatch` |
+| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (14 modes) and `FlashMatch` |
 | [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, Multicursor (`move_cursor_on_line`, `operator_motion_range`, `per_cursor_selection_range`), and Visual range helpers |
 | [src/engine/diff.rs](src/engine/diff.rs) | `FsAction`, `FsPlan`, `compute_diff_actions` / `compute_diff`, `finalize_plan_actions`, cycle staging, topological ordering |
 | [src/engine/executor.rs](src/engine/executor.rs) | Plan execution, `EXDEV` moves, recursive copy, XDG Trash |
 | [src/engine/archive.rs](src/engine/archive.rs) | Format detection, extract/compress/convert, interactive encrypted prompt |
+| [src/engine/finder.rs](src/engine/finder.rs) | Background `ignore::WalkBuilder` file/folder scanner (`FindSession`) and fuzzy matcher |
 | [src/engine/undo.rs](src/engine/undo.rs) | `UndoAction` (`revert` / `reapply`) |
 | [src/ui/terminal.rs](src/ui/terminal.rs) | Raw terminal lifecycle, buffered renderer, modals, safe truncation |
 | [src/ui/theme.rs](src/ui/theme.rs) | `Theme` color palette |

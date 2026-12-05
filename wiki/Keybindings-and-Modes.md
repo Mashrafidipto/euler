@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 13 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `DiffModal`, `ArchiveChoiceModal`, and `HelpModal`.
+Euler implements 14 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, and `HelpModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -50,6 +50,7 @@ Euler implements 13 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `/` | Enter screen-wide Search mode (`/pattern`) across all visible columns |
 | `n` / `N` | Jump to next / previous case-insensitive match across all visible columns |
 | `zk` | Enter Flash mode (`flash.nvim`-style incremental screen-wide search with jump labels) |
+| `gf` / `gd` / `gs` | Open recursive fuzzy Finder rooted in active directory filtered to `[Files]` / `[Folders]` / `[All]` |
 | `g.` | Toggle hidden dotfiles (`config.show_hidden`) and reload clean columns |
 | `gx` | Open selected item (resolving symlinks) with `config.opener` (`xdg-open`) |
 | `go` | Prompt `Open with: ` and open selected item (resolving symlinks) in that program |
@@ -112,6 +113,7 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 | `:q!` | Force quit immediately, discarding uncommitted edits |
 | `:wq` / `:x` | Save all dirty columns (prompting only on deletions if `confirm_diff: true`) and quit |
 | `:e` / `:edit` | Reload active directory column from disk, discarding its uncommitted edits |
+| `:find [query]` | Open recursive fuzzy Finder (`[All]`), optionally pre-filled with `[query]` |
 | `:!<cmd>` | Run `<cmd>` via `$SHELL -c` in the active directory and pause for `<Enter>` |
 | `:!` / `:sh` / `:shell` | Open an interactive `$SHELL` in the active directory |
 | `:h` / `:help` | Open the keybinding cheatsheet modal |
@@ -120,8 +122,15 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 
 ---
 
-## Diff, Confirm, Archive Choice & Help Modals
+## Finder, Diff, Confirm, Archive Choice & Help Modals
 
+- **Recursive Fuzzy Finder Modal (`FindModal`, `gf` / `gd` / `gs` / `:find [query]`):**
+  - Type to fuzzy-filter files and folders under the active directory (supports whitespace-separated tokens and `.gitignore`-aware background streaming).
+  - `Ctrl-n` / `Ctrl-p` move selection down / up (`Down` / `Up` arrows also work when `disable_arrow_keys: false`).
+  - `Tab` / `Ctrl-t` cycles `[All]` → `[Files]` → `[Folders]`.
+  - `Ctrl-h` toggles hidden dotfiles and `.gitignore` filtering.
+  - `Backspace` / `Ctrl-w` / `Ctrl-u` delete character / delete previous word / clear query.
+  - `<Enter>` jumps Euler's columns directly to the item (preserving stashed dirty panes); `Ctrl-o` jumps and immediately opens (`$EDITOR` / enter directory); `Esc` closes.
 - **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
