@@ -16,7 +16,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | Key | Action |
 | :--- | :--- |
 | `h` | Move to parent / left directory column (loads parent dir if on leftmost column) |
-| `l` | Enter child directory (or dir symlink), or open file / `.` (current directory) in `default_editor` (falls back to `xdg-open`) |
+| `l` | Enter child directory (or dir symlink), or open file in `default_editor` (falls back to `xdg-open`); does nothing on `.` |
 | `<Enter>` | Enter child directory (or dir symlink), or open file / `.` (current directory) with `opener` (`xdg-open`) |
 | `Ctrl-h` / `Ctrl-l` | Switch focus between visible panes (including across `:e` split groups) without shifting `view_offset` |
 | `Ctrl-q` | Close the active `:e` split group without quitting Euler (warns on unsaved edits) |

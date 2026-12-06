@@ -80,7 +80,7 @@ How does Euler know whether editing a line means **rename**, **delete**, or **cr
   - `source_path: Option<PathBuf>` — Original absolute path on disk. Preserved across `dd` (cut) + `p` (paste) into another column so Euler generates `FsAction::Move` instead of `Delete + Create`.
   - `copy_source: Option<PathBuf>` — Original absolute path on disk set when pasting a `yy` (yanked) item, producing `FsAction::Copy` (or archive `Extract`/`Compress` with `remove_source: false`).
 
-  - `is_current_dir: bool` — Marks the pinned, read-only `.` current-directory entry at row `0` so you can open `current_dir` without leaving the pane (`<Enter>`, `l`, `gx`, `go`).
+  - `is_current_dir: bool` — Marks the pinned, read-only `.` current-directory entry at row `0` (`<Enter>`, `gx`, `go` open `current_dir`, while `l` is a no-op so pressing `l` on a folder never launches `$EDITOR`).
 
 ### Dirty Detection (`DirectoryBuffer::is_dirty`)
 A column displays `[+]` and counts as dirty whenever its live non-empty real lines differ from `baseline`:

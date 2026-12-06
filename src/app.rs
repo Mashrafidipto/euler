@@ -3751,19 +3751,19 @@ impl App {
         }
     }
 
-    /// Open directory on the right or open file/`.` with `$EDITOR` (`l`) or `xdg-open` (`Enter`).
+    /// Open directory on the right (`l`/`Enter`), open files with `$EDITOR` (`l`) or
+    /// `xdg-open` (`Enter`), and treat `l` on the current directory `.` entry as a no-op.
     fn open_selected_or_enter(&mut self, use_editor: bool, terminal: &mut Terminal) -> Result<()> {
         let is_current_dir = self
             .active_buffer()
             .current_line()
             .is_some_and(|l| l.is_current_dir);
+        if is_current_dir && use_editor {
+            return Ok(());
+        }
         if let Some(target_path) = self.resolve_selected_target() {
             if is_current_dir {
-                if use_editor {
-                    self.open_in_editor(&target_path, terminal)?;
-                } else {
-                    self.open_path_with_system_opener(&target_path);
-                }
+                self.open_path_with_system_opener(&target_path);
             } else if target_path.is_dir() {
                 self.enter_child_dir(&target_path);
             } else if use_editor {
@@ -4414,9 +4414,13 @@ impl App {
         Ok(())
     }
 
-    /// Open a file (or `.`) in the user's configured editor, falling back to `opener`
+    /// Open a file in the user's configured editor, falling back to `opener`
     /// only when no editor is configured (`default_editor` / `$EDITOR` / `$VISUAL` are empty).
+    /// Directories are never launched in `$EDITOR`.
     fn open_in_editor(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
+        if path.is_dir() {
+            return Ok(());
+        }
         let parts = split_command_words(&self.config.default_editor);
 
         let Some((bin, args)) = parts.split_first() else {
@@ -6489,7 +6493,8 @@ mod tests {
         .unwrap();
         mark_executable(&trap_opener);
 
-        // 2. Pressing `l` with configured editor launches editor (never xdg-open), including on `.`
+        // 2. Pressing `l` with configured editor launches editor on files (never xdg-open),
+        //    but does nothing when cursor is on `.` (a directory).
         let mut term = Terminal::headless();
         let config_editor = Config {
             default_editor: format!("'{}' --flag", bob_nvim.display()),
@@ -6506,15 +6511,16 @@ mod tests {
         );
         assert!(!opener_log.exists());
 
-        // Also test `l` on `.` opens work_dir in the configured editor
+        // `l` on `.` must do nothing (never opens work_dir in Neovim/$EDITOR or xdg-open).
+        let _ = fs::remove_file(&editor_log);
+        let cols_before = app.columns.len();
         app.active_buffer_mut().cursor_row = 0;
         app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
             .unwrap();
-        assert_eq!(
-            fs::read_to_string(&editor_log).unwrap().trim(),
-            format!("--flag {}", work_dir.canonicalize().unwrap().display())
-        );
+        assert!(!editor_log.exists());
         assert!(!opener_log.exists());
+        assert_eq!(app.columns.len(), cols_before);
+        assert_eq!(app.active_col, 0);
 
         // 3. Explicit missing editor reports clear Error status instead of silently opening xdg-open
         let config_missing = Config {
@@ -6552,6 +6558,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(opener_log.exists(), "Expected empty default_editor to invoke opener");
+
+        // Pressing `l` on `.` with empty default_editor also does nothing (no fallback opener).
+        let _ = fs::remove_file(&opener_log);
+        app_empty.active_buffer_mut().cursor_row = 0;
+        app_empty
+            .handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!opener_log.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -6886,6 +6901,7 @@ mod tests {
         let work_dir = temp_dir.join("work");
         let sub_dir = work_dir.join("sub_folder");
         fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(work_dir.join("note.txt"), "note").unwrap();
         fs::write(sub_dir.join("before.txt"), "1").unwrap();
 
         // Mock editor lives outside work_dir and creates a new file inside sub_folder while editing
@@ -6908,10 +6924,24 @@ mod tests {
         };
         let mut app = App::new(&work_dir, cfg).unwrap();
         let mut term = Terminal::headless();
+        let sub_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "sub_folder")
+            .unwrap();
+        app.move_cursor_row(sub_pos);
         assert_eq!(app.columns.len(), 2); // sub_folder preview open at col 1
 
-        // Open `.` in col 0 with `l`; child preview col 1 must refresh cleanly too
-        app.active_buffer_mut().cursor_row = 0;
+        // Open note.txt in col 0 with `l` while col 1 keeps sub_folder preview open;
+        // child preview col 1 must refresh cleanly after the editor exits.
+        let note_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "note.txt")
+            .unwrap();
+        app.move_cursor_row(note_pos);
         app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
             .unwrap();
         assert!(app.columns[1]
