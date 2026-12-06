@@ -234,12 +234,14 @@ impl App {
         start..end
     }
 
-    /// Compute a valid sliding `view_offset` keeping `active_col` visible within `budget` panes.
-    fn compute_view_offset(
+    /// Shared sliding-window offset helper; `slide_left_on_edge` pulls the parent column
+    /// into slot 0 in `>= 3` pane viewports when retreating left via `h`.
+    fn compute_view_offset_impl(
         len: usize,
         active_col: usize,
         cur_offset: usize,
         budget: usize,
+        slide_left_on_edge: bool,
     ) -> usize {
         if budget <= 1 {
             return active_col.min(len.saturating_sub(1));
@@ -248,11 +250,17 @@ impl App {
             return 0;
         }
         let max_offset = len - budget;
+        if budget == 2 {
+            // In a 2-pane viewport `offset` and `offset + 1` touch both edges with no
+            // middle column; keeping `active_col` in slot 0 (or slot 1 at the deepest
+            // column) prevents flip-flopping on reload or cursor moves.
+            return active_col.min(max_offset);
+        }
         let mut offset = cur_offset.min(max_offset);
         if active_col >= offset + budget - 1 && offset < max_offset {
             offset = (active_col + 2 - budget).min(max_offset);
         }
-        if active_col <= offset && offset > 0 {
+        if slide_left_on_edge && active_col <= offset && offset > 0 {
             offset = active_col.saturating_sub(1);
         }
         if active_col < offset {
@@ -263,11 +271,40 @@ impl App {
         offset.min(max_offset)
     }
 
+    /// Compute a valid sliding `view_offset` keeping `active_col` visible within `budget` panes.
+    fn compute_view_offset(
+        len: usize,
+        active_col: usize,
+        cur_offset: usize,
+        budget: usize,
+    ) -> usize {
+        Self::compute_view_offset_impl(len, active_col, cur_offset, budget, true)
+    }
+
+    /// Preserve `cur_offset` when `active_col` is already visible within `budget` panes,
+    /// otherwise compute a valid sliding `view_offset`.
+    fn clamp_view_offset_in_place(
+        len: usize,
+        active_col: usize,
+        cur_offset: usize,
+        budget: usize,
+    ) -> usize {
+        if budget <= 2 || len <= budget {
+            return Self::compute_view_offset(len, active_col, cur_offset, budget);
+        }
+        let max_offset = len - budget;
+        let offset = cur_offset.min(max_offset);
+        if active_col >= offset && active_col < offset + budget {
+            return offset;
+        }
+        Self::compute_view_offset(len, active_col, cur_offset, budget)
+    }
+
     /// Re-clamp `view_offset` on all open `:e` groups after budgets change.
     fn rebalance_all_group_viewports(&mut self) {
         let total = self.group_slots.len();
         let active_budget = group_pane_budget(self.active_group, total);
-        self.view_offset = Self::compute_view_offset(
+        self.view_offset = Self::clamp_view_offset_in_place(
             self.columns.len(),
             self.active_col,
             self.view_offset,
@@ -276,7 +313,7 @@ impl App {
         for (g_idx, slot) in self.group_slots.iter_mut().enumerate() {
             if let Some(g) = slot {
                 let budget = group_pane_budget(g_idx, total);
-                g.view_offset = Self::compute_view_offset(
+                g.view_offset = Self::clamp_view_offset_in_place(
                     g.columns.len(),
                     g.active_col,
                     g.view_offset,
@@ -393,7 +430,14 @@ impl App {
                 self.columns.push(buf);
             }
         }
-        self.adjust_viewport_for_active_col();
+        let budget = self.active_group_budget();
+        self.view_offset = Self::compute_view_offset_impl(
+            self.columns.len(),
+            self.active_col,
+            self.view_offset,
+            budget,
+            false,
+        );
         // Note: When cursor is on a file (child_path_opt is None), do NOT close
         // or truncate adjacent columns. Keep open folders viewable side-by-side.
         // Adjacent columns are only updated when the cursor moves to a new folder.
@@ -3752,7 +3796,7 @@ impl App {
         if !cols.is_empty() {
             *active_col = (*active_col).min(cols.len() - 1);
         }
-        *view_offset = Self::compute_view_offset(cols.len(), *active_col, *view_offset, budget);
+        *view_offset = Self::clamp_view_offset_in_place(cols.len(), *active_col, *view_offset, budget);
     }
 
     /// Reload all unmodified columns across all open groups, pruning deleted child panes and refreshing preview.
@@ -4036,7 +4080,7 @@ impl App {
         if !cols.is_empty() {
             *active_col = (*active_col).min(cols.len() - 1);
         }
-        *view_offset = Self::compute_view_offset(cols.len(), *active_col, *view_offset, budget);
+        *view_offset = Self::clamp_view_offset_in_place(cols.len(), *active_col, *view_offset, budget);
         fell_back
     }
 
@@ -7845,6 +7889,160 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(app.group_slots.len(), 4);
         assert_eq!(app.dirty_dir_count(), 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_colon_write_preserves_split_pane_nested_folder_viewport() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_write_viewport_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root = temp_dir.join("root");
+        let a_dir = temp_dir.join("a");
+        let b_dir = a_dir.join("b");
+        let c_dir = b_dir.join("c");
+        let d_dir = c_dir.join("d");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&d_dir).unwrap();
+        fs::write(a_dir.join("file_a.txt"), "a").unwrap();
+        fs::write(b_dir.join("file_b.txt"), "b").unwrap();
+        fs::write(c_dir.join("file_c.txt"), "c").unwrap();
+        fs::write(d_dir.join("file_d.txt"), "d").unwrap();
+
+        let mut app = App::new(&root, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // Open `:e a/` -> 2 groups with `[2, 2]` pane budgets, active group = 1 (`budget = 2`).
+        app.execute_colon_command(&format!("e {}", a_dir.display()), &mut term)
+            .unwrap();
+        assert_eq!(app.group_slots.len(), 2);
+        assert_eq!(app.active_group, 1);
+        assert_eq!(app.active_group_budget(), 2);
+
+        // Move into `a/b/` and select `c/` so `columns = [a, b, c]` and viewport shows `[b, c]`.
+        let b_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "b")
+            .unwrap();
+        app.move_cursor_row(b_pos);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        let c_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "c")
+            .unwrap();
+        app.move_cursor_row(c_pos);
+        assert_eq!(app.columns.len(), 3);
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.view_offset, 1);
+        assert_eq!(app.visible_col_range(), 1..3);
+
+        // Edit inside `a/b/` (active_col = 1) and write with `:w` -> must keep `[b, c]`, never revert to `a`.
+        let fb_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "file_b.txt")
+            .unwrap();
+        app.move_cursor_row(fb_pos);
+        app.active_buffer_mut().lines[fb_pos].text = "file_b_v2.txt".to_string();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(b_dir.join("file_b_v2.txt").exists());
+        assert_eq!(app.active_col, 1);
+        assert_eq!(app.columns[app.active_col].current_dir, b_dir);
+        assert_eq!(app.view_offset, 1);
+        assert_eq!(app.visible_col_range(), 1..3);
+        assert_eq!(app.columns[app.visible_col_range().start].current_dir, b_dir);
+
+        // Enter `a/b/c/` and select `d/` -> `columns = [a, b, c, d]`, viewport shows `[c, d]`.
+        let c_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "c")
+            .unwrap();
+        app.move_cursor_row(c_pos);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        let d_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "d")
+            .unwrap();
+        app.move_cursor_row(d_pos);
+        assert_eq!(app.columns.len(), 4);
+        assert_eq!(app.active_col, 2);
+        assert_eq!(app.view_offset, 2);
+        assert_eq!(app.visible_col_range(), 2..4);
+
+        // Edit inside `a/b/c/` and write with `:w` -> must keep `[c, d]`, not slide backward.
+        let fc_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "file_c.txt")
+            .unwrap();
+        app.move_cursor_row(fc_pos);
+        app.active_buffer_mut().lines[fc_pos].text = "file_c_v2.txt".to_string();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(c_dir.join("file_c_v2.txt").exists());
+        assert_eq!(app.active_col, 2);
+        assert_eq!(app.columns[app.active_col].current_dir, c_dir);
+        assert_eq!(app.view_offset, 2);
+        assert_eq!(app.visible_col_range(), 2..4);
+
+        // Close `:e` split (`:q` / `:bd`) back to single 4-col pane and test `:w` in 4-col window after Ctrl-h.
+        app.execute_colon_command("bd", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 1);
+        assert_eq!(app.active_group_budget(), 4);
+
+        // Open `temp_dir` -> `a` -> `b` -> `c` -> `d` (`5` columns, `view_offset = 1`, showing `[a, b, c, d]`).
+        let mut app4 = App::new(&temp_dir, Config::default()).unwrap();
+        for dir_name in ["a", "b", "c", "d"] {
+            let pos = app4
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == dir_name)
+                .unwrap();
+            app4.move_cursor_row(pos);
+            app4.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+                .unwrap();
+        }
+        assert_eq!(app4.columns.len(), 5);
+        assert_eq!(app4.active_col, 4);
+        assert_eq!(app4.view_offset, 1);
+
+        // Move active focus back to col 1 (`a/`, slot 0 of viewport) via Ctrl-h repeatedly.
+        // Verify `:w` on a file in slot 0 of `[a, b, c, d]` keeps `view_offset = 1` instead of sliding to `0`.
+        for _ in 0..3 {
+            app4.handle_key(
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+                &mut term,
+            )
+            .unwrap();
+        }
+        assert_eq!(app4.active_col, 1);
+        assert_eq!(app4.view_offset, 1);
+        let fa_pos = app4
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "file_a.txt")
+            .unwrap();
+        app4.move_cursor_row(fa_pos);
+        app4.active_buffer_mut().lines[fa_pos].text = "file_a_v2.txt".to_string();
+        app4.execute_colon_command("w", &mut term).unwrap();
+        assert!(a_dir.join("file_a_v2.txt").exists());
+        assert_eq!(app4.active_col, 1);
+        assert_eq!(app4.view_offset, 1);
+        assert_eq!(app4.visible_col_range(), 1..5);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
