@@ -53,7 +53,7 @@ Entrypoints:
 - [src/main.rs](src/main.rs) (`euler` binary) and [src/bin/el.rs](src/bin/el.rs) (`el` short alias) both call `euler::run()` in [src/lib.rs](src/lib.rs).
 
 Inside `euler::run()`:
-1. **CLI parsing (`parse_cli_args`):** Handles `-h`/`--help`, `-v`/`--version`, `--new`, and an optional starting directory path (defaults to current working directory).
+1. **CLI parsing (`parse_cli_args`):** Handles `-h`/`--help`, `-v`/`--version`, `--new`, `--`, and 1 to 4 directory paths (defaults to current working directory; extra folders beyond 4 are ignored, and invalid/non-directory paths are rejected cleanly before terminal setup).
 2. **Nesting guard (`nesting_guard_message`):** Reads `EULER_LEVEL`. When you spawn a shell from inside Euler (`gt`, `:sh`, `:!`), Euler increments `EULER_LEVEL`. If you accidentally run `el` inside that subshell without `--new`, Euler prints a reminder and exits immediately instead of nesting TUI instances.
 3. **Configuration (`Config::load_with_warning` in [src/config.rs](src/config.rs)):**
    - Looks in `$XDG_CONFIG_HOME/euler/config.yaml` (or `~/.config/euler/config.yaml`, falling back to `config.yml`).
@@ -62,7 +62,7 @@ Inside `euler::run()`:
    - `default_editor` (also accepts YAML alias `editor`; empty/`null` values fall back to `$EDITOR`, then `$VISUAL`, then `""` where `l` uses `config.opener`, i.e., `xdg-open`).
    - Invalid YAML never crashes startup; instead `config_warning` is shown in the bottom status bar.
 4. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
-5. **Initial load (`App::new`):** Loads the target directory into `columns[0]` and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory (for example, when no files sort ahead of it), `columns[1]` opens automatically.
+5. **Initial load (`App::new` / `App::new_with_dirs`):** Loads 1 to 4 target directories into workspace groups before entering raw mode, focuses group `0`, and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory, `columns[1]` opens automatically.
 
 ---
 
@@ -115,8 +115,8 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
 - `event::poll` waits up to `60s` when idle, or `150ms` while a status message is active (status messages auto-expire after `4s` in `current_status()`).
 - Each loop iteration drains `opener_rx` and `find_session` (`FindSession::drain_messages`) so background opener failures appear immediately and recursive Finder batches stream live (`50ms` poll timeout while scanning).
 
-### The 15 Modes ([src/input/mode.rs](src/input/mode.rs))
-1. **`Normal`**: Navigation (`h`/`j`/`k`/`l`, `Ctrl-h`/`Ctrl-l`, `w`/`e`/`b`/`0`/`$`, `f`/`F`/`t`/`T`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`), chords (`dd`, `yy`, `cw`, `cc`, `r`, `gf`, `gd`, `gs`, `g.`, `gx`, `go`, `gt`, `zk`), paste (`p`/`P`), undo/redo (`u`/`Ctrl-r`), filter/find (`/`/`n`/`N`, where `n`/`N` repeat the most recent `/` filter or `f`/`F`/`t`/`T` char-find), and mode switches. Two-key chords use `App::read_next_key_press()` so terminal resize or key-release events don't cancel a sequence mid-chord, while `Control`/`Alt` modifiers are filtered so `d` + `Ctrl-d` doesn't fire `dd`.
+### The 16 Modes ([src/input/mode.rs](src/input/mode.rs))
+1. **`Normal`**: Navigation (`h`/`j`/`k`/`l`, `Ctrl-h`/`Ctrl-l`, `w`/`e`/`b`/`0`/`$`, `f`/`F`/`t`/`T`, `gg`/`G`, `Ctrl-d`/`Ctrl-u`), chords (`dd`, `yy`, `cw`, `cc`, `r`, `gf`, `gd`, `gs`, `g.`, `gi`, `gx`, `go`, `gt`, `zk`), paste (`p`/`P`), undo/redo (`u`/`Ctrl-r`), filter/find (`/`/`n`/`N`, where `n`/`N` repeat the most recent `/` filter or `f`/`F`/`t`/`T` char-find), and mode switches. Two-key chords use `App::read_next_key_press()` so terminal resize or key-release events don't cancel a sequence mid-chord, while `Control`/`Alt` modifiers are filtered so `d` + `Ctrl-d` doesn't fire `dd`.
 2. **`Insert`**: Edits `BufferLine::text` directly (`insert_char`, `delete_char_before`, `delete_char_under`, `delete_word_before`, `clear_to_start`, `insert_line_below`). Returning to `Normal` via `Esc` clamps the cursor and refreshes child preview.
 3. **`Visual`**: Unified `Mode::Visual { start_row, start_col, line_wise }`:
    - `v` starts char-wise selection on a single row (`d`/`x`/`c`/`s`/`y` operate on the exact character slice and store into `text_clipboard` for inline `p`/`P`).
@@ -133,10 +133,11 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
 9. **`OpenWith`**: `go` prompts for a program name; `App::is_terminal_program()` decides whether to suspend the TUI (e.g. `vim`, `less`, `man`) or spawn detached with stderr monitoring.
 10. **`ConfirmModal`**: Shown by `:w`/`:wq` when deletions are present and `config.confirm_diff` is `true` (scroll with `j`/`k`/`Ctrl-d`/`Ctrl-u`, confirm with `y`/`Enter`, abort with `n`/`q`/`Esc`).
 11. **`ConfirmCloseGroupModal`**: Shown when opening a 5th folder via `:e` while 4 workspace groups are open, listing all 4 open groups with dirty pane warnings so you can pick which group to close (`1..=4`, or `j`/`k`/`Ctrl-n`/`Ctrl-p` + `Enter`/`y`; `n`/`q`/`Esc` cancel).
-11. **`DiffModal`**: Shown by `:d`/`:diff` to inspect all pending `FsPlan` actions without modifying disk (press `w` inside the modal to proceed to `:w`).
-12. **`ArchiveChoiceModal`**: Shown when renaming/copying an archive into a *different* archive format (e.g. `.tar.gz` → `.zip`), letting you pick `[1]` Convert, `[2]` Wrap, or `[r]` Plain rename/copy.
-13. **`FindModal`**: Activated by `gf` (files), `gd` (folders), `gs` (all), or `:find [query]`. `FindSession` ([src/engine/finder.rs](src/engine/finder.rs)) streams batched `ignore::WalkBuilder` results from a background thread over `mpsc` and fuzzy-ranks entries live; `Ctrl-n`/`Ctrl-p` navigate results, `Tab`/`Ctrl-t` cycle `[All]`/`[Files]`/`[Folders]`, `Ctrl-h` toggles hidden/`.gitignore`, `Enter` jumps columns via `navigate_to_found_path` (preserving dirty stashed panes), and `Ctrl-o` jumps and opens immediately.
-14. **`HelpModal`**: Scrollable keybinding cheatsheet (`:h`/`:help`).
+12. **`DiffModal`**: Shown by `:d`/`:diff` to inspect all pending `FsPlan` actions without modifying disk (press `w` inside the modal to proceed to `:w`).
+13. **`ArchiveChoiceModal`**: Shown when renaming/copying an archive into a *different* archive format (e.g. `.tar.gz` → `.zip`), letting you pick `[1]` Convert, `[2]` Wrap, or `[r]` Plain rename/copy.
+14. **`FindModal`**: Activated by `gf` (files), `gd` (folders), `gs` (all), or `:find [query]`. `FindSession` ([src/engine/finder.rs](src/engine/finder.rs)) streams batched `ignore::WalkBuilder` results from a background thread over `mpsc` and fuzzy-ranks entries live; `Ctrl-n`/`Ctrl-p` navigate results, `Tab`/`Ctrl-t` cycle `[All]`/`[Files]`/`[Folders]`, `Ctrl-h` toggles hidden/`.gitignore`, `Enter` jumps columns via `navigate_to_found_path` (preserving dirty stashed panes), and `Ctrl-o` jumps and opens immediately.
+15. **`HelpModal`**: Scrollable keybinding cheatsheet (`:h`/`:help`).
+16. **`InfoModal`**: Scrollable file/folder/symlink properties modal (`gi`) showing path, type, link target, size, directory contents, permissions, owner/group, links/inode, timestamps, and pending buffer status.
 
 All horizontal motion, operator range, and visual range helpers live cleanly in [src/input/motions.rs](src/input/motions.rs) (`move_cursor_on_line`, `move_word_forward`, `move_word_end`, `move_word_backward`, `word_change_end`, `find_char_on_line`, `operator_motion_range`, `visual_char_range_for_row`, `per_cursor_selection_range`).
 
@@ -219,7 +220,7 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 | [src/app.rs](src/app.rs) | `App` controller, event loop, mode handlers, multi-column nav, global undo/redo, openers/subshells |
 | [src/buffer/line.rs](src/buffer/line.rs) | `EntryId`, `FileType`, `ItemMeta`, `BufferLine` |
 | [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading (files before folders), natural sort, `is_dirty`, inline buffer mutations |
-| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (14 modes) and `FlashMatch` |
+| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (16 modes), `FileProperties`, and `FlashMatch` |
 | [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, Multicursor (`move_cursor_on_line`, `operator_motion_range`, `per_cursor_selection_range`), and Visual range helpers |
 | [src/engine/diff.rs](src/engine/diff.rs) | `FsAction`, `FsPlan`, `compute_diff_actions` / `compute_diff`, `finalize_plan_actions`, cycle staging, topological ordering |
 | [src/engine/executor.rs](src/engine/executor.rs) | Plan execution, `EXDEV` moves, recursive copy, XDG Trash |

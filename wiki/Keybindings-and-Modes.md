@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, and `HelpModal`.
+Euler implements 16 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, and `InfoModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -53,6 +53,7 @@ Euler implements 15 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `zk` | Enter Flash mode (`flash.nvim`-style incremental screen-wide search with jump labels) |
 | `gf` / `gd` / `gs` | Open recursive fuzzy Finder rooted in active directory filtered to `[Files]` / `[Folders]` / `[All]` |
 | `g.` | Toggle hidden dotfiles (`config.show_hidden`) and reload clean columns |
+| `gi` | Open file/folder/symlink properties modal (path, type, size, permissions, owner, timestamps, pending status) |
 | `gx` | Open selected item (resolving symlinks) with `config.opener` (`xdg-open`) |
 | `go` | Prompt `Open with: ` and open selected item (resolving symlinks) in that program |
 | `gt` | Suspend Euler and open an interactive `$SHELL` in the active directory (exports `EULER_LEVEL`; running `el` inside warns instead of nesting unless `--new` is passed) |
@@ -138,3 +139,4 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 - **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e` when 4 workspace groups are already open, listing all 4 open groups (`1..=4`) and their unsaved pane counts; press `1`-`4` directly or `j` / `k` (`Ctrl-n` / `Ctrl-p`) + `<Enter>` / `y` to close the chosen group and open the new folder, or `n` / `q` / `Esc` to abort.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** Scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G` (top / bottom); press `Esc`, `q`, or `<Enter>` to close the modal.
+- **Properties Modal (`InfoModal`, `gi`):** Inspect filesystem metadata (and pending buffer status) for the selected file, folder, `.`, or symlink; scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G`, and press `Esc`, `q`, or `<Enter>` to close.

@@ -316,7 +316,7 @@ fn percent_encode_trash_path(path: &Path) -> String {
 }
 
 /// Format Unix epoch seconds into UTC `YYYY-MM-DDThh:mm:ss` per XDG Trash specification.
-fn format_unix_timestamp_iso8601(secs: u64) -> String {
+pub(crate) fn format_unix_timestamp_iso8601(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3_600;
@@ -336,6 +336,14 @@ fn format_unix_timestamp_iso8601(secs: u64) -> String {
     let y = y_base + i64::from(m <= 2);
 
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, m, d, hour, min, sec)
+}
+
+/// Format a [`std::time::SystemTime`] into human-readable UTC `YYYY-MM-DD HH:MM:SS UTC`.
+pub(crate) fn format_system_time_utc(time: std::time::SystemTime) -> String {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => format!("{} UTC", format_unix_timestamp_iso8601(d.as_secs()).replace('T', " ")),
+        Err(_) => "Before 1970-01-01 UTC".to_string(),
+    }
 }
 
 /// Resolve the XDG trash directory from explicit `XDG_DATA_HOME` / `HOME` overrides.

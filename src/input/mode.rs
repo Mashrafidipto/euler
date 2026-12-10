@@ -12,6 +12,34 @@ pub struct FlashMatch {
     pub label: Option<char>,
 }
 
+/// Visual tone applied to a property row inside the file properties (`gi`) modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyTone {
+    Normal,
+    Accent,
+    Dir,
+    Symlink,
+    Warning,
+    Error,
+    Success,
+    Muted,
+}
+
+/// One labeled property entry displayed inside [`Mode::InfoModal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyRow {
+    pub label: String,
+    pub value: String,
+    pub tone: PropertyTone,
+}
+
+/// Collected filesystem and buffer metadata shown by the `gi` properties modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileProperties {
+    pub title: String,
+    pub rows: Vec<PropertyRow>,
+}
+
 /// The current interactive mode of Euler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
@@ -93,6 +121,12 @@ pub enum Mode {
 
     /// Help Modal: quick reference cheat sheet.
     HelpModal { scroll: usize },
+
+    /// File/Folder Properties Modal (`gi`): inspect metadata for the selected entry.
+    InfoModal {
+        props: FileProperties,
+        scroll: usize,
+    },
 }
 
 impl Mode {
@@ -116,6 +150,7 @@ impl Mode {
             Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
             Mode::FindModal { .. } => "FIND",
             Mode::HelpModal { .. } => "HELP",
+            Mode::InfoModal { .. } => "INFO",
         }
     }
 }

@@ -3,7 +3,10 @@
 use super::theme::Theme;
 use crate::buffer::{DirectoryBuffer, FilteredRow};
 use crate::engine::{archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsPlan};
-use crate::input::{per_cursor_selection_range, visual_char_range_for_row, FlashMatch, Mode};
+use crate::input::{
+    per_cursor_selection_range, visual_char_range_for_row, FileProperties, FlashMatch, Mode,
+    PropertyTone,
+};
 use anyhow::Result;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -58,7 +61,7 @@ pub(crate) const HELP_LINES: &[&str] = &[
     "   MultiInsert       Typed chars, Backspace, Del, Ctrl-w, Ctrl-u edit all rows",
     "",
     " Openers, Archives & Subshells",
-    "   g. / gx / go      Toggle dotfiles / xdg-open / prompt custom program",
+    "   g. / gi / gx / go Dotfiles / properties / xdg-open / prompt custom program",
     "   gt / :sh / :shell Open interactive $SHELL in active dir (sets EULER_LEVEL)",
     "   :!<cmd> / :!      Run shell command in active dir / open interactive shell",
     "   Archives          Rename/copy archive ext to extract/compress/convert ([1/2/r])",
@@ -189,6 +192,15 @@ impl Terminal {
         let box_h = 24usize.min(height as usize);
         let inner_h = box_h.saturating_sub(2).max(1);
         HELP_LINES.len().saturating_sub(inner_h)
+    }
+
+    /// Maximum valid scroll offset for the properties (`gi`) modal at the current terminal size.
+    pub fn info_modal_max_scroll(&self, props: &FileProperties) -> usize {
+        let (width, height) = self.size();
+        let Some(layout) = info_modal_layout(props, width, height) else {
+            return 0;
+        };
+        layout.lines.len().saturating_sub(layout.inner_h)
     }
 
     /// Number of visible result rows inside the Finder modal at the current terminal height.
@@ -368,6 +380,9 @@ impl Terminal {
             }
             Mode::HelpModal { scroll } => {
                 self.draw_help_modal(*scroll, width, height)?;
+            }
+            Mode::InfoModal { props, scroll } => {
+                self.draw_info_modal(props, *scroll, width, height)?;
             }
             _ => {}
         }
@@ -1041,6 +1056,7 @@ impl Terminal {
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
             Mode::FindModal { .. } => (Color::Blue, Color::White),
             Mode::HelpModal { .. } => (Color::DarkGrey, Color::White),
+            Mode::InfoModal { .. } => (Color::Blue, Color::White),
         };
 
         queue!(
@@ -1664,6 +1680,128 @@ impl Terminal {
         Ok(())
     }
 
+    /// Draw file/folder properties modal (`gi`).
+    fn draw_info_modal(
+        &mut self,
+        props: &FileProperties,
+        scroll: usize,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let Some(layout) = info_modal_layout(props, width, height) else {
+            return Ok(());
+        };
+        let box_w = layout.box_w;
+        let inner_h = layout.inner_h;
+        let wrapped = layout.lines;
+        let box_h = inner_h + 4;
+        let inner_w = box_w - 2;
+        let start_x = (width as usize).saturating_sub(box_w) / 2;
+        let start_y = (height as usize).saturating_sub(box_h) / 2;
+
+        let title = safe_truncate(&props.title, inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, start_y as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("┌"),
+            Print(format!("{:─^width$}", title, width = inner_w)),
+            Print("┐")
+        )?;
+
+        let max_scroll = wrapped.len().saturating_sub(inner_h);
+        let clamped_scroll = scroll.min(max_scroll);
+
+        for i in 0..inner_h {
+            let screen_y = (start_y + 1 + i) as u16;
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, screen_y),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+
+            if let Some((prefix, val_text, tone)) = wrapped.get(clamped_scroll + i) {
+                let prefix_w = str_display_width(prefix);
+                let val_w = inner_w.saturating_sub(prefix_w);
+                let val_color = match tone {
+                    PropertyTone::Normal => Color::White,
+                    PropertyTone::Accent => Color::Cyan,
+                    PropertyTone::Dir => self.theme.dir_color,
+                    PropertyTone::Symlink => self.theme.symlink_color,
+                    PropertyTone::Warning => Color::Yellow,
+                    PropertyTone::Error => Color::Red,
+                    PropertyTone::Success => Color::Green,
+                    PropertyTone::Muted => Color::DarkGrey,
+                };
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(Color::Cyan),
+                    SetAttribute(Attribute::Bold),
+                    Print(prefix),
+                    SetAttribute(Attribute::Reset),
+                    SetBackgroundColor(Color::Black),
+                    SetForegroundColor(val_color),
+                    Print(safe_pad_truncate(val_text, val_w)),
+                    SetForegroundColor(self.theme.border_color),
+                    Print("│")
+                )?;
+            } else {
+                queue!(
+                    self.stdout,
+                    Print(" ".repeat(inner_w)),
+                    Print("│")
+                )?;
+            }
+        }
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let footer_raw = if wrapped.len() > inner_h {
+            let end_line = (clamped_scroll + inner_h).min(wrapped.len());
+            format!(
+                " [j/k/g/G] Scroll ({}-{}/{})   [Esc / q / Enter] Close ",
+                clamped_scroll + 1,
+                end_line,
+                wrapped.len()
+            )
+        } else {
+            " [Esc / q / Enter] Close ".to_string()
+        };
+        let footer = safe_truncate(&footer_raw, inner_w);
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::White),
+            Print(format!("{:^width$}", footer, width = inner_w)),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("└"),
+            Print("─".repeat(inner_w)),
+            Print("┘"),
+            ResetColor
+        )?;
+
+        Ok(())
+    }
+
     /// Draw help cheatsheet modal.
     fn draw_help_modal(&mut self, scroll: usize, width: u16, height: u16) -> Result<()> {
         let box_w = 80.min(width as usize);
@@ -2197,9 +2335,89 @@ fn safe_pad_truncate(s: &str, width: usize) -> String {
     format!("{}{}", truncated, " ".repeat(width.saturating_sub(used)))
 }
 
+/// Wrap `s` into lines whose display width is at most `max_cols`, neutralizing control characters.
+fn wrap_display_str(s: &str, max_cols: usize) -> Vec<String> {
+    let cap = max_cols.max(1);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0usize;
+
+    for raw_ch in s.chars() {
+        let ch = sanitize_display_char(raw_ch);
+        let w = char_display_width(ch);
+        if used + w > cap && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(ch);
+        used += w;
+    }
+
+    if cur.is_empty() && lines.is_empty() {
+        lines.push(String::new());
+    } else if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Wrapped layout computed for `Mode::InfoModal` at the current terminal size.
+struct InfoModalLayout {
+    box_w: usize,
+    inner_h: usize,
+    lines: Vec<(String, String, PropertyTone)>,
+}
+
+/// Compute wrapped layout for `Mode::InfoModal` at terminal size `(width, height)`.
+fn info_modal_layout(
+    props: &FileProperties,
+    width: u16,
+    height: u16,
+) -> Option<InfoModalLayout> {
+    let box_w = (width.saturating_sub(6)).min(84) as usize;
+    if box_w < 28 || height < 8 {
+        return None;
+    }
+    let inner_w = box_w - 2;
+    let label_w = props
+        .rows
+        .iter()
+        .map(|r| str_display_width(&r.label))
+        .max()
+        .unwrap_or(6)
+        .clamp(6, 14);
+    let prefix_w = 1 + label_w + 2; // " <label>: "
+    let val_w = inner_w.saturating_sub(prefix_w + 1).max(8);
+    let cont_prefix = " ".repeat(prefix_w);
+
+    let mut wrapped = Vec::new();
+    for row in &props.rows {
+        let lbl = safe_pad_truncate(&row.label, label_w);
+        let first_prefix = format!(" {}: ", lbl);
+        for (idx, seg) in wrap_display_str(&row.value, val_w).into_iter().enumerate() {
+            let prefix = if idx == 0 {
+                first_prefix.clone()
+            } else {
+                cont_prefix.clone()
+            };
+            wrapped.push((prefix, seg, row.tone));
+        }
+    }
+
+    let max_box_h = (height.saturating_sub(2) as usize).max(6);
+    let box_h = (wrapped.len() + 4).min(max_box_h).max(6);
+    let inner_h = box_h - 4;
+    Some(InfoModalLayout {
+        box_w,
+        inner_h,
+        lines: wrapped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::PropertyRow;
 
     #[test]
     fn test_display_width_padding_handles_emojis_without_overflow() {
@@ -2271,5 +2489,47 @@ mod tests {
             compute_visual_selection(&mc_mode, &buf, 2, 8, true, false),
             (None, false)
         );
+    }
+
+    #[test]
+    fn test_info_modal_layout_wraps_wide_paths_and_scrolls_short_terminals() {
+        let props = FileProperties {
+            title: " File Properties ".to_string(),
+            rows: vec![
+                PropertyRow {
+                    label: "Name".to_string(),
+                    value: "🦀🦀🦀🦀🦀_very_long_filename.txt".to_string(),
+                    tone: PropertyTone::Normal,
+                },
+                PropertyRow {
+                    label: "Path".to_string(),
+                    value: "/a/very/deep/directory/hierarchy/with/many/segments/to/force/wrapping/on/narrow/screens/file.txt".to_string(),
+                    tone: PropertyTone::Normal,
+                },
+                PropertyRow {
+                    label: "Size".to_string(),
+                    value: "2.00 KiB (2,048 bytes)".to_string(),
+                    tone: PropertyTone::Normal,
+                },
+            ],
+        };
+
+        let layout = info_modal_layout(&props, 50, 10).unwrap();
+        assert_eq!(layout.box_w, 44);
+        assert!(layout.lines.len() > layout.inner_h);
+        let inner_w = layout.box_w - 2;
+        for (prefix, val, _) in &layout.lines {
+            assert!(
+                str_display_width(prefix) + str_display_width(val) <= inner_w,
+                "Row overflowed inner_w={}: '{}' + '{}'",
+                inner_w,
+                prefix,
+                val
+            );
+        }
+
+        // Too-small terminals safely skip rendering without underflow
+        assert!(info_modal_layout(&props, 25, 10).is_none());
+        assert!(info_modal_layout(&props, 50, 7).is_none());
     }
 }

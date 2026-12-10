@@ -10,17 +10,20 @@ pub mod ui;
 use anyhow::Result;
 use app::App;
 use config::Config;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use ui::Terminal;
+
+/// Maximum number of directories opened as split groups from the command line.
+const MAX_CLI_FOLDERS: usize = 4;
 
 /// CLI help text printed when `-h` or `--help` is passed.
 pub const HELP: &str = r#"Euler: A buffer-centric TUI file manager inspired by oil.nvim
 
 Usage:
-    euler [PATH] or el [PATH]   Open directory (default: current directory)
-    euler --new [PATH]          Allow launching a nested Euler inside a subshell
-    euler -h, --help            Show this help message
-    euler -v, --version         Show version
+    euler [PATH...] or el [PATH...]   Open 1 to 4 directories (default: cwd; extra ignored)
+    euler --new [PATH...]            Allow launching a nested Euler inside a subshell
+    euler -h, --help                 Show this help message
+    euler -v, --version              Show version
 
 Keybindings (Normal Mode):
     h                   Navigate to parent directory (..)
@@ -41,6 +44,7 @@ Keybindings (Normal Mode):
     yy, p, P            Yank / paste below (after) / paste above (before)
     u, Ctrl-r           Undo / Redo buffer edits or FS transactions
     g.                  Toggle hidden files (dotfiles, visible by default)
+    gi                  Show file/folder properties modal
     gx                  Open item with xdg-open
     go                  Open item in a user-specified program
     gt                  Open interactive shell in active directory
@@ -61,29 +65,82 @@ enum CliAction {
     Help,
     /// Print package version and exit.
     Version,
-    /// Launch the interactive TUI rooted at `path` (or current directory).
+    /// Launch the interactive TUI rooted at 1..=4 directories (or current directory if empty).
     Launch {
-        path: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        ignored_extra: usize,
         allow_nested: bool,
     },
 }
 
-/// Parse command-line flags (`-h`/`--help`, `-v`/`--version`, `--new`) and optional target path.
+/// Parse command-line flags (`-h`/`--help`, `-v`/`--version`, `--new`, `--`) and up to 4 target paths,
+/// ignoring any extra folder arguments beyond 4.
 fn parse_cli_args(args: &[String]) -> CliAction {
     let mut allow_nested = false;
-    let mut path: Option<PathBuf> = None;
+    let mut end_of_flags = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut ignored_extra = 0usize;
 
     for arg in args.iter().skip(1) {
-        match arg.as_str() {
-            "-h" | "--help" => return CliAction::Help,
-            "-v" | "--version" => return CliAction::Version,
-            "--new" => allow_nested = true,
-            _ if path.is_none() => path = Some(PathBuf::from(arg)),
-            _ => {}
+        if !end_of_flags {
+            match arg.as_str() {
+                "--" => {
+                    end_of_flags = true;
+                    continue;
+                }
+                "-h" | "--help" => return CliAction::Help,
+                "-v" | "--version" => return CliAction::Version,
+                "--new" => {
+                    allow_nested = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if paths.len() < MAX_CLI_FOLDERS {
+            paths.push(PathBuf::from(arg));
+        } else {
+            ignored_extra += 1;
         }
     }
 
-    CliAction::Launch { path, allow_nested }
+    CliAction::Launch {
+        paths,
+        ignored_extra,
+        allow_nested,
+    }
+}
+
+/// Validate that a CLI target path exists, is (or links to) a readable directory, and return a clean error message otherwise.
+fn validate_cli_folder(path: &Path) -> std::result::Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("cannot open folder '': path is empty".to_string());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(sym) if sym.file_type().is_symlink() => match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(format!("'{}' is not a directory", path.display())),
+            Err(e) => {
+                let msg = match std::fs::read_link(path) {
+                    Ok(target) => format!(
+                        "cannot open link '{}' -> '{}': {}",
+                        path.display(),
+                        target.display(),
+                        e
+                    ),
+                    Err(_) => format!("cannot open link '{}': {}", path.display(), e),
+                };
+                return Err(msg);
+            }
+        },
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(format!("'{}' is not a directory", path.display())),
+        Err(e) => return Err(format!("cannot open folder '{}': {}", path.display(), e)),
+    }
+    if let Err(e) = std::fs::read_dir(path) {
+        return Err(format!("cannot open folder '{}': {}", path.display(), e));
+    }
+    Ok(())
 }
 
 /// Return a user-facing guard message when `EULER_LEVEL > 0` and `--new` was not passed.
@@ -100,12 +157,12 @@ fn nesting_guard_message(euler_level: Option<&str>, allow_nested: bool) -> Optio
     ))
 }
 
-/// Parse CLI arguments, enforce the `EULER_LEVEL` nesting guard, load configuration,
-/// initialize raw terminal state, and run the main event loop.
+/// Parse CLI arguments, enforce the `EULER_LEVEL` nesting guard, validate target directories,
+/// load configuration, initialize raw terminal state, and run the main event loop.
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    let (target_dir, allow_nested) = match parse_cli_args(&args) {
+    let (target_dirs, ignored_extra, allow_nested) = match parse_cli_args(&args) {
         CliAction::Help => {
             println!("{}", HELP);
             return Ok(());
@@ -114,10 +171,17 @@ pub fn run() -> Result<()> {
             println!("Euler version {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        CliAction::Launch { path, allow_nested } => {
-            let dir = path
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            (dir, allow_nested)
+        CliAction::Launch {
+            paths,
+            ignored_extra,
+            allow_nested,
+        } => {
+            let dirs = if paths.is_empty() {
+                vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))]
+            } else {
+                paths
+            };
+            (dirs, ignored_extra, allow_nested)
         }
     };
 
@@ -127,12 +191,24 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    for dir in &target_dirs {
+        if let Err(msg) = validate_cli_folder(dir) {
+            return Err(anyhow::anyhow!(msg));
+        }
+    }
+
     let (config, config_warning) = Config::load_with_warning();
-    let mut terminal = Terminal::init()?;
-    let mut app = App::new(&target_dir, config)?;
+    let mut app = App::new_with_dirs(&target_dirs, config)?;
     if let Some(warn) = config_warning {
         app.set_status(warn);
+    } else if ignored_extra > 0 {
+        let plural = if ignored_extra == 1 { "" } else { "s" };
+        app.set_status(format!(
+            "Opened first {} folders (ignored {} extra argument{})",
+            MAX_CLI_FOLDERS, ignored_extra, plural
+        ));
     }
+    let mut terminal = Terminal::init()?;
 
     if let Err(e) = app.run(&mut terminal) {
         let _ = terminal.restore();
@@ -154,17 +230,52 @@ mod tests {
         assert_eq!(parse_cli_args(&s(&["el", "--help"])), CliAction::Help);
         assert_eq!(parse_cli_args(&s(&["el", "-v"])), CliAction::Version);
         assert_eq!(
+            parse_cli_args(&s(&["el"])),
+            CliAction::Launch {
+                paths: vec![],
+                ignored_extra: 0,
+                allow_nested: false,
+            }
+        );
+        assert_eq!(
             parse_cli_args(&s(&["el", "--new", "/tmp"])),
             CliAction::Launch {
-                path: Some(PathBuf::from("/tmp")),
+                paths: vec![PathBuf::from("/tmp")],
+                ignored_extra: 0,
                 allow_nested: true,
             }
         );
         assert_eq!(
-            parse_cli_args(&s(&["el", "/tmp"])),
+            parse_cli_args(&s(&["el", "a/", "b/", "c/"])),
             CliAction::Launch {
-                path: Some(PathBuf::from("/tmp")),
+                paths: vec![
+                    PathBuf::from("a/"),
+                    PathBuf::from("b/"),
+                    PathBuf::from("c/"),
+                ],
+                ignored_extra: 0,
                 allow_nested: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["el", "a/", "b/", "c/", "d/", "e/", "f/"])),
+            CliAction::Launch {
+                paths: vec![
+                    PathBuf::from("a/"),
+                    PathBuf::from("b/"),
+                    PathBuf::from("c/"),
+                    PathBuf::from("d/"),
+                ],
+                ignored_extra: 2,
+                allow_nested: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["el", "--new", "--", "--help", "b/"])),
+            CliAction::Launch {
+                paths: vec![PathBuf::from("--help"), PathBuf::from("b/")],
+                ignored_extra: 0,
+                allow_nested: true,
             }
         );
 
@@ -173,5 +284,39 @@ mod tests {
         assert_eq!(nesting_guard_message(Some("1"), true), None);
         let msg = nesting_guard_message(Some("2"), false).unwrap();
         assert!(msg.contains("Already inside Euler (level 2)"));
+    }
+
+    #[test]
+    fn test_validate_cli_folder_rejects_invalid_targets() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_cli_validate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let valid_dir = temp_dir.join("valid_dir");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        let file_path = temp_dir.join("notes.txt");
+        std::fs::write(&file_path, "hi").unwrap();
+
+        assert!(validate_cli_folder(&valid_dir).is_ok());
+        assert!(validate_cli_folder(Path::new("")).is_err());
+
+        let missing_err = validate_cli_folder(&temp_dir.join("no_such_dir")).unwrap_err();
+        assert!(missing_err.contains("no_such_dir"), "got: {}", missing_err);
+
+        let file_err = validate_cli_folder(&file_path).unwrap_err();
+        assert!(file_err.contains("not a directory"), "got: {}", file_err);
+
+        #[cfg(unix)]
+        {
+            let dir_link = temp_dir.join("dir_link");
+            std::os::unix::fs::symlink(&valid_dir, &dir_link).unwrap();
+            assert!(validate_cli_folder(&dir_link).is_ok());
+
+            let broken_link = temp_dir.join("broken_link");
+            std::os::unix::fs::symlink(temp_dir.join("ghost"), &broken_link).unwrap();
+            let link_err = validate_cli_folder(&broken_link).unwrap_err();
+            assert!(link_err.contains("cannot open link"), "got: {}", link_err);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

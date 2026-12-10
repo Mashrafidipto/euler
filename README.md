@@ -33,8 +33,8 @@ cargo build --release
 Builds `target/release/euler` and the short alias `target/release/el`:
 
 ```bash
-euler [PATH]        # or: el [PATH]
-euler --new [PATH]  # allow nesting inside an Euler subshell
+euler [PATH...]        # or: el [PATH...] (open 1..=4 folders in split groups)
+euler --new [PATH...]  # allow nesting inside an Euler subshell
 euler --help
 ```
 
@@ -54,7 +54,7 @@ euler --help
 | `i` / `a` / `o` / `O` | Edit filenames or add lines (`/` suffix creates a directory) |
 | `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise Visual, or Multicursor |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
-| `g.` / `gx` / `go` / `gt` | Toggle dotfiles / `xdg-open` / open with program / interactive shell |
+| `g.` / `gi` / `gx` / `go` / `gt` | Toggle dotfiles / file properties / `xdg-open` / open with program / shell |
 | `:e [dir]` / `:close` / `:bd` | Open folder in split group / close active split (`:close!` / `:bd!` force) |
 | `:d` / `:w` / `:q` | Preview pending diff / save changes / quit Euler |
 | `:!<cmd>` / `:sh` | Run shell command in active dir / interactive `$SHELL` |
@@ -80,7 +80,7 @@ cursorline: true
 - **[Wiki Home](wiki/Home.md)** — Overview and quick start
 - **[Architecture](wiki/Architecture.md)** — Modules, event loop, and rendering pipeline
 - **[Navigation and Columns](wiki/Navigation-and-Columns.md)** — 4-column sliding viewport, symlinks, and openers
-- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 14 modes and `:commands`
+- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 16 modes and `:commands`
 - **[Diff, Execution, and Undo](wiki/Diff-Execution-and-Undo.md)** — `EntryId` diffing, cycle swaps, XDG Trash, and global undo/redo
 - **[Configuration](wiki/Configuration.md)** — Full `config.yaml` options, defaults, and theme
 - **[Planned Features](wiki/Planned-Features.md)** — Roadmap and design history

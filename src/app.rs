@@ -1,7 +1,9 @@
 //! Application controller: owns multi-column directory state and handles user input.
 
+use crate::buffer::dir_buffer::normalize_lexical_path;
 use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, FilteredRow};
 use crate::config::Config;
+use crate::engine::executor::format_system_time_utc;
 use crate::engine::{
     archive::is_executable_file, compute_diff_actions, execute_plan_with_terminal,
     finalize_plan_actions, ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan,
@@ -9,15 +11,15 @@ use crate::engine::{
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
-    visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FlashMatch, LineMotion,
-    Mode,
+    visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FileProperties,
+    FlashMatch, LineMotion, Mode, PropertyRow, PropertyTone,
 };
 use crate::ui::{RenderGroup, Terminal};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -119,7 +121,25 @@ pub struct App {
 impl App {
     /// Initialize Euler on a target directory, loading multi-column preview.
     pub fn new(path: &Path, config: Config) -> Result<Self> {
-        let root_buffer = DirectoryBuffer::load(path, config.show_hidden, config.natural_sort)?;
+        Self::new_with_dirs(std::slice::from_ref(&path.to_path_buf()), config)
+    }
+
+    /// Initialize Euler on 1 to 4 target directories as split workspace groups.
+    pub fn new_with_dirs(paths: &[PathBuf], config: Config) -> Result<Self> {
+        if paths.is_empty() {
+            anyhow::bail!("at least one directory path is required");
+        }
+        let mut buffers = Vec::with_capacity(paths.len().min(MAX_COLUMNS));
+        for path in paths.iter().take(MAX_COLUMNS) {
+            buffers.push(DirectoryBuffer::load(
+                path,
+                config.show_hidden,
+                config.natural_sort,
+            )?);
+        }
+
+        let mut iter = buffers.into_iter();
+        let root_buffer = iter.next().expect("non-empty directory list");
         let (opener_tx, opener_rx) = mpsc::channel();
         let mut app = Self {
             columns: vec![root_buffer],
@@ -149,6 +169,16 @@ impl App {
 
         // Open child directory in the next column if cursor is on a directory
         app.ensure_child_preview();
+
+        for buf in iter {
+            app.stash_active_group();
+            app.push_focused_group(buf);
+        }
+
+        if app.group_slots.len() > 1 {
+            app.focus_group(0);
+            app.rebalance_all_group_viewports();
+        }
 
         Ok(app)
     }
@@ -664,6 +694,10 @@ impl App {
                 let s = *scroll;
                 self.handle_help_modal(key, s, terminal)?;
             }
+            Mode::InfoModal { props, scroll } => {
+                let (p, s) = (props.clone(), *scroll);
+                self.handle_info_modal(key, p, s, terminal)?;
+            }
         }
 
         Ok(())
@@ -796,47 +830,8 @@ impl App {
                 if let Some(next) = Self::read_next_key_press()
                     && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 {
-                        match next.code {
-                            KeyCode::Char('g') => {
-                                self.jump_vertical_edge_in_view(false, true);
-                            }
-                            KeyCode::Char('.') => {
-                                self.config.show_hidden = !self.config.show_hidden;
-                                self.reload_clean_columns();
-                                let state = if self.config.show_hidden {
-                                    "visible"
-                                } else {
-                                    "hidden"
-                                };
-                                self.set_status(format!("Dotfiles are now {}", state));
-                            }
-                            KeyCode::Char('x') => {
-                                self.open_with_system_opener()?;
-                            }
-                            KeyCode::Char('o') => {
-                                if self.active_buffer().current_line().is_some() {
-                                    self.mode = Mode::OpenWith {
-                                        input: String::new(),
-                                    };
-                                } else {
-                                    self.set_status("No item under cursor to open");
-                                }
-                            }
-                            KeyCode::Char('t') => {
-                                self.run_in_terminal_shell(None, terminal)?;
-                            }
-                            KeyCode::Char('f') => {
-                                self.open_find_modal(FindFilter::Files, String::new());
-                            }
-                            KeyCode::Char('d') => {
-                                self.open_find_modal(FindFilter::Folders, String::new());
-                            }
-                            KeyCode::Char('s') => {
-                                self.open_find_modal(FindFilter::All, String::new());
-                            }
-                            _ => {}
-                        }
-                    }
+                    self.handle_g_chord(next.code, terminal)?;
+                }
             }
 
             // 'z' prefix chords: 'zk' activates Flash jump mode
@@ -3431,6 +3426,487 @@ impl App {
         Ok(())
     }
 
+    /// Dispatch a second key after `g` in Normal mode (`gg`, `g.`, `gi`, `gx`, `go`, `gt`, `gf`, `gd`, `gs`).
+    fn handle_g_chord(&mut self, code: KeyCode, terminal: &mut Terminal) -> Result<()> {
+        match code {
+            KeyCode::Char('g') => {
+                self.jump_vertical_edge_in_view(false, true);
+            }
+            KeyCode::Char('.') => {
+                self.config.show_hidden = !self.config.show_hidden;
+                self.reload_clean_columns();
+                let state = if self.config.show_hidden {
+                    "visible"
+                } else {
+                    "hidden"
+                };
+                self.set_status(format!("Dotfiles are now {}", state));
+            }
+            KeyCode::Char('i') => {
+                self.open_info_modal();
+            }
+            KeyCode::Char('x') => {
+                self.open_with_system_opener()?;
+            }
+            KeyCode::Char('o') => {
+                if self.active_buffer().current_line().is_some() {
+                    self.mode = Mode::OpenWith {
+                        input: String::new(),
+                    };
+                } else {
+                    self.set_status("No item under cursor to open");
+                }
+            }
+            KeyCode::Char('t') => {
+                self.run_in_terminal_shell(None, terminal)?;
+            }
+            KeyCode::Char('f') => {
+                self.open_find_modal(FindFilter::Files, String::new());
+            }
+            KeyCode::Char('d') => {
+                self.open_find_modal(FindFilter::Folders, String::new());
+            }
+            KeyCode::Char('s') => {
+                self.open_find_modal(FindFilter::All, String::new());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Open the File/Folder Properties modal (`gi`) for the item under the cursor.
+    fn open_info_modal(&mut self) {
+        if let Some(props) = self.collect_selected_properties() {
+            self.mode = Mode::InfoModal { props, scroll: 0 };
+        } else {
+            self.set_status("No item under cursor to inspect");
+        }
+    }
+
+    /// Properties Modal (`gi`) event dispatching.
+    fn handle_info_modal(
+        &mut self,
+        key: KeyEvent,
+        props: FileProperties,
+        scroll: usize,
+        terminal: &Terminal,
+    ) -> Result<()> {
+        let max_scroll = terminal.info_modal_max_scroll(&props);
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.mode = Mode::InfoModal {
+                        props,
+                        scroll: Self::advance_scroll(scroll, 5, max_scroll),
+                    };
+                }
+                KeyCode::Char('u') => {
+                    self.mode = Mode::InfoModal {
+                        props,
+                        scroll: Self::advance_scroll(scroll, -5, max_scroll),
+                    };
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        if has_ctrl_alt {
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.mode = Mode::InfoModal {
+                    props,
+                    scroll: Self::advance_scroll(scroll, 1, max_scroll),
+                };
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.mode = Mode::InfoModal {
+                    props,
+                    scroll: Self::advance_scroll(scroll, -1, max_scroll),
+                };
+            }
+            KeyCode::Char('g') => {
+                self.mode = Mode::InfoModal { props, scroll: 0 };
+            }
+            KeyCode::Char('G') => {
+                self.mode = Mode::InfoModal {
+                    props,
+                    scroll: max_scroll,
+                };
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Inspect filesystem metadata and pending buffer state for the item under the active cursor.
+    fn collect_selected_properties(&self) -> Option<FileProperties> {
+        let buf = self.active_buffer();
+        let line = buf.current_line()?;
+        let clean_name = line.clean_name();
+        if !line.is_current_dir && clean_name.is_empty() {
+            return None;
+        }
+
+        let target_path = if line.is_current_dir {
+            buf.current_dir.clone()
+        } else {
+            normalize_lexical_path(&buf.current_dir.join(clean_name))
+        };
+
+        let (display_name, disk_path, pending_note) = if line.is_current_dir {
+            let folder_label = buf
+                .current_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "/".to_string());
+            (
+                format!(". ({})", folder_label),
+                buf.current_dir.clone(),
+                None,
+            )
+        } else if let Some(ref src) = line.source_path {
+            let norm_src = normalize_lexical_path(src);
+            let pending = (norm_src != target_path).then(|| {
+                (
+                    format!("Pending move/rename -> {}", target_path.display()),
+                    PropertyTone::Warning,
+                )
+            });
+            (clean_name.to_string(), src.clone(), pending)
+        } else if let Some(ref src) = line.copy_source {
+            let pending = Some((
+                format!("Pending copy -> {}", target_path.display()),
+                PropertyTone::Accent,
+            ));
+            (clean_name.to_string(), src.clone(), pending)
+        } else {
+            (clean_name.to_string(), target_path.clone(), None)
+        };
+
+        let sym_meta = match std::fs::symlink_metadata(&disk_path) {
+            Ok(m) => m,
+            Err(_) if line.source_path.is_none() && line.copy_source.is_none() && !line.is_current_dir => {
+                let kind_label = if line.is_dir() {
+                    "Directory (uncommitted)"
+                } else {
+                    "File (uncommitted)"
+                };
+                return Some(FileProperties {
+                    title: " Pending Entry Properties ".to_string(),
+                    rows: vec![
+                        PropertyRow {
+                            label: "Name".to_string(),
+                            value: line.text.clone(),
+                            tone: if line.is_dir() {
+                                PropertyTone::Dir
+                            } else {
+                                PropertyTone::Normal
+                            },
+                        },
+                        PropertyRow {
+                            label: "Path".to_string(),
+                            value: target_path.display().to_string(),
+                            tone: PropertyTone::Normal,
+                        },
+                        PropertyRow {
+                            label: "Type".to_string(),
+                            value: kind_label.to_string(),
+                            tone: PropertyTone::Warning,
+                        },
+                        PropertyRow {
+                            label: "Status".to_string(),
+                            value: "Not yet created on disk (press :w to apply)".to_string(),
+                            tone: PropertyTone::Warning,
+                        },
+                    ],
+                });
+            }
+            Err(err) => {
+                return Some(FileProperties {
+                    title: " Item Properties ".to_string(),
+                    rows: vec![
+                        PropertyRow {
+                            label: "Name".to_string(),
+                            value: display_name,
+                            tone: PropertyTone::Normal,
+                        },
+                        PropertyRow {
+                            label: "Path".to_string(),
+                            value: disk_path.display().to_string(),
+                            tone: PropertyTone::Normal,
+                        },
+                        PropertyRow {
+                            label: "Status".to_string(),
+                            value: format!("Unavailable on disk ({})", err),
+                            tone: PropertyTone::Error,
+                        },
+                    ],
+                });
+            }
+        };
+
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let raw_link_target = is_symlink
+            .then(|| std::fs::read_link(&disk_path).ok())
+            .flatten();
+        let target_meta = if is_symlink {
+            std::fs::metadata(&disk_path).ok()
+        } else {
+            None
+        };
+        let resolved_link_path = if is_symlink {
+            std::fs::canonicalize(&disk_path).ok()
+        } else {
+            None
+        };
+        let effective_meta = target_meta.as_ref().unwrap_or(&sym_meta);
+        let is_effective_dir = effective_meta.is_dir();
+
+        let (title, type_label, type_tone) = if is_symlink {
+            if let Some(ref tmeta) = target_meta {
+                let target_kind = if tmeta.is_dir() { "directory" } else { "file" };
+                (
+                    " Symlink Properties ".to_string(),
+                    format!("Symbolic link (to {})", target_kind),
+                    PropertyTone::Symlink,
+                )
+            } else {
+                (
+                    " Symlink Properties ".to_string(),
+                    "Symbolic link (broken)".to_string(),
+                    PropertyTone::Error,
+                )
+            }
+        } else if sym_meta.is_dir() {
+            (
+                " Directory Properties ".to_string(),
+                "Directory".to_string(),
+                PropertyTone::Dir,
+            )
+        } else {
+            #[cfg(unix)]
+            let special_kind = {
+                use std::os::unix::fs::FileTypeExt;
+                let ft = sym_meta.file_type();
+                if ft.is_fifo() {
+                    Some("FIFO / named pipe")
+                } else if ft.is_socket() {
+                    Some("Unix socket")
+                } else if ft.is_block_device() {
+                    Some("Block device")
+                } else if ft.is_char_device() {
+                    Some("Character device")
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(unix))]
+            let special_kind: Option<&str> = None;
+
+            if let Some(kind) = special_kind {
+                (
+                    " File Properties ".to_string(),
+                    kind.to_string(),
+                    PropertyTone::Warning,
+                )
+            } else {
+                #[cfg(unix)]
+                let is_exec = sym_meta.permissions().mode() & 0o111 != 0;
+                #[cfg(not(unix))]
+                let is_exec = false;
+
+                let mut tags = Vec::new();
+                if is_exec {
+                    tags.push("executable");
+                }
+                if line.is_archive() {
+                    tags.push("archive");
+                }
+                if sym_meta.len() == 0 {
+                    tags.push("empty");
+                }
+                let label = if tags.is_empty() {
+                    "Regular file".to_string()
+                } else {
+                    format!("Regular file ({})", tags.join(", "))
+                };
+                let tone = if is_exec {
+                    PropertyTone::Success
+                } else {
+                    PropertyTone::Normal
+                };
+                (" File Properties ".to_string(), label, tone)
+            }
+        };
+
+        let name_tone = if is_symlink {
+            PropertyTone::Symlink
+        } else if is_effective_dir {
+            PropertyTone::Dir
+        } else {
+            PropertyTone::Normal
+        };
+
+        let mut rows = vec![
+            PropertyRow {
+                label: "Name".to_string(),
+                value: display_name,
+                tone: name_tone,
+            },
+            PropertyRow {
+                label: "Path".to_string(),
+                value: disk_path.display().to_string(),
+                tone: PropertyTone::Normal,
+            },
+            PropertyRow {
+                label: "Type".to_string(),
+                value: type_label,
+                tone: type_tone,
+            },
+        ];
+
+        if let Some(raw_target) = raw_link_target {
+            let link_text = match resolved_link_path {
+                Some(ref canon) if canon != &raw_target => {
+                    format!("{}  (-> {})", raw_target.display(), canon.display())
+                }
+                _ => raw_target.display().to_string(),
+            };
+            rows.push(PropertyRow {
+                label: "Link Target".to_string(),
+                value: link_text,
+                tone: if target_meta.is_some() {
+                    PropertyTone::Symlink
+                } else {
+                    PropertyTone::Error
+                },
+            });
+        }
+
+        let size_val = if is_symlink && target_meta.is_none() {
+            format!("{} (broken target)", format_size_human(sym_meta.len()))
+        } else {
+            format_size_human(effective_meta.len())
+        };
+        rows.push(PropertyRow {
+            label: "Size".to_string(),
+            value: size_val,
+            tone: PropertyTone::Normal,
+        });
+
+        if is_effective_dir {
+            let summary_path = resolved_link_path.as_deref().unwrap_or(&disk_path);
+            let (contents_val, contents_tone) = inspect_dir_summary(summary_path);
+            rows.push(PropertyRow {
+                label: "Contents".to_string(),
+                value: contents_val,
+                tone: contents_tone,
+            });
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut perm_str =
+                format_unix_permissions(sym_meta.permissions().mode(), &sym_meta.file_type());
+            if let Some(ref tmeta) = target_meta {
+                perm_str.push_str(&format!(
+                    " · target: {}",
+                    format_unix_permissions(tmeta.permissions().mode(), &tmeta.file_type())
+                ));
+            }
+            if effective_meta.permissions().readonly() {
+                perm_str.push_str(" [read-only]");
+            }
+            rows.push(PropertyRow {
+                label: "Permissions".to_string(),
+                value: perm_str,
+                tone: PropertyTone::Accent,
+            });
+            rows.push(PropertyRow {
+                label: "Owner".to_string(),
+                value: resolve_unix_owner_group(sym_meta.uid(), sym_meta.gid()),
+                tone: PropertyTone::Normal,
+            });
+            let nlink = sym_meta.nlink();
+            rows.push(PropertyRow {
+                label: "Links/Inode".to_string(),
+                value: format!(
+                    "{} link{} · inode {}",
+                    nlink,
+                    if nlink == 1 { "" } else { "s" },
+                    sym_meta.ino()
+                ),
+                tone: PropertyTone::Muted,
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            rows.push(PropertyRow {
+                label: "Read-only".to_string(),
+                value: if effective_meta.permissions().readonly() {
+                    "Yes".to_string()
+                } else {
+                    "No".to_string()
+                },
+                tone: PropertyTone::Accent,
+            });
+        }
+
+        if let Ok(mtime) = effective_meta.modified() {
+            rows.push(PropertyRow {
+                label: "Modified".to_string(),
+                value: format_system_time_utc(mtime),
+                tone: PropertyTone::Normal,
+            });
+        }
+        if let Ok(ctime) = effective_meta.created() {
+            rows.push(PropertyRow {
+                label: "Created".to_string(),
+                value: format_system_time_utc(ctime),
+                tone: PropertyTone::Muted,
+            });
+        }
+        if let Ok(atime) = effective_meta.accessed() {
+            rows.push(PropertyRow {
+                label: "Accessed".to_string(),
+                value: format_system_time_utc(atime),
+                tone: PropertyTone::Muted,
+            });
+        }
+
+        if !line.is_current_dir && clean_name.starts_with('.') {
+            rows.push(PropertyRow {
+                label: "Hidden".to_string(),
+                value: "Yes (dotfile)".to_string(),
+                tone: PropertyTone::Muted,
+            });
+        }
+
+        if let Some((note, tone)) = pending_note {
+            rows.push(PropertyRow {
+                label: "Buffer".to_string(),
+                value: note,
+                tone,
+            });
+        }
+
+        Some(FileProperties { title, rows })
+    }
+
     /// Launch the recursive Finder modal (`gf`, `gd`, `gs`, `:find`) rooted at the active directory.
     fn open_find_modal(&mut self, filter: FindFilter, initial_query: String) {
         let root = self.active_buffer().current_dir.clone();
@@ -4608,6 +5084,159 @@ impl App {
             }
         }
     }
+}
+
+/// Format an unsigned integer with ASCII thousand separators (e.g. `1536` -> `"1,536"`).
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Format a byte count into a human-readable IEC size string with exact bytes.
+fn format_size_human(bytes: u64) -> String {
+    if bytes < 1024 {
+        return if bytes == 1 {
+            "1 byte".to_string()
+        } else {
+            format!("{} bytes", bytes)
+        };
+    }
+    const UNITS: &[&str] = &["KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut val = bytes as f64 / 1024.0;
+    let mut unit_idx = 0usize;
+    while val >= 1024.0 && unit_idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit_idx += 1;
+    }
+    format!(
+        "{:.2} {} ({} bytes)",
+        val,
+        UNITS[unit_idx],
+        format_with_commas(bytes)
+    )
+}
+
+/// Summarize immediate child count (files and folders) for a directory without recursive traversal.
+fn inspect_dir_summary(path: &Path) -> (String, PropertyTone) {
+    let entries = match std::fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(e) => return (format!("Unreadable ({})", e), PropertyTone::Error),
+    };
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    for entry in entries.flatten() {
+        let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
+        if is_dir {
+            dirs += 1;
+        } else {
+            files += 1;
+        }
+    }
+    let total = files + dirs;
+    if total == 0 {
+        return ("Empty directory".to_string(), PropertyTone::Muted);
+    }
+    let item_s = if total == 1 { "" } else { "s" };
+    let file_s = if files == 1 { "" } else { "s" };
+    let dir_s = if dirs == 1 { "" } else { "s" };
+    (
+        format!(
+            "{} item{} ({} file{}, {} folder{})",
+            total, item_s, files, file_s, dirs, dir_s
+        ),
+        PropertyTone::Normal,
+    )
+}
+
+/// Format Unix permission bits and file type into `drwxr-xr-x (0755)` notation.
+#[cfg(unix)]
+fn format_unix_permissions(mode: u32, ft: &std::fs::FileType) -> String {
+    use std::os::unix::fs::FileTypeExt;
+    let kind_ch = if ft.is_dir() {
+        'd'
+    } else if ft.is_symlink() {
+        'l'
+    } else if ft.is_fifo() {
+        'p'
+    } else if ft.is_socket() {
+        's'
+    } else if ft.is_block_device() {
+        'b'
+    } else if ft.is_char_device() {
+        'c'
+    } else {
+        '-'
+    };
+    let bit = |mask: u32, ch: char| if mode & mask != 0 { ch } else { '-' };
+    let u_x = match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let g_x = match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let o_x = match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    format!(
+        "{}{}{}{}{}{}{}{}{}{} ({:04o})",
+        kind_ch,
+        bit(0o400, 'r'),
+        bit(0o200, 'w'),
+        u_x,
+        bit(0o040, 'r'),
+        bit(0o020, 'w'),
+        g_x,
+        bit(0o004, 'r'),
+        bit(0o002, 'w'),
+        o_x,
+        mode & 0o7777
+    )
+}
+
+/// Look up a numeric UID or GID name from `/etc/passwd` or `/etc/group`.
+#[cfg(unix)]
+fn lookup_etc_id_name(path: &str, target_id: u32) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _pw = parts.next()?;
+        if let Some(id_str) = parts.next()
+            && id_str.trim().parse::<u32>().ok() == Some(target_id)
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Format Unix owner and group names (falling back to numeric IDs when unmapped).
+#[cfg(unix)]
+fn resolve_unix_owner_group(uid: u32, gid: u32) -> String {
+    let user = lookup_etc_id_name("/etc/passwd", uid)
+        .map_or_else(|| uid.to_string(), |n| format!("{} ({})", n, uid));
+    let group = lookup_etc_id_name("/etc/group", gid)
+        .map_or_else(|| gid.to_string(), |n| format!("{} ({})", n, gid));
+    format!("{} : {}", user, group)
 }
 
 /// Split a shell-like command string into executable tokens, respecting quotes and escapes.
@@ -7003,6 +7632,7 @@ mod tests {
             "/pattern",
             "zk",
             "gf / gd / gs",
+            "g. / gi / gx / go",
             "MultiInsert",
             "Archives",
             ":wq / :x",
@@ -8073,6 +8703,237 @@ mod tests {
         assert_eq!(app4.active_col, 1);
         assert_eq!(app4.view_offset, 1);
         assert_eq!(app4.visible_col_range(), 1..5);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_gi_file_properties_modal_and_multi_folder_cli_startup() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "euler_gi_and_multi_cli_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let dir_a = temp_dir.join("dir_a");
+        let dir_b = temp_dir.join("dir_b");
+        let dir_c = temp_dir.join("dir_c");
+        let dir_d = temp_dir.join("dir_d");
+        let sub_a = dir_a.join("sub_a");
+        for d in [&sub_a, &dir_b, &dir_c, &dir_d] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let sample_file = dir_a.join("hello.txt");
+        fs::write(&sample_file, "hello world!").unwrap();
+        let exec_file = dir_a.join("run.sh");
+        fs::write(&exec_file, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&sample_file, dir_a.join("link_ok.txt")).unwrap();
+            std::os::unix::fs::symlink(dir_a.join("missing.txt"), dir_a.join("link_broken.txt"))
+                .unwrap();
+        }
+        fs::write(sub_a.join("inside.md"), "md").unwrap();
+
+        let mut term = Terminal::headless();
+
+        // 1. Multi-folder startup opens 2..=4 folders as split groups with focus starting on group 0
+        let mut app2 = App::new_with_dirs(&[dir_a.clone(), dir_b.clone()], Config::default()).unwrap();
+        assert_eq!(app2.group_slots.len(), 2);
+        assert_eq!(app2.active_group, 0);
+        assert_eq!(group_pane_budget(0, 2), 2);
+        assert_eq!(group_pane_budget(1, 2), 2);
+        assert_eq!(
+            app2.active_buffer().current_dir,
+            dir_a.canonicalize().unwrap()
+        );
+
+        // Ctrl-l switches through dir_a's panes into group 1 (dir_b)
+        app2.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app2.active_group, 1);
+        assert_eq!(
+            app2.active_buffer().current_dir,
+            dir_b.canonicalize().unwrap()
+        );
+
+        // 4-folder startup allocates [1, 1, 1, 1] budgets and focuses group 0
+        let app4 = App::new_with_dirs(
+            &[dir_a.clone(), dir_b.clone(), dir_c.clone(), dir_d.clone()],
+            Config::default(),
+        )
+        .unwrap();
+        assert_eq!(app4.group_slots.len(), 4);
+        assert_eq!(app4.active_group, 0);
+        assert_eq!(
+            (0..4).map(|i| group_pane_budget(i, 4)).collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
+
+        // Passing a missing directory fails cleanly in App::new_with_dirs
+        assert!(App::new_with_dirs(&[dir_a.clone(), temp_dir.join("nope")], Config::default()).is_err());
+
+        // 2. Inspecting regular file with `gi` opens InfoModal with size, permissions, modified time
+        let mut app = App::new(&dir_a, Config::default()).unwrap();
+        let hello_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "hello.txt")
+            .unwrap();
+        app.move_cursor_row(hello_pos);
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        match &app.mode {
+            Mode::InfoModal { props, scroll } => {
+                assert_eq!(props.title, " File Properties ");
+                assert_eq!(*scroll, 0);
+                let row_val = |lbl: &str| {
+                    props
+                        .rows
+                        .iter()
+                        .find(|r| r.label == lbl)
+                        .map(|r| r.value.as_str())
+                        .unwrap_or("")
+                };
+                assert_eq!(row_val("Name"), "hello.txt");
+                assert!(row_val("Size").contains("12 bytes"));
+                assert!(row_val("Type").contains("Regular file"));
+                assert!(row_val("Modified").contains("UTC"));
+                #[cfg(unix)]
+                assert!(row_val("Permissions").contains('('));
+            }
+            other => panic!("Expected InfoModal, got {:?}", other),
+        }
+
+        // Scroll/close InfoModal cleanly with j/k/G/g/q
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')), &mut term)
+            .unwrap();
+        assert!(matches!(app.mode, Mode::InfoModal { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('g')), &mut term)
+            .unwrap();
+        assert!(matches!(app.mode, Mode::InfoModal { scroll: 0, .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 3. Executable file flags executable in Type
+        let exec_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "run.sh")
+            .unwrap();
+        app.move_cursor_row(exec_pos);
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        if let Mode::InfoModal { props, .. } = &app.mode {
+            let ty = &props.rows.iter().find(|r| r.label == "Type").unwrap().value;
+            #[cfg(unix)]
+            assert!(ty.contains("executable"), "got: {}", ty);
+        } else {
+            panic!("Expected InfoModal");
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // 4. '.' entry and subdirectory inspect directory contents summary
+        app.move_cursor_row(0);
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        if let Mode::InfoModal { props, .. } = &app.mode {
+            assert_eq!(props.title, " Directory Properties ");
+            let name = &props.rows.iter().find(|r| r.label == "Name").unwrap().value;
+            assert!(name.starts_with(". (dir_a)"), "got: {}", name);
+            let contents = &props.rows.iter().find(|r| r.label == "Contents").unwrap().value;
+            assert!(contents.contains("1 folder"), "got: {}", contents);
+        } else {
+            panic!("Expected InfoModal");
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 5. Symlink (valid + broken) inspection
+        #[cfg(unix)]
+        {
+            let link_ok_pos = app
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == "link_ok.txt")
+                .unwrap();
+            app.move_cursor_row(link_ok_pos);
+            app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+            if let Mode::InfoModal { props, .. } = &app.mode {
+                assert_eq!(props.title, " Symlink Properties ");
+                let ty = &props.rows.iter().find(|r| r.label == "Type").unwrap().value;
+                assert!(ty.contains("to file"), "got: {}", ty);
+                assert!(props.rows.iter().any(|r| r.label == "Link Target"));
+            } else {
+                panic!("Expected InfoModal");
+            }
+            app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+                .unwrap();
+
+            let broken_pos = app
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == "link_broken.txt")
+                .unwrap();
+            app.move_cursor_row(broken_pos);
+            app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+            if let Mode::InfoModal { props, .. } = &app.mode {
+                let ty = &props.rows.iter().find(|r| r.label == "Type").unwrap().value;
+                assert!(ty.contains("broken"), "got: {}", ty);
+            } else {
+                panic!("Expected InfoModal");
+            }
+            app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+                .unwrap();
+        }
+
+        // 6. Uncommitted renamed file and brand-new uncommitted line
+        let hello_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "hello.txt")
+            .unwrap();
+        app.move_cursor_row(hello_pos);
+        app.active_buffer_mut().lines[hello_pos].text = "renamed_hello.txt".to_string();
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        if let Mode::InfoModal { props, .. } = &app.mode {
+            let buf_row = &props.rows.iter().find(|r| r.label == "Buffer").unwrap().value;
+            assert!(buf_row.contains("Pending move/rename"), "got: {}", buf_row);
+        } else {
+            panic!("Expected InfoModal");
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        app.active_buffer_mut().insert_line_below();
+        app.active_buffer_mut()
+            .current_line_mut()
+            .unwrap()
+            .text = "brand_new/".to_string();
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        if let Mode::InfoModal { props, .. } = &app.mode {
+            assert_eq!(props.title, " Pending Entry Properties ");
+            let ty = &props.rows.iter().find(|r| r.label == "Type").unwrap().value;
+            assert!(ty.contains("Directory (uncommitted)"), "got: {}", ty);
+        } else {
+            panic!("Expected InfoModal");
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+
+        // Blank uncommitted line warns cleanly instead of opening empty modal
+        app.active_buffer_mut().insert_line_below();
+        app.handle_g_chord(KeyCode::Char('i'), &mut term).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("No item under cursor")));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
