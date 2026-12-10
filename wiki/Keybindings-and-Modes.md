@@ -109,6 +109,7 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 | Command | Action |
 | :--- | :--- |
 | `:e [dir]` / `:edit [dir]` | Open `[dir]` (or folder under cursor) in a split workspace group (`[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`, picking any open group to replace via `ConfirmCloseGroupModal` on a 5th split) |
+| `:trash` / `:tr` | Open the XDG Trash `files` directory (`$XDG_DATA_HOME/Trash/files` or `~/.local/share/Trash/files`) in a split workspace group (creating it if empty; behaves like any regular directory) |
 | `:close[!] [n]` / `:clo[!] [n]` / `:bd[!] [n]` | Close the active (or `1..=4` numbered) `:e` split group without quitting Euler; warns if dirty unless `!` is appended, and refuses on the last remaining group |
 | `:d` / `:diff` | Preview all pending filesystem changes across dirty columns without writing to disk |
 | `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` if deletions exist and `confirm_diff: true` |

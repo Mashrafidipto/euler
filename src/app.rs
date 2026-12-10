@@ -3,7 +3,7 @@
 use crate::buffer::dir_buffer::normalize_lexical_path;
 use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, FilteredRow};
 use crate::config::Config;
-use crate::engine::executor::format_system_time_utc;
+use crate::engine::executor::{format_system_time_utc, resolve_trash_files_dir};
 use crate::engine::{
     archive::is_executable_file, compute_diff_actions, execute_plan_with_terminal,
     finalize_plan_actions, ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan,
@@ -116,6 +116,8 @@ pub struct App {
     pub opener_rx: Receiver<String>,
     pub should_quit: bool,
     pub quit_after_confirm: bool,
+    #[cfg(test)]
+    pub(crate) trash_files_override: Option<PathBuf>,
 }
 
 impl App {
@@ -165,6 +167,8 @@ impl App {
             opener_rx,
             should_quit: false,
             quit_after_confirm: false,
+            #[cfg(test)]
+            trash_files_override: None,
         };
 
         // Open child directory in the next column if cursor is on a directory
@@ -2243,6 +2247,16 @@ impl App {
             return Ok(());
         }
 
+        if trimmed == "trash" || trimmed == "tr" {
+            self.handle_trash_command()?;
+            return Ok(());
+        }
+        if trimmed.starts_with("trash ") || trimmed.starts_with("tr ") {
+            self.set_status("Error: usage :trash (or :tr)");
+            self.mode = Mode::Normal;
+            return Ok(());
+        }
+
         if let Some(res) = Self::parse_close_group_cmd(trimmed) {
             match res {
                 Ok((target_num, force)) => {
@@ -3118,14 +3132,8 @@ impl App {
         }
     }
 
-    /// Handle `:e [folder]` / `:edit [folder]`: divide panes `[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`,
-    /// prompting to choose any of the 4 open groups to close when a 5th split is requested.
-    fn handle_edit_folder_command(&mut self, arg: Option<&str>) -> Result<()> {
-        let Some(target_dir) = self.resolve_edit_folder_target(arg) else {
-            self.mode = Mode::Normal;
-            return Ok(());
-        };
-
+    /// Open `target_dir` in a new split workspace group, or prompt to replace one of 4 open groups.
+    fn open_dir_in_split_or_prompt(&mut self, target_dir: PathBuf) -> Result<()> {
         if self.group_slots.len() < MAX_COLUMNS {
             self.open_folder_in_new_group(&target_dir)?;
             self.mode = Mode::Normal;
@@ -3149,6 +3157,39 @@ impl App {
             };
         }
         Ok(())
+    }
+
+    /// Handle `:e [folder]` / `:edit [folder]`: divide panes `[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`,
+    /// prompting to choose any of the 4 open groups to close when a 5th split is requested.
+    fn handle_edit_folder_command(&mut self, arg: Option<&str>) -> Result<()> {
+        let Some(target_dir) = self.resolve_edit_folder_target(arg) else {
+            self.mode = Mode::Normal;
+            return Ok(());
+        };
+        self.open_dir_in_split_or_prompt(target_dir)
+    }
+
+    /// Handle `:trash` / `:tr`: open `$XDG_DATA_HOME/Trash/files` (or `~/.local/share/Trash/files`)
+    /// in a pane group so trashed entries behave like any regular directory.
+    fn handle_trash_command(&mut self) -> Result<()> {
+        #[cfg(test)]
+        let trash_files = self
+            .trash_files_override
+            .clone()
+            .unwrap_or_else(resolve_trash_files_dir);
+        #[cfg(not(test))]
+        let trash_files = resolve_trash_files_dir();
+        if let Err(e) = std::fs::create_dir_all(&trash_files) {
+            self.set_status(format!(
+                "Error: cannot open trash '{}': {}",
+                trash_files.display(),
+                e
+            ));
+            self.mode = Mode::Normal;
+            return Ok(());
+        }
+        let canon = trash_files.canonicalize().unwrap_or(trash_files);
+        self.open_dir_in_split_or_prompt(canon)
     }
 
     /// Park the currently active group back into its slot before switching or removing a group.
@@ -5488,6 +5529,8 @@ mod tests {
             opener_rx,
             should_quit: false,
             quit_after_confirm: false,
+            #[cfg(test)]
+            trash_files_override: None,
         };
 
         // 1. In folder_a: delete with 'dd' (cut)
@@ -7625,6 +7668,7 @@ mod tests {
         for topic in [
             "Ctrl-h / Ctrl-l",
             ":e [dir]",
+            ":trash / :tr",
             ":close",
             "Ctrl-q",
             "f<c>/F<c>/t<c>/T",
@@ -8934,6 +8978,115 @@ mod tests {
             .status_msg
             .as_ref()
             .is_some_and(|(s, _)| s.contains("No item under cursor")));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_colon_trash_and_tr_open_trash_pane_and_behave_like_dir() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_colon_trash_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let trash_root = temp_dir.join("xdg_data/Trash");
+        let trash_files = trash_root.join("files");
+        let trash_info = trash_root.join("info");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("readme.md"), "hello").unwrap();
+
+        let mut term = Terminal::headless();
+        let mut app = App::new(&work_dir, Config::default()).unwrap();
+        app.trash_files_override = Some(trash_files.clone());
+
+        // 1. Invalid argument reports usage error
+        app.execute_colon_command("trash extra", &mut term).unwrap();
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("usage :trash")));
+        assert_eq!(app.group_slots.len(), 1);
+
+        // 2. ':trash' creates missing Trash/files directory and opens it in split group 2
+        assert!(!trash_files.exists());
+        app.execute_colon_command("trash", &mut term).unwrap();
+        assert!(trash_files.is_dir());
+        assert_eq!(app.group_slots.len(), 2);
+        assert_eq!(app.active_group, 1);
+        assert_eq!(
+            app.active_buffer().current_dir,
+            trash_files.canonicalize().unwrap()
+        );
+
+        // Populate a trashed file & folder inside Trash/files, close and reopen with ':tr'
+        fs::create_dir_all(trash_files.join("old_dir")).unwrap();
+        fs::write(trash_files.join("old_dir/nested.txt"), "nested").unwrap();
+        fs::write(trash_files.join("deleted.txt"), "recover me").unwrap();
+        fs::create_dir_all(&trash_info).unwrap();
+
+        app.execute_colon_command("close", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 1);
+
+        app.execute_colon_command("tr", &mut term).unwrap();
+        assert_eq!(app.group_slots.len(), 2);
+        assert_eq!(app.active_group, 1);
+
+        // 3. Behaves like a normal directory: can enter child folder and restore file via dd + p + :w
+        let old_dir_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "old_dir")
+            .unwrap();
+        app.move_cursor_row(old_dir_pos);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.active_buffer().current_dir,
+            trash_files.join("old_dir").canonicalize().unwrap()
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')), &mut term)
+            .unwrap();
+
+        let del_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "deleted.txt")
+            .unwrap();
+        app.move_cursor_row(del_pos);
+        let deleted_line = app.active_buffer_mut().delete_line().unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: deleted_line,
+            is_cut: true,
+        }];
+        // Switch back to work_dir (group 0), paste and save
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), &mut term)
+            .unwrap();
+        assert_eq!(app.active_group, 0);
+        app.paste_clipboard(true);
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert_eq!(
+            fs::read_to_string(work_dir.join("deleted.txt")).unwrap(),
+            "recover me"
+        );
+        assert!(!trash_files.join("deleted.txt").exists());
+
+        // 4. When 4 groups are already open, ':tr' prompts ConfirmCloseGroupModal just like ':e'
+        let extra1 = temp_dir.join("e1");
+        let extra2 = temp_dir.join("e2");
+        fs::create_dir_all(&extra1).unwrap();
+        fs::create_dir_all(&extra2).unwrap();
+        app.execute_colon_command(&format!("e {}", extra1.display()), &mut term)
+            .unwrap();
+        app.execute_colon_command(&format!("e {}", extra2.display()), &mut term)
+            .unwrap();
+        assert_eq!(app.group_slots.len(), 4);
+
+        app.execute_colon_command("tr", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmCloseGroupModal { .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

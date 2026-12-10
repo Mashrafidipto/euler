@@ -12,7 +12,6 @@ The following items from the original keyword spec and [todo.md](../todo.md) are
 | :--- | :--- | :--- |
 | **`ciw`** | Text Editing | Change inner word under cursor (currently `cw` is implemented) |
 | **`:cd [path]`** | Command Mode | Change root/active directory to `[path]` (default `$HOME`) |
-| **`:trash`** | Command Mode | Open the XDG Trash directory (`$XDG_DATA_HOME/Trash/files`) in a buffer |
 | **Symlink creation** | Filesystem | Dedicated buffer syntax or command for creating symbolic links (`todo.md` item 18, deferred) |
 
 ---

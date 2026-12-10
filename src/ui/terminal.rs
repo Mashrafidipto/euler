@@ -67,6 +67,7 @@ pub(crate) const HELP_LINES: &[&str] = &[
     "   Archives          Rename/copy archive ext to extract/compress/convert ([1/2/r])",
     "",
     " Commands (:) & Modals",
+    "   :trash / :tr      Open XDG Trash (Trash/files) in a split workspace pane",
     "   :d / :diff        Preview pending filesystem plan (j/k scroll, w apply)",
     "   :w / :write / :w! Apply changes (prompts on delete if confirm_diff; ! skips)",
     "   :wq / :x          Save all dirty directories and quit",

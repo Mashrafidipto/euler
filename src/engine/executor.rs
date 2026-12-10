@@ -186,27 +186,46 @@ fn execute_single_action(
 }
 
 /// Remove or trash `path`, appending `UndoAction::Trashed` when moved to XDG Trash.
+/// Entries already inside XDG Trash `files/` are permanently removed (along with any matching `.trashinfo`).
 fn remove_path_with_undo(
     path: &Path,
     is_dir_hint: bool,
     trash_deletes: bool,
     undo_log: &mut Vec<UndoAction>,
 ) -> Result<()> {
+    let trash_files_dir = resolve_trash_files_dir();
+    remove_path_with_trash_root(path, is_dir_hint, trash_deletes, &trash_files_dir, undo_log)
+}
+
+/// Remove or trash `path` relative to `trash_files_dir` (permanently removing entries already in `trash_files_dir`).
+fn remove_path_with_trash_root(
+    path: &Path,
+    is_dir_hint: bool,
+    trash_deletes: bool,
+    trash_files_dir: &Path,
+    undo_log: &mut Vec<UndoAction>,
+) -> Result<()> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
     };
 
-    if trash_deletes {
+    let inside_trash = is_inside_trash_files_dir(path, trash_files_dir);
+    if trash_deletes && !inside_trash {
         let trash_dest = move_to_trash(path)?;
         undo_log.push(UndoAction::Trashed {
             original_path: path.to_path_buf(),
             trash_path: trash_dest,
         });
-    } else if !meta.file_type().is_symlink() && (is_dir_hint || meta.is_dir()) {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("Failed to remove directory: {:?}", path))?;
     } else {
-        fs::remove_file(path).with_context(|| format!("Failed to remove file: {:?}", path))?;
+        if !meta.file_type().is_symlink() && (is_dir_hint || meta.is_dir()) {
+            fs::remove_dir_all(path)
+                .with_context(|| format!("Failed to remove directory: {:?}", path))?;
+        } else {
+            fs::remove_file(path).with_context(|| format!("Failed to remove file: {:?}", path))?;
+        }
+        if inside_trash && let Some(info_path) = trash_info_path_for(path) {
+            let _ = fs::remove_file(info_path);
+        }
     }
     Ok(())
 }
@@ -365,6 +384,24 @@ fn get_trash_dir() -> Result<PathBuf> {
     ))
 }
 
+/// Return the XDG Trash `files` directory (`$XDG_DATA_HOME/Trash/files` or `~/.local/share/Trash/files`).
+pub(crate) fn resolve_trash_files_dir() -> PathBuf {
+    resolve_trash_dir(
+        std::env::var("XDG_DATA_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+    .join("files")
+}
+
+/// Return `true` when `path` is inside `trash_files_dir`.
+fn is_inside_trash_files_dir(path: &Path, trash_files_dir: &Path) -> bool {
+    let canon_files = trash_files_dir
+        .canonicalize()
+        .unwrap_or_else(|_| trash_files_dir.to_path_buf());
+    let canon_target = canonicalize_parent_preserving_leaf(path);
+    canon_target.starts_with(&canon_files) && canon_target != canon_files
+}
+
 /// Copy a file, symlink, or directory tree to `to`.
 pub(crate) fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
     if let Some(parent) = to.parent() {
@@ -501,6 +538,15 @@ mod tests {
             expected_info.exists(),
             "Redoing trashed file must recreate .trashinfo metadata"
         );
+
+        // Deleting an item already inside Trash/files must permanently remove it + its .trashinfo
+        // rather than moving it to victim.txt.1
+        let mut undo_log = Vec::new();
+        remove_path_with_trash_root(&trashed, false, true, &files_dir, &mut undo_log).unwrap();
+        assert!(!trashed.exists());
+        assert!(!files_dir.join("victim.txt.1").exists());
+        assert!(!expected_info.exists());
+        assert!(undo_log.is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

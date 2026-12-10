@@ -51,6 +51,7 @@ Keybindings (Normal Mode):
     Ctrl-q              Close active :e split group without quitting Euler
     :!<cmd>, :sh        Run shell command / interactive shell
     :e [folder]         Open folder (or cursor folder) in split pane group (up to 4)
+    :trash, :tr         Open XDG Trash files directory in a split pane group
     :close[!] [n], :bd  Close active or numbered split group (! force discard)
     :d, :diff           Preview pending diff and changes without committing
     :w, :w!, :wq, :x    Save changes (! skips confirm) / Save and quit

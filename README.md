@@ -55,7 +55,7 @@ euler --help
 | `dd` / `yy` / `p` / `v` / `V` / `Ctrl-v` | Cut, yank, paste, or char-wise / line-wise Visual, or Multicursor |
 | `u` / `Ctrl-r` | Global undo / redo (buffer edits and disk commits) |
 | `g.` / `gi` / `gx` / `go` / `gt` | Toggle dotfiles / file properties / `xdg-open` / open with program / shell |
-| `:e [dir]` / `:close` / `:bd` | Open folder in split group / close active split (`:close!` / `:bd!` force) |
+| `:e [dir]` / `:trash` / `:bd` | Open folder or Trash (`:tr`) in split group / close split (`:close!` / `:bd!`) |
 | `:d` / `:w` / `:q` | Preview pending diff / save changes / quit Euler |
 | `:!<cmd>` / `:sh` | Run shell command in active dir / interactive `$SHELL` |
 
