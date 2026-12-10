@@ -697,24 +697,6 @@ impl Terminal {
                     && (is_cursor_row || multi_cursor_col.is_some());
 
                 let line_num_str = format!("{:>3} ", vis_idx + 1);
-                let line_num_cols = line_num_str.len();
-                if apply_cursorline {
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(self.theme.cursor_line_bg),
-                        SetForegroundColor(Color::Yellow),
-                        SetAttribute(Attribute::Bold),
-                        Print(&line_num_str)
-                    )?;
-                } else {
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(self.theme.line_number_color),
-                        Print(&line_num_str),
-                        ResetColor
-                    )?;
-                }
-
                 let icon = if line.is_dir() {
                     "📁 "
                 } else if line.is_symlink() {
@@ -724,6 +706,25 @@ impl Terminal {
                 } else {
                     "📄 "
                 };
+                let (shown_num, shown_icon, prefix_cols) =
+                    fit_column_prefix(&line_num_str, icon, col_width as usize);
+
+                if apply_cursorline {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(self.theme.cursor_line_bg),
+                        SetForegroundColor(Color::Yellow),
+                        SetAttribute(Attribute::Bold),
+                        Print(shown_num)
+                    )?;
+                } else {
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(self.theme.line_number_color),
+                        Print(shown_num),
+                        ResetColor
+                    )?;
+                }
 
                 let item_color = if line.is_dir() {
                     self.theme.dir_color
@@ -737,18 +738,19 @@ impl Terminal {
                     self.theme.file_color
                 };
 
-                if apply_cursorline {
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(self.theme.cursor_line_bg),
-                        SetForegroundColor(item_color),
-                        Print(icon)
-                    )?;
-                } else {
-                    queue!(self.stdout, SetForegroundColor(item_color), Print(icon))?;
+                if !shown_icon.is_empty() {
+                    if apply_cursorline {
+                        queue!(
+                            self.stdout,
+                            SetBackgroundColor(self.theme.cursor_line_bg),
+                            SetForegroundColor(item_color),
+                            Print(shown_icon)
+                        )?;
+                    } else {
+                        queue!(self.stdout, SetForegroundColor(item_color), Print(shown_icon))?;
+                    }
                 }
 
-                let prefix_cols = line_num_cols + str_display_width(icon);
                 let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
                 let is_insert_mode = matches!(mode, Mode::Insert | Mode::MultiInsert { .. });
                 let h_scroll = if is_active && is_cursor_row {
@@ -2335,6 +2337,19 @@ fn safe_pad_truncate(s: &str, width: usize) -> String {
     format!("{}{}", truncated, " ".repeat(width.saturating_sub(used)))
 }
 
+/// Clamp line-number + icon column prefix so narrow panes never overflow `col_width`.
+fn fit_column_prefix<'a>(
+    line_num: &'a str,
+    icon: &'a str,
+    col_width: usize,
+) -> (&'a str, &'a str, usize) {
+    let shown_num = safe_truncate(line_num, col_width);
+    let num_w = str_display_width(shown_num);
+    let shown_icon = safe_truncate(icon, col_width.saturating_sub(num_w));
+    let total_w = num_w + str_display_width(shown_icon);
+    (shown_num, shown_icon, total_w)
+}
+
 /// Wrap `s` into lines whose display width is at most `max_cols`, neutralizing control characters.
 fn wrap_display_str(s: &str, max_cols: usize) -> Vec<String> {
     let cap = max_cols.max(1);
@@ -2531,5 +2546,12 @@ mod tests {
         // Too-small terminals safely skip rendering without underflow
         assert!(info_modal_layout(&props, 25, 10).is_none());
         assert!(info_modal_layout(&props, 50, 7).is_none());
+
+        // Narrow 4-pane column prefixes stay strictly within col_width
+        for w in 0..=10 {
+            let (n, ic, used) = fit_column_prefix("1000 ", "📁 ", w);
+            assert!(used <= w);
+            assert_eq!(str_display_width(n) + str_display_width(ic), used);
+        }
     }
 }
