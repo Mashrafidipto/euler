@@ -12,7 +12,7 @@ Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](h
 | :--- | :--- |
 | `crossterm` (`0.28.1`) | Raw terminal mode, alternate screen, keyboard/resize events, styled output |
 | `natord` (`1.0.9`) | Natural version sorting (`2.txt` before `10.txt`) |
-| `serde` / `serde_yaml` (`1.0` / `0.9.34`) | Loading `~/.config/euler/config.yaml` |
+| `serde` / `serde_yaml` (`1.0` / `0.9.34`) | Loading `~/.config/euler/config.yaml` and `~/.config/euler/bookmarks.yaml` |
 | `anyhow` (`1.0`) | Error propagation and context |
 | `ignore` (`0.4`) | Parallel `.gitignore`-aware recursive file/folder search (`FindSession`) |
 
@@ -26,6 +26,7 @@ src/
 ├── bin/el.rs             # `el` short-name binary entrypoint -> euler::run()
 ├── lib.rs                # CLI arg parsing (-h, -v, --new, [PATH]), Config/Terminal/App bootstrap
 ├── app.rs                # App controller: multi-column state, input dispatch, undo/redo, openers
+├── bookmarks.rs          # Bookmarks struct, BookmarkTab, separated YAML persistence (bookmarks.yaml)
 ├── config.rs             # Config struct and YAML/XDG loader
 ├── buffer/
 │   ├── mod.rs
@@ -41,7 +42,7 @@ src/
 │   └── undo.rs           # UndoAction (CreatedFile, CreatedDir, Copied, Renamed, Extracted, Compressed, ConvertedArchive, Trashed)
 ├── input/
 │   ├── mod.rs
-│   ├── mode.rs           # Mode enum (15 interactive modes) and FlashMatch
+│   ├── mode.rs           # Mode enum (18 interactive modes), BookmarkTab, FileProperties, FlashMatch
 │   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, Multicursor & Visual range helpers
 └── ui/
     ├── mod.rs

@@ -2,7 +2,7 @@
 
 ## Multi-Column Layout (`mini.files` style)
 
-`App` maintains `columns: Vec<DirectoryBuffer>`, `active_col: usize`, `view_offset: usize`, plus `group_slots: Vec<Option<PaneGroup>>` and `active_group: usize` for CLI multi-folder launches (`el dir1/ dir2/`) and `:e` split folders, sharing a `MAX_COLUMNS = 4` screen budget across open groups (`[4]`, `[2, 2]`, `[2, 1, 1]`, `[1, 1, 1, 1]`). Any positional paths beyond 4 on the command line are ignored, and any invalid/non-directory path exits cleanly with an error before entering raw terminal mode.
+`App` maintains `columns: Vec<DirectoryBuffer>`, `active_col: usize`, `view_offset: usize`, plus `group_slots: Vec<Option<PaneGroup>>` and `active_group: usize` for CLI multi-folder launches (`el dir1/ dir2/`), `:e` / `:trash` split folders, and Bookmark Menu (`gb` / `:bm`) folder/parent-dir opens, sharing a `MAX_COLUMNS = 4` screen budget across open groups (`[4]`, `[2, 2]`, `[2, 1, 1]`, `[1, 1, 1, 1]`). Any positional paths beyond 4 on the command line are ignored, and any invalid/non-directory path exits cleanly with an error before entering raw terminal mode. When 4 groups are already open, opening a 5th directory opens `ConfirmCloseGroupModal` to pick which open group (`1..=4`) to replace.
 
 ### Sliding Viewport (`adjust_viewport_for_active_col`)
 - Within a single group with 4 or fewer columns, `view_offset` is `0`. With multiple `:e` groups, each group allocates its own pane budget (`group_pane_budget`) separated by `║`.

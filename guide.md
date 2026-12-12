@@ -62,7 +62,7 @@ Inside `euler::run()`:
    - `default_editor` (also accepts YAML alias `editor`; empty/`null` values fall back to `$EDITOR`, then `$VISUAL`, then `""` where `l` uses `config.opener`, i.e., `xdg-open`).
    - Invalid YAML never crashes startup; instead `config_warning` is shown in the bottom status bar.
 4. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
-5. **Initial load (`App::new` / `App::new_with_dirs`):** Loads 1 to 4 target directories into workspace groups before entering raw mode, focuses group `0`, and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory, `columns[1]` opens automatically.
+5. **Initial load (`App::new` / `App::new_with_dirs`):** Loads saved folder/file bookmarks (`Bookmarks::load_from_path` from `~/.config/euler/bookmarks.yaml`) and 1 to 4 target directories into workspace groups before entering raw mode, focuses group `0`, and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory, `columns[1]` opens automatically.
 
 ---
 
@@ -127,7 +127,7 @@ Inside `App::run` ([src/app.rs](src/app.rs)):
    - Supports Vim insert/edit operators across all cursors simultaneously: `i`/`a` (at/after each cursor), `I`/`A` (start/end of each line), `x`/`s`/`r<ch>`/`D`/`C`/`dd`/`cc`, motion-based `d<motion>`/`c<motion>` (`dw`, `de`, `cw`, `ct.`, etc.), plus `v` to toggle per-cursor visual selection (`o` swaps ends).
 5. **`MultiInsert`**: Live simultaneous multiline cursor editing (`Mode::MultiInsert { cursors, primary_idx }`):
    - Every typed char, `Backspace`, `Delete`, `Ctrl-w`, and `Ctrl-u` applies immediately across all tracked `(row, col)` cursors via `DirectoryBuffer`'s `*_at` helpers; `Esc` or `Enter` exits cleanly to `Normal`, and a single `u` reverts the whole session.
-6. **`Command`**: Parses `:e`/`:edit` (open folder in split workspace group), `:trash`/`:tr` (open XDG Trash `files/` in split workspace group), `:bm`/`:bookmarks` (open separated Bookmark Menu), `:close`/`:clo`/`:bd` (plus `!` force and optional group number, closing a split group without quitting), `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:find [query]`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
+6. **`Command`**: Parses `:e`/`:edit` (open folder in split workspace group), `:trash`/`:tr` (open XDG Trash `files/` in split workspace group), `:bm`/`:bookmark[s]` (open separated Bookmark Menu), `:close`/`:clo`/`:bd` (plus `!` force and optional group number, closing a split group without quitting), `:d`/`:diff`, `:w`/`:write`, `:w!`, `:q`/`:quit`, `:q!`, `:wq`/`:x`, `:find [query]`, `:!<cmd>`, `:!`, `:sh`/`:shell`, `:h`/`:help`, `:set [no]cursorline`.
 7. **`Search`**: `/pattern` live-filters the active pane using glob (`*`, `?`, e.g. `/ *.md`) or substring matching via `compute_filtered_rows` ([src/buffer/filter.rs](src/buffer/filter.rs)), keeping `.` pinned at row `0` and ranking matches by quality and matched name part without modifying `DirectoryBuffer::lines` or triggering phantom deletions; `<Enter>` keeps the filter active (`j`/`k`/`n`/`N` step matches), and `Esc` clears it.
 8. **`Flash`**: Activated by `zk`. `build_flash_matches()` finds matches across all visible columns, inspects every match's *next* character, excludes both cases of those continuation characters from `FLASH_LABELS`, and assigns single-key jump labels so you can either keep typing to narrow matches or press a label key to jump immediately.
 9. **`OpenWith`**: `go` prompts for a program name; `App::is_terminal_program()` decides whether to suspend the TUI (e.g. `vim`, `less`, `man`) or spawn detached with stderr monitoring.
@@ -199,7 +199,7 @@ When you run `:d` or `:w`:
 
 ### Step 5: Global Undo & Redo (`GlobalUndoEntry` & [src/engine/undo.rs](src/engine/undo.rs))
 Euler keeps a single chronological stack (`undo_history` / `redo_history`) across all columns:
-- **`GlobalUndoEntry::BufferEdit`:** Full snapshot `(columns, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` saved before every in-buffer edit. Pressing `u` restores the exact visible + stashed multi-column state and focus even if the edit happened in a different pane.
+- **`GlobalUndoEntry::BufferEdit`:** Full snapshot `(columns, group_slots, active_group, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` saved before every in-buffer edit. Pressing `u` restores the exact visible + stashed multi-column/split-group state and focus even if the edit happened in a different group or pane.
 - **`GlobalUndoEntry::FsCommit`:** Produced when `:w` commits to disk (clearing older uncommitted `BufferEdit` entries since those edits are now on disk). Stores `Vec<UndoAction>` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Extracted`, `Compressed`, `ConvertedArchive`, `Trashed`). Pressing `u` calls `revert()` in reverse order; `Ctrl-r` calls `reapply()` in forward order, and `reload_columns_after_fs_change()` calls `DirectoryBuffer::reload()`, which keeps each cursor positioned on the previously selected/created item name even when natural sorting reorders it.
 
 ---
@@ -219,10 +219,11 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 | [src/main.rs](src/main.rs), [src/bin/el.rs](src/bin/el.rs) | `euler` and `el` binary entrypoints |
 | [src/lib.rs](src/lib.rs) | CLI flag parsing, `EULER_LEVEL` guard, startup wiring |
 | [src/config.rs](src/config.rs) | YAML config loading (`~/.config/euler/config.yaml`) and defaults |
+| [src/bookmarks.rs](src/bookmarks.rs) | Separated folder/file bookmarks (`~/.config/euler/bookmarks.yaml`) and `BookmarkTab` |
 | [src/app.rs](src/app.rs) | `App` controller, event loop, mode handlers, multi-column nav, global undo/redo, openers/subshells |
 | [src/buffer/line.rs](src/buffer/line.rs) | `EntryId`, `FileType`, `ItemMeta`, `BufferLine` |
 | [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading (files before folders), natural sort, `is_dirty`, inline buffer mutations |
-| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (17 modes), `FileProperties`, and `FlashMatch` |
+| [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (18 modes), `BookmarkTab`, `FileProperties`, and `FlashMatch` |
 | [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, Multicursor (`move_cursor_on_line`, `operator_motion_range`, `per_cursor_selection_range`), and Visual range helpers |
 | [src/engine/diff.rs](src/engine/diff.rs) | `FsAction`, `FsPlan`, `compute_diff_actions` / `compute_diff`, `finalize_plan_actions`, cycle staging, topological ordering |
 | [src/engine/executor.rs](src/engine/executor.rs) | Plan execution, `EXDEV` moves, recursive copy, XDG Trash |

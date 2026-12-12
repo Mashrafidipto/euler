@@ -19,7 +19,8 @@ Euler is a **Linux-only**, modal, buffer-centric terminal file manager written i
 - **Archives & compression:** Extract archives (`.zip`, `.tar.*`, `.7z`, `.rar`, `.gz`/`.xz`/`.zst`) by stripping their extension or adding `/`; compress folders/files by adding an archive extension (e.g. `folder` → `folder.zip`). Works via rename, cut, or `yy`+`p` copy, and prompts interactively for encrypted archives.
 - **Terminal integration:** Run `:!<cmd>` in the active directory or open an interactive `$SHELL` with `:!`, `:sh`, or `gt` (exports `EULER_LEVEL` to prevent accidental nested `el` launches; use `--new` to override).
 - **Safe commit & global undo:** `:w` reconciles cross-column diffs, stages cyclic renames, confirms deletions (`confirm_diff`), moves deleted items to XDG Trash, and supports global `u` / `Ctrl-r` undo/redo.
-- **Smart openers & symlinks:** `l` opens files in `$EDITOR` (falling back to `xdg-open`), `<Enter>` / `gx` open with `xdg-open`, `go` prompts for a program, and symlinks resolve to their original target (reporting errors if broken).
+- **Smart openers & symlinks:** `l` opens files in `$EDITOR` (prompting `ConfirmOpenModal` for binary/PDF/non-text files, or falling back to `xdg-open` if unset), `<Enter>` / `gx` open with `xdg-open`, `go` prompts for a program, and symlinks resolve to their original target (reporting errors if broken).
+- **Separated bookmarks (`m` / `gb` / `:bm`):** Bookmark folders and files separately into `~/.config/euler/bookmarks.yaml`; folder bookmarks (and file bookmarks' parent dirs) open cleanly in split panes, while file bookmarks can also be opened directly with `gx` (`xdg-open`) or `l` (`$EDITOR`).
 - **Strict Vim controls:** Dotfiles visible by default (`g.` to toggle), arrow keys disabled by default, hyphen (`-`) inert.
 
 ## Build & Usage
@@ -74,6 +75,8 @@ opener: "xdg-open"
 disable_arrow_keys: true
 cursorline: true
 ```
+
+Separated folder and file bookmarks are saved automatically to `~/.config/euler/bookmarks.yaml` (or `$XDG_CONFIG_HOME/euler/bookmarks.yaml`).
 
 ## Wiki & Full Documentation
 

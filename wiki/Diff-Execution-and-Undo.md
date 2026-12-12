@@ -64,8 +64,8 @@ When `:d`, `:w`, or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/ap
 
 Euler maintains a **single global chronological timeline** across all columns and disk commits (`App::undo_history` and `App::redo_history` of `GlobalUndoEntry`):
 
-- **`GlobalUndoEntry::BufferEdit`:** Captures a snapshot of `(columns, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` before in-buffer mutations (`i`, `a`, `I`, `A`, `o`, `O`, `x`, `r`, `cw`, `cc`, `C`, `dd`, `D`, `p`, `P`, visual `d`/`x`/`c`/`s`, and `Ctrl-v` Multicursor / `MultiInsert` edits).
-  - Pressing `u` restores the previous buffer state across all visible and stashed columns (even switching `active_col` back if the edit occurred in another column).
+- **`GlobalUndoEntry::BufferEdit`:** Captures a snapshot of `(columns, group_slots, active_group, stashed_buffers, active_col, view_offset, clipboard, text_clipboard)` before in-buffer mutations (`i`, `a`, `I`, `A`, `o`, `O`, `x`, `r`, `cw`, `cc`, `C`, `dd`, `D`, `p`, `P`, visual `d`/`x`/`c`/`s`, and `Ctrl-v` Multicursor / `MultiInsert` edits).
+  - Pressing `u` restores the previous buffer state across all visible and stashed columns (even switching `active_group` / `active_col` back if the edit occurred in another group or column).
 - **`GlobalUndoEntry::FsCommit`:** Recorded when `apply_plan_with_terminal` commits to disk (clearing prior uncommitted `BufferEdit` entries because they are now materialized on disk).
   - Pressing `u` reverts each `UndoAction` (`CreatedFile`, `CreatedDir`, `Copied`, `Renamed`, `Extracted`, `Compressed`, `ConvertedArchive`, `Trashed`) in reverse order and reloads all open columns (`reload_columns_after_fs_change`), preserving each cursor on its previously selected/created item name across files-first & natural sorting and cleaning up `.trashinfo` files.
   - Pressing `Ctrl-r` calls `UndoAction::reapply()` in forward order (re-copying `Copied` entries, re-executing archive extraction/compression/conversion, and rewriting `.trashinfo` for re-trashed items) and reloads columns.

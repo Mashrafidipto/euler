@@ -46,7 +46,7 @@ euler --version  # -v
 | **[Navigation and Columns](./Navigation-and-Columns.md)** | 4-column sliding viewport, previews, symlinks, and external openers (`l`, `Enter`, `gx`, `go`) |
 | **[Keybindings and Modes](./Keybindings-and-Modes.md)** | Complete reference for all 18 modes, Vim motions, editing, and colon commands |
 | **[Diff, Execution, and Undo](./Diff-Execution-and-Undo.md)** | `EntryId` tracking, multi-column diffs, cycle resolution, XDG Trash, and global undo/redo |
-| **[Configuration](./Configuration.md)** | `config.yaml` schema, environment fallbacks, runtime `:set` options, and UI theme |
+| **[Configuration](./Configuration.md)** | `config.yaml` schema, `bookmarks.yaml` storage, environment fallbacks, runtime `:set` options, and UI theme |
 | **[Planned Features](./Planned-Features.md)** | Design history (`plan.md`) and planned-but-unimplemented keywords/settings (`planed_keywords.md`) |
 
 > **Code Walkthrough & API Docs:** See [guide.md](../guide.md) for a guided walkthrough of how Euler works internally, or generate API docs with `cargo doc --no-deps --open`.
