@@ -104,6 +104,15 @@ pub enum Mode {
         active_idx: usize,
     },
 
+    /// Non-Text File Open Confirmation Modal: confirm before opening binary/PDF/non-text files in `$EDITOR`.
+    ConfirmOpenModal {
+        path: std::path::PathBuf,
+        reason: String,
+        editor: String,
+        opener: String,
+        selected: usize,
+    },
+
     /// Pending Diff Preview Modal (:d): inspect pending changes across directories without committing.
     DiffModal { scroll: usize },
 
@@ -145,7 +154,9 @@ impl Mode {
             Mode::Search { .. } => "SEARCH",
             Mode::Flash { .. } => "FLASH",
             Mode::OpenWith { .. } => "OPEN WITH",
-            Mode::ConfirmModal { .. } | Mode::ConfirmCloseGroupModal { .. } => "CONFIRM",
+            Mode::ConfirmModal { .. }
+            | Mode::ConfirmCloseGroupModal { .. }
+            | Mode::ConfirmOpenModal { .. } => "CONFIRM",
             Mode::DiffModal { .. } => "DIFF",
             Mode::ArchiveChoiceModal { .. } => "ARCHIVE",
             Mode::FindModal { .. } => "FIND",

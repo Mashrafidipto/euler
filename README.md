@@ -42,7 +42,7 @@ euler --help
 
 | Key | Action |
 | :--- | :--- |
-| `h` / `l` | Parent column / enter directory or open file in `$EDITOR` |
+| `h` / `l` | Parent column / enter dir or open file in `$EDITOR` (confirms binary/PDF) |
 | `<Enter>` | Enter directory or open file with `xdg-open` |
 | `Ctrl-h` / `Ctrl-l` | Switch focus across visible panes (and `:e` split groups) without shifting layout |
 | `Ctrl-q` | Close active `:e` split group without quitting Euler |
@@ -80,7 +80,7 @@ cursorline: true
 - **[Wiki Home](wiki/Home.md)** — Overview and quick start
 - **[Architecture](wiki/Architecture.md)** — Modules, event loop, and rendering pipeline
 - **[Navigation and Columns](wiki/Navigation-and-Columns.md)** — 4-column sliding viewport, symlinks, and openers
-- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 16 modes and `:commands`
+- **[Keybindings and Modes](wiki/Keybindings-and-Modes.md)** — Full reference for all 17 modes and `:commands`
 - **[Diff, Execution, and Undo](wiki/Diff-Execution-and-Undo.md)** — `EntryId` diffing, cycle swaps, XDG Trash, and global undo/redo
 - **[Configuration](wiki/Configuration.md)** — Full `config.yaml` options, defaults, and theme
 - **[Planned Features](wiki/Planned-Features.md)** — Roadmap and design history

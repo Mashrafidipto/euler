@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 16 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, and `InfoModal`.
+Euler implements 17 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmOpenModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, and `InfoModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -16,7 +16,7 @@ Euler implements 16 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | Key | Action |
 | :--- | :--- |
 | `h` | Move to parent / left directory column (loads parent dir if on leftmost column) |
-| `l` | Enter child directory (or dir symlink), or open file in `default_editor` (falls back to `xdg-open`); does nothing on `.` |
+| `l` | Enter child directory (or dir symlink), or open file in `default_editor` (prompts `ConfirmOpenModal` for binary/PDF/non-text files; falls back to `xdg-open` if unset); does nothing on `.` |
 | `<Enter>` | Enter child directory (or dir symlink), or open file / `.` (current directory) with `opener` (`xdg-open`) |
 | `Ctrl-h` / `Ctrl-l` | Switch focus between visible panes (including across `:e` split groups) without shifting `view_offset` |
 | `Ctrl-q` | Close the active `:e` split group without quitting Euler (warns on unsaved edits) |
@@ -137,6 +137,7 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
   - `<Enter>` jumps Euler's columns directly to the item (preserving stashed dirty panes); `Ctrl-o` jumps and immediately opens (`$EDITOR` / enter directory); `Esc` closes.
 - **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
 - **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
+- **Non-Text Open Confirmation Modal (`ConfirmOpenModal`):** Triggered when pressing `l` on a binary file, PDF, archive, media file, or special file with an editor configured; press `y` (or `<Enter>` on the default option) to open in `$EDITOR`, `o` to open with `config.opener` (`xdg-open`), `j` / `k` (`Ctrl-n` / `Ctrl-p`) to switch choices, or `n` / `q` / `Esc` to cancel.
 - **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e` when 4 workspace groups are already open, listing all 4 open groups (`1..=4`) and their unsaved pane counts; press `1`-`4` directly or `j` / `k` (`Ctrl-n` / `Ctrl-p`) + `<Enter>` / `y` to close the chosen group and open the new folder, or `n` / `q` / `Esc` to abort.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** Scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G` (top / bottom); press `Esc`, `q`, or `<Enter>` to close the modal.

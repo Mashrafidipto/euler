@@ -21,7 +21,7 @@ use std::io::{stdout, BufWriter, Stdout, Write};
 
 pub(crate) const HELP_LINES: &[&str] = &[
     " Navigation & Column Panes",
-    "   h / l / Enter     Parent dir / Enter dir or $EDITOR / xdg-open",
+    "   h / l / Enter     Parent dir / Enter or $EDITOR (confirms binary/PDF) / xdg-open",
     "   j / k / gg / G    Move cursor down / up / top / bottom",
     "   Ctrl-d / Ctrl-u   Jump 10 lines down / up",
     "   Ctrl-h / Ctrl-l   Switch visible pane focus (crosses :e split groups)",
@@ -332,6 +332,23 @@ impl Terminal {
                     target_dir,
                     *selected,
                     *active_idx,
+                    width,
+                    height,
+                )?;
+            }
+            Mode::ConfirmOpenModal {
+                path,
+                reason,
+                editor,
+                opener,
+                selected,
+            } => {
+                self.draw_confirm_open_modal(
+                    path,
+                    reason,
+                    editor,
+                    opener,
+                    *selected,
                     width,
                     height,
                 )?;
@@ -1052,7 +1069,9 @@ impl Terminal {
             Mode::Search { .. } => (Color::Blue, Color::White),
             Mode::Flash { .. } => (Color::Magenta, Color::White),
             Mode::OpenWith { .. } => (Color::Yellow, Color::Black),
-            Mode::ConfirmModal { .. } | Mode::ConfirmCloseGroupModal { .. } => {
+            Mode::ConfirmModal { .. }
+            | Mode::ConfirmCloseGroupModal { .. }
+            | Mode::ConfirmOpenModal { .. } => {
                 (Color::Red, Color::White)
             }
             Mode::DiffModal { .. } => (Color::Blue, Color::White),
@@ -1544,55 +1563,21 @@ impl Terminal {
         Ok(())
     }
 
-    /// Draw group-picker modal when opening a 5th `:e` split lets user choose any open folder group to close.
+    /// Draw a centered modal dialog with labeled body lines and selectable option rows.
     #[allow(clippy::too_many_arguments)]
-    fn draw_confirm_close_group_modal(
+    fn draw_selectable_modal(
         &mut self,
-        groups: &[(String, usize)],
-        target_dir: &std::path::Path,
-        selected: usize,
-        active_idx: usize,
+        title_raw: &str,
+        body: &[(Color, String, bool)],
+        footer_raw: &str,
+        max_w: usize,
+        min_h: usize,
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let mut body: Vec<(Color, String, bool)> = Vec::with_capacity(groups.len() + 3);
-        body.push((
-            Color::Cyan,
-            format!(" Opening: {}", target_dir.display()),
-            false,
-        ));
-        body.push((
-            Color::DarkGrey,
-            " Choose which open folder group to close & replace:".to_string(),
-            false,
-        ));
-        for (idx, (dir, dirty)) in groups.iter().enumerate() {
-            let is_sel = idx == selected;
-            let marker = if is_sel { ">" } else { " " };
-            let active_tag = if idx == active_idx { " (active)" } else { "" };
-            let dirty_tag = if *dirty > 0 {
-                format!(" [{} unsaved!]", dirty)
-            } else {
-                String::new()
-            };
-            let fg = if *dirty > 0 {
-                if is_sel { Color::Red } else { Color::Yellow }
-            } else if is_sel {
-                Color::Cyan
-            } else {
-                Color::White
-            };
-            body.push((
-                fg,
-                format!("{} [{}] {}{}{}", marker, idx + 1, dir, active_tag, dirty_tag),
-                is_sel,
-            ));
-        }
-        body.push((Color::White, String::new(), false));
-
-        let box_w = (width.saturating_sub(8)).min(84) as usize;
+        let box_w = (width.saturating_sub(8)).min(max_w as u16) as usize;
         let box_h = (body.len() + 4).min(height as usize);
-        if box_w < 28 || box_h < 8 {
+        if box_w < 28 || box_h < min_h {
             return Ok(());
         }
 
@@ -1600,7 +1585,7 @@ impl Terminal {
         let start_y = (height as usize).saturating_sub(box_h) / 2;
         let inner_w = box_w - 2;
 
-        let title = safe_truncate(" 4 Splits Open (:e) — Choose Group to Close ", inner_w);
+        let title = safe_truncate(title_raw, inner_w);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, start_y as u16),
@@ -1655,10 +1640,7 @@ impl Terminal {
             Print("┤")
         )?;
 
-        let footer = safe_truncate(
-            " [1-4] Pick & close   [j/k] Select   [Enter/y] Confirm   [n/Esc] Cancel ",
-            inner_w,
-        );
+        let footer = safe_truncate(footer_raw, inner_w);
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
@@ -1681,6 +1663,125 @@ impl Terminal {
         )?;
 
         Ok(())
+    }
+
+    /// Draw confirmation modal when opening a binary, PDF, or non-text file with `l`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm_open_modal(
+        &mut self,
+        path: &std::path::Path,
+        reason: &str,
+        editor: &str,
+        opener: &str,
+        selected: usize,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let body = vec![
+            (Color::White, format!(" File   : {}", file_name), false),
+            (Color::Yellow, format!(" Reason : {}", reason), false),
+            (Color::Cyan, format!(" Editor : {}", editor), false),
+            (Color::White, String::new(), false),
+            (
+                Color::DarkGrey,
+                format!(" Not a plain text file; open in {} anyway?", editor),
+                false,
+            ),
+            (
+                if selected == 0 { Color::Cyan } else { Color::White },
+                format!(
+                    "{} [y] Open in {} anyway",
+                    if selected == 0 { ">" } else { " " },
+                    editor
+                ),
+                selected == 0,
+            ),
+            (
+                if selected == 1 { Color::Cyan } else { Color::White },
+                format!(
+                    "{} [o] Open with {} (system opener)",
+                    if selected == 1 { ">" } else { " " },
+                    opener
+                ),
+                selected == 1,
+            ),
+            (
+                if selected == 2 { Color::Cyan } else { Color::White },
+                format!("{} [n] Cancel", if selected == 2 { ">" } else { " " }),
+                selected == 2,
+            ),
+        ];
+
+        self.draw_selectable_modal(
+            " Confirm Opening Non-Text File ",
+            &body,
+            " [y/Enter] Open in editor   [o] System opener   [n/Esc] Cancel ",
+            84,
+            10,
+            width,
+            height,
+        )
+    }
+
+    /// Draw group-picker modal when opening a 5th `:e` split lets user choose any open folder group to close.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm_close_group_modal(
+        &mut self,
+        groups: &[(String, usize)],
+        target_dir: &std::path::Path,
+        selected: usize,
+        active_idx: usize,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let mut body: Vec<(Color, String, bool)> = Vec::with_capacity(groups.len() + 3);
+        body.push((
+            Color::Cyan,
+            format!(" Opening: {}", target_dir.display()),
+            false,
+        ));
+        body.push((
+            Color::DarkGrey,
+            " Choose which open folder group to close & replace:".to_string(),
+            false,
+        ));
+        for (idx, (dir, dirty)) in groups.iter().enumerate() {
+            let is_sel = idx == selected;
+            let marker = if is_sel { ">" } else { " " };
+            let active_tag = if idx == active_idx { " (active)" } else { "" };
+            let dirty_tag = if *dirty > 0 {
+                format!(" [{} unsaved!]", dirty)
+            } else {
+                String::new()
+            };
+            let fg = if *dirty > 0 {
+                if is_sel { Color::Red } else { Color::Yellow }
+            } else if is_sel {
+                Color::Cyan
+            } else {
+                Color::White
+            };
+            body.push((
+                fg,
+                format!("{} [{}] {}{}{}", marker, idx + 1, dir, active_tag, dirty_tag),
+                is_sel,
+            ));
+        }
+        body.push((Color::White, String::new(), false));
+
+        self.draw_selectable_modal(
+            " 4 Splits Open (:e) — Choose Group to Close ",
+            &body,
+            " [1-4] Pick & close   [j/k] Select   [Enter/y] Confirm   [n/Esc] Cancel ",
+            84,
+            8,
+            width,
+            height,
+        )
     }
 
     /// Draw file/folder properties modal (`gi`).

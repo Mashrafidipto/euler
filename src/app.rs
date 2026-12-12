@@ -5,9 +5,9 @@ use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, Filtered
 use crate::config::Config;
 use crate::engine::executor::{format_system_time_utc, resolve_trash_files_dir};
 use crate::engine::{
-    archive::is_executable_file, compute_diff_actions, execute_plan_with_terminal,
-    finalize_plan_actions, ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan,
-    UndoAction,
+    archive::{is_executable_file, strip_archive_extension},
+    compute_diff_actions, execute_plan_with_terminal, finalize_plan_actions,
+    ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan, UndoAction,
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
@@ -669,6 +669,22 @@ impl App {
                 let target = target_dir.clone();
                 let (sel, act) = (*selected, *active_idx);
                 self.handle_confirm_close_group_modal(key, grps, &target, sel, act)?;
+            }
+            Mode::ConfirmOpenModal {
+                path,
+                reason,
+                editor,
+                opener,
+                selected,
+            } => {
+                let (p, r, ed, op, sel) = (
+                    path.clone(),
+                    reason.clone(),
+                    editor.clone(),
+                    opener.clone(),
+                    *selected,
+                );
+                self.handle_confirm_open_modal(key, p, r, ed, op, sel, terminal)?;
             }
             Mode::DiffModal { scroll } => {
                 let s = *scroll;
@@ -3063,6 +3079,87 @@ impl App {
         Ok(())
     }
 
+    /// Confirmation Modal event dispatching before opening a binary, PDF, or non-text file with `l`.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_confirm_open_modal(
+        &mut self,
+        key: KeyEvent,
+        path: PathBuf,
+        reason: String,
+        editor: String,
+        opener: String,
+        selected: usize,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        let len = 3usize;
+        let ctrl_n = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('n');
+        let ctrl_p = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('p');
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if matches!(key.code, KeyCode::Down) || ctrl_n || (!has_ctrl_alt && key.code == KeyCode::Char('j')) {
+            self.mode = Mode::ConfirmOpenModal {
+                path,
+                reason,
+                editor,
+                opener,
+                selected: (selected + 1) % len,
+            };
+            return Ok(());
+        }
+        if matches!(key.code, KeyCode::Up) || ctrl_p || (!has_ctrl_alt && key.code == KeyCode::Char('k')) {
+            let prev = if selected == 0 { len - 1 } else { selected - 1 };
+            self.mode = Mode::ConfirmOpenModal {
+                path,
+                reason,
+                editor,
+                opener,
+                selected: prev,
+            };
+            return Ok(());
+        }
+
+        if has_ctrl_alt {
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Char('y') => {
+                self.mode = Mode::Normal;
+                self.open_in_editor_confirmed(&path, terminal)?;
+            }
+            KeyCode::Char('o') | KeyCode::Char('x') => {
+                self.mode = Mode::Normal;
+                self.open_path_with_system_opener(&path);
+            }
+            KeyCode::Enter => match selected {
+                0 => {
+                    self.mode = Mode::Normal;
+                    self.open_in_editor_confirmed(&path, terminal)?;
+                }
+                1 => {
+                    self.mode = Mode::Normal;
+                    self.open_path_with_system_opener(&path);
+                }
+                _ => {
+                    self.mode = Mode::Normal;
+                    self.set_status("Cancelled opening file");
+                }
+            },
+            KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::Normal;
+                self.set_status("Cancelled opening file");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Inspect columns belonging to group `g_idx`.
     fn group_columns(&self, g_idx: usize) -> &[DirectoryBuffer] {
         if g_idx == self.active_group {
@@ -4931,25 +5028,18 @@ impl App {
         Ok(())
     }
 
-    /// Open a file in the user's configured editor, falling back to `opener`
-    /// only when no editor is configured (`default_editor` / `$EDITOR` / `$VISUAL` are empty).
-    /// Directories are never launched in `$EDITOR`.
-    fn open_in_editor(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
-        if path.is_dir() {
-            return Ok(());
-        }
+    /// Resolve configured editor binary + args, returning `None` if `default_editor` is empty
+    /// or reporting an error if the configured editor binary cannot be found.
+    fn resolve_editor_launch(&mut self) -> Option<(String, Vec<String>, String)> {
         let parts = split_command_words(&self.config.default_editor);
-
-        let Some((bin, args)) = parts.split_first() else {
-            self.open_path_with_system_opener(path);
-            return Ok(());
-        };
-
+        let (bin, args) = parts.split_first()?;
         let home = resolve_home_dir();
         let path_env = std::env::var_os("PATH");
-        let Some(resolved_bin) =
+        if let Some(resolved_bin) =
             resolve_command_bin(bin, home.as_deref(), path_env.as_deref())
-        else {
+        {
+            Some((resolved_bin, args.to_vec(), bin.clone()))
+        } else {
             let hint = if bin.eq_ignore_ascii_case("neovim") {
                 " (also tried 'nvim')"
             } else {
@@ -4959,10 +5049,55 @@ impl App {
                 "Error: configured editor '{}'{} was not found (check default_editor / $EDITOR)",
                 bin, hint
             ));
+            None
+        }
+    }
+
+    /// Open a file in the user's configured editor, falling back to `opener`
+    /// only when no editor is configured (`default_editor` / `$EDITOR` / `$VISUAL` are empty).
+    /// Prompts for confirmation when the target is a binary file, PDF, or other non-text file.
+    /// Directories are never launched in `$EDITOR`.
+    fn open_in_editor(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
+        if path.is_dir() {
+            return Ok(());
+        }
+        let parts = split_command_words(&self.config.default_editor);
+        if parts.is_empty() {
+            self.open_path_with_system_opener(path);
+            return Ok(());
+        }
+
+        let Some((resolved_bin, args, editor_name)) = self.resolve_editor_launch() else {
             return Ok(());
         };
 
-        self.launch_terminal_program(&resolved_bin, args, path, terminal)
+        if let Some(reason) = detect_non_text_file(path) {
+            self.mode = Mode::ConfirmOpenModal {
+                path: path.to_path_buf(),
+                reason,
+                editor: editor_name,
+                opener: self.config.opener.clone(),
+                selected: 0,
+            };
+            return Ok(());
+        }
+
+        self.launch_terminal_program(&resolved_bin, &args, path, terminal)
+    }
+
+    /// Launch `path` in the configured editor after the user confirmed opening a non-text file.
+    fn open_in_editor_confirmed(&mut self, path: &Path, terminal: &mut Terminal) -> Result<()> {
+        if path.is_dir() {
+            return Ok(());
+        }
+        if split_command_words(&self.config.default_editor).is_empty() {
+            self.open_path_with_system_opener(path);
+            return Ok(());
+        }
+        let Some((resolved_bin, args, _)) = self.resolve_editor_launch() else {
+            return Ok(());
+        };
+        self.launch_terminal_program(&resolved_bin, &args, path, terminal)
     }
 
     /// Open item with system opener (e.g. xdg-open for Enter / 'gx'), reporting errors on failure.
@@ -5278,6 +5413,148 @@ fn resolve_unix_owner_group(uid: u32, gid: u32) -> String {
     let group = lookup_etc_id_name("/etc/group", gid)
         .map_or_else(|| gid.to_string(), |n| format!("{} ({})", n, gid));
     format!("{} : {}", user, group)
+}
+
+/// Classify known non-text / non-editor file extensions (PDF, media, archives, binaries, office docs).
+fn classify_non_text_extension(path: &Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    if let Some((_, fmt)) = strip_archive_extension(file_name) {
+        return Some(format!("Archive file ({})", fmt.label()));
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let kind = match ext.as_str() {
+        "pdf" => return Some("PDF document (.pdf)".to_string()),
+        "ps" | "eps" | "dvi" | "djvu" | "epub" | "mobi" | "azw3" => "Document / eBook",
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" => {
+            "Office document"
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "icns" | "tiff" | "tif"
+        | "psd" | "xcf" | "heic" | "heif" | "avif" | "raw" | "cr2" | "nef" => "Image file",
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "flv" | "wmv" | "m4v" | "mpeg" | "mpg" => {
+            "Video file"
+        }
+        "mp3" | "wav" | "flac" | "ogg" | "opus" | "aac" | "m4a" | "wma" | "mid" | "midi" => {
+            "Audio file"
+        }
+        "ttf" | "otf" | "woff" | "woff2" | "eot" => "Font file",
+        "exe" | "dll" | "so" | "dylib" | "a" | "o" | "obj" | "bin" | "elf" | "class" | "pyc"
+        | "pyo" | "wasm" | "pdb" | "rlib" | "rmeta" | "ko" => "Binary / compiled file",
+        "sqlite" | "sqlite3" | "db" => "Database file",
+        "iso" | "img" | "dmg" | "deb" | "rpm" | "apk" | "jar" | "war" | "ear" | "whl"
+        | "appimage" | "cab" | "bz2" | "lz4" => "Binary package / image",
+        _ => return None,
+    };
+    Some(format!("{} (.{})", kind, ext))
+}
+
+/// Detect whether `path` is a binary file, PDF, media/archive file, or non-regular special file
+/// that should ask confirmation before launching in Neovim / `$EDITOR`.
+fn detect_non_text_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let ft = meta.file_type();
+        if ft.is_fifo() {
+            return Some("Named pipe (FIFO)".to_string());
+        }
+        if ft.is_socket() {
+            return Some("Unix socket".to_string());
+        }
+        if ft.is_block_device() {
+            return Some("Block device".to_string());
+        }
+        if ft.is_char_device() {
+            return Some("Character device".to_string());
+        }
+    }
+
+    if let Some(ext_reason) = classify_non_text_extension(path) {
+        return Some(ext_reason);
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let mut len = 0usize;
+    while len < buf.len() {
+        use std::io::Read;
+        match file.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+
+    let slice = &buf[..len];
+    let hit_read_cap = len == buf.len();
+
+    if slice.starts_with(b"%PDF-") {
+        return Some("PDF document".to_string());
+    }
+    if slice.starts_with(b"\x7fELF") {
+        return Some("ELF binary / executable".to_string());
+    }
+    if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("PNG image".to_string());
+    }
+    if slice.starts_with(b"GIF87a") || slice.starts_with(b"GIF89a") {
+        return Some("GIF image".to_string());
+    }
+    if slice.starts_with(b"\xff\xd8\xff") {
+        return Some("JPEG image".to_string());
+    }
+    if slice.starts_with(b"PK\x03\x04") || slice.starts_with(b"PK\x05\x06") {
+        return Some("ZIP / packaged archive".to_string());
+    }
+    if slice.starts_with(b"\x1f\x8b\x08") {
+        return Some("GZIP compressed data".to_string());
+    }
+    if slice.starts_with(b"SQLite format 3\0") {
+        return Some("SQLite database".to_string());
+    }
+    if slice.starts_with(b"\x00asm") {
+        return Some("WebAssembly binary".to_string());
+    }
+    if slice.starts_with(b"\xfe\xed\xfa\xce")
+        || slice.starts_with(b"\xfe\xed\xfa\xcf")
+        || slice.starts_with(b"\xcf\xfa\xed\xfe")
+        || slice.starts_with(b"\xce\xfa\xed\xfe")
+    {
+        return Some("Mach-O binary".to_string());
+    }
+
+    if slice.contains(&0) {
+        return Some("Binary file (contains NUL bytes)".to_string());
+    }
+
+    let valid_utf8_len = match std::str::from_utf8(slice) {
+        Ok(_) => len,
+        Err(err) => {
+            let truncated_at_cap = hit_read_cap && err.error_len().is_none();
+            if !truncated_at_cap {
+                return Some("Binary file (non-UTF-8 bytes)".to_string());
+            }
+            err.valid_up_to()
+        }
+    };
+
+    let ctrl_count = slice[..valid_utf8_len]
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)) || b == 0x7f)
+        .count();
+    if ctrl_count > 2 || ctrl_count * 20 > valid_utf8_len {
+        return Some("Binary file (control bytes)".to_string());
+    }
+
+    None
 }
 
 /// Split a shell-like command string into executable tokens, respecting quotes and escapes.
@@ -9087,6 +9364,186 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Esc), &mut term)
             .unwrap();
         assert_eq!(app.mode, Mode::Normal);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_l_confirms_binary_pdf_and_non_text_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "euler_confirm_open_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let text_file = work_dir.join("notes.md");
+        fs::write(&text_file, "# Hello\nPlain text\n").unwrap();
+        let empty_file = work_dir.join("empty.txt");
+        fs::write(&empty_file, "").unwrap();
+
+        // Large UTF-8 file where a 4-byte emoji straddles the 8192-byte sniff cap
+        let mut split_utf8 = vec![b'a'; 8190];
+        split_utf8.extend_from_slice("🦀".as_bytes());
+        split_utf8.extend_from_slice(b" tail\n");
+        let utf8_boundary_file = work_dir.join("unicode_big.md");
+        fs::write(&utf8_boundary_file, &split_utf8).unwrap();
+
+        let pdf_file = work_dir.join("manual.pdf");
+        fs::write(&pdf_file, b"%PDF-1.7\n1 0 obj\n").unwrap();
+        let magic_pdf = work_dir.join("extensionless_pdf");
+        fs::write(&magic_pdf, b"%PDF-1.4\n").unwrap();
+        let elf_bin = work_dir.join("compiled_bin");
+        fs::write(&elf_bin, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let nul_txt = work_dir.join("sneaky.txt");
+        fs::write(&nul_txt, b"hello\x00world").unwrap();
+        let invalid_utf8_txt = work_dir.join("bad_bytes.txt");
+        fs::write(&invalid_utf8_txt, [0x61, 0xff, 0xfe, 0x80]).unwrap();
+        let png_file = work_dir.join("img.png");
+        fs::write(&png_file, b"\x89PNG\r\n\x1a\n").unwrap();
+        let zip_file = work_dir.join("pkg.zip");
+        fs::write(&zip_file, b"PK\x03\x04").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&pdf_file, work_dir.join("link_to_pdf")).unwrap();
+
+        // 1. Unit checks for detect_non_text_file
+        assert_eq!(detect_non_text_file(&text_file), None);
+        assert_eq!(detect_non_text_file(&empty_file), None);
+        assert_eq!(detect_non_text_file(&utf8_boundary_file), None);
+        assert!(detect_non_text_file(&pdf_file).unwrap().contains("PDF"));
+        assert!(detect_non_text_file(&magic_pdf).unwrap().contains("PDF"));
+        assert!(detect_non_text_file(&elf_bin).unwrap().contains("ELF"));
+        assert!(detect_non_text_file(&nul_txt).unwrap().contains("NUL"));
+        assert!(detect_non_text_file(&invalid_utf8_txt).unwrap().contains("non-UTF-8"));
+        assert!(detect_non_text_file(&png_file).unwrap().contains("Image"));
+        assert!(detect_non_text_file(&zip_file).unwrap().contains("Archive"));
+
+        // Setup mock editor and mock system opener scripts
+        let editor_log = temp_dir.join("editor.log");
+        let opener_log = temp_dir.join("opener.log");
+        let fake_editor = temp_dir.join("fake_nvim.sh");
+        let fake_opener = temp_dir.join("fake_xdg.sh");
+        fs::write(
+            &fake_editor,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", editor_log.display()),
+        )
+        .unwrap();
+        fs::write(
+            &fake_opener,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", opener_log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            for p in [&fake_editor, &fake_opener] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        let cfg = Config {
+            default_editor: fake_editor.to_string_lossy().into_owned(),
+            opener: fake_opener.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let mut app = App::new(&work_dir, cfg).unwrap();
+        let mut term = Terminal::headless();
+
+        let select_name = |app: &mut App, name: &str| {
+            let pos = app
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == name)
+                .unwrap();
+            app.move_cursor_row(pos);
+        };
+
+        // 2. Pressing 'l' on plain text file opens editor directly without prompt
+        select_name(&mut app, "notes.md");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            fs::read_to_string(&editor_log)
+                .unwrap()
+                .contains("notes.md")
+        );
+        let _ = fs::remove_file(&editor_log);
+
+        // 3. Pressing 'l' on PDF asks confirmation; 'n' cancels cleanly
+        select_name(&mut app, "manual.pdf");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(matches!(
+            &app.mode,
+            Mode::ConfirmOpenModal { reason, selected: 0, .. } if reason.contains("PDF")
+        ));
+        assert!(!editor_log.exists());
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!editor_log.exists());
+        assert!(!opener_log.exists());
+
+        // 4. Pressing 'l' on binary and confirming with 'y' opens in editor
+        select_name(&mut app, "compiled_bin");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(matches!(
+            &app.mode,
+            Mode::ConfirmOpenModal { reason, .. } if reason.contains("ELF")
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            fs::read_to_string(&editor_log)
+                .unwrap()
+                .contains("compiled_bin")
+        );
+        let _ = fs::remove_file(&editor_log);
+
+        // 5. Navigating option 1 ('j' + Enter) or pressing 'o' opens via system opener (xdg-open)
+        #[cfg(unix)]
+        select_name(&mut app, "link_to_pdf");
+        #[cfg(not(unix))]
+        select_name(&mut app, "manual.pdf");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmOpenModal { selected: 0, .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmOpenModal { selected: 1, .. }));
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        for _ in 0..40 {
+            if opener_log.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(opener_log.exists());
+        assert!(fs::read_to_string(&opener_log).unwrap().contains("manual.pdf"));
+        assert!(!editor_log.exists());
+
+        // 6. Pressing <Enter> on PDF still opens xdg-open directly without editor prompt
+        let _ = fs::remove_file(&opener_log);
+        select_name(&mut app, "manual.pdf");
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        for _ in 0..40 {
+            if opener_log.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(opener_log.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

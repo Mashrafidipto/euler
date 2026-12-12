@@ -27,7 +27,7 @@ Usage:
 
 Keybindings (Normal Mode):
     h                   Navigate to parent directory (..)
-    l                   Enter directory / open file in $EDITOR
+    l                   Enter directory / open file in $EDITOR (confirms binary/PDF)
     <Enter>             Enter directory / open file in xdg-open
     j, k                Move cursor down / up (Arrow keys disabled)
     w, e, b             Jump word forward / end of word / backward
