@@ -225,12 +225,36 @@ impl App {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
-    /// Check if the status message has expired (after 4 seconds).
-    fn current_status(&mut self) -> Option<String> {
+    /// Clear `status_msg` once its 4-second TTL elapses, returning `true` only when cleared.
+    fn expire_status_if_needed(&mut self) -> bool {
         if let Some((_, time)) = &self.status_msg
-            && time.elapsed() >= Duration::from_secs(4) {
-                self.status_msg = None;
-            }
+            && time.elapsed() >= Duration::from_secs(4)
+        {
+            self.status_msg = None;
+            return true;
+        }
+        false
+    }
+
+    /// Compute the next `event::poll` timeout so Finder scans stream smoothly and status messages
+    /// wake once when their 4-second TTL expires instead of forcing periodic redraws.
+    fn next_poll_duration(&self) -> Duration {
+        let mut timeout = Duration::from_secs(60);
+        if self.find_session.as_ref().is_some_and(|s| s.scanning) {
+            timeout = timeout.min(Duration::from_millis(50));
+        }
+        if let Some((_, time)) = &self.status_msg {
+            let remaining = Duration::from_secs(4)
+                .saturating_sub(time.elapsed())
+                .max(Duration::from_millis(1));
+            timeout = timeout.min(remaining);
+        }
+        timeout
+    }
+
+    /// Return the active non-expired status message, clearing it if its 4-second TTL elapsed.
+    fn current_status(&mut self) -> Option<String> {
+        self.expire_status_if_needed();
         self.status_msg.as_ref().map(|(msg, _)| msg.clone())
     }
 
@@ -525,6 +549,10 @@ impl App {
                 needs_render = true;
             }
 
+            // Clear expired status banner and trigger one redraw only when it transitions to None
+            if self.expire_status_if_needed() {
+                needs_render = true;
+            }
             let status_msg = self.current_status();
 
             if needs_render {
@@ -580,14 +608,7 @@ impl App {
                 needs_render = false;
             }
 
-            let scanning_finder = self.find_session.as_ref().is_some_and(|s| s.scanning);
-            let poll_duration = if scanning_finder {
-                Duration::from_millis(50)
-            } else if self.status_msg.is_some() {
-                Duration::from_millis(150)
-            } else {
-                Duration::from_secs(60)
-            };
+            let poll_duration = self.next_poll_duration();
 
             if event::poll(poll_duration)? {
                 match event::read()? {
@@ -608,8 +629,6 @@ impl App {
                     }
                     _ => {}
                 }
-            } else if self.status_msg.is_some() {
-                needs_render = true;
             }
         }
 
@@ -10294,6 +10313,73 @@ mod tests {
         app2.handle_key(KeyEvent::from(KeyCode::Char('q')), &mut term)
             .unwrap();
         assert_eq!(app2.mode, Mode::Normal);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_confirm_open_modal_reopen_no_spurious_status_redraw_loop() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "euler_confirm_flicker_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let bin_file = temp_dir.join("program.bin");
+        fs::write(&bin_file, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let fake_editor = temp_dir.join("fake_nvim");
+        fs::write(&fake_editor, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_editor, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = Config {
+            default_editor: fake_editor.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let mut term = Terminal::headless();
+        let mut app = App::new(&temp_dir, cfg).unwrap();
+
+        let bin_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "program.bin")
+            .unwrap();
+        app.move_cursor_row(bin_pos);
+
+        // Open binary warning modal -> cancel ('n') sets a 4-second status message -> re-open warning modal
+        for _ in 0..3 {
+            app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+                .unwrap();
+            assert!(matches!(app.mode, Mode::ConfirmOpenModal { .. }));
+            app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+                .unwrap();
+            assert_eq!(app.mode, Mode::Normal);
+        }
+
+        // Open warning modal again while "Cancelled opening file" toast is still active
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmOpenModal { .. }));
+        assert!(app.status_msg.is_some());
+
+        // Polling waits until the 4s TTL (not 150ms!) and expire_status_if_needed returns false while active
+        assert!(!app.expire_status_if_needed());
+        assert!(app.status_msg.is_some());
+        assert!(app.next_poll_duration() > Duration::from_millis(2000));
+
+        // Simulate 4s elapsed: expire_status_if_needed clears ONCE and returns true, then false thereafter
+        if let Some((msg, _)) = app.status_msg.take() {
+            app.status_msg = Some((msg, Instant::now() - Duration::from_secs(5)));
+        }
+        assert!(app.expire_status_if_needed());
+        assert!(app.status_msg.is_none());
+        assert!(!app.expire_status_if_needed());
+        assert_eq!(app.next_poll_duration(), Duration::from_secs(60));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -1,6 +1,6 @@
 # Architecture
 
-Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](https://github.com/stevearc/oil.nvim) (**edit your filesystem like a normal text buffer**) and **mini.files** (multi-column side-by-side browsing). Instead of a separate TUI widget crate, it renders directly on `crossterm` with a 64 KiB buffered ANSI writer.
+Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](https://github.com/stevearc/oil.nvim) (**edit your filesystem like a normal text buffer**) and **mini.files** (multi-column side-by-side browsing). Instead of a separate TUI widget crate, it renders directly on `crossterm` via an atomic per-frame synchronized ANSI buffer.
 
 > **Design Note:** Early planning (`plan.md`) envisioned `ratatui`, `walkdir`, `trash`, and `config.toml`. The production codebase replaced those with direct `crossterm` rendering, `std::fs` directory loading, a built-in XDG Trash implementation, and YAML configuration (`config.yaml`). See [Planned Features](./Planned-Features.md) for the historical roadmap.
 
@@ -46,7 +46,7 @@ src/
 │   └── motions.rs        # Vim word motions (w/e/b), f/F/t/T char-find, Multicursor & Visual range helpers
 └── ui/
     ├── mod.rs
-    ├── terminal.rs       # Terminal raw-mode lifecycle & 64 KiB BufWriter rendering engine
+    ├── terminal.rs       # Terminal raw-mode lifecycle & synchronized atomic frame rendering engine
     └── theme.rs          # Theme color definitions
 ```
 
@@ -83,6 +83,6 @@ src/
 
 In `App::run` ([src/app.rs](../src/app.rs)):
 - Rendering is **event-driven** (`needs_render` flag) rather than polling at a fixed frame rate.
-- Poll timeout is `60s` while idle, or `150ms` while a temporary status message is active (status messages expire after `4s`).
+- Poll timeout is `60s` while idle, or capped by the remaining 4-second `status_msg` lifetime (`50ms` while `FindSession` is scanning), redrawing only on actual state changes or status expiry.
 - Detached external openers (`xdg-open`, GUI apps launched via `go`) run on a background waiter thread and send any non-zero exit status or `stderr` failure back to the UI loop over an `std::sync::mpsc` channel (`opener_tx` / `opener_rx`), which is drained before every render.
 - Interactive terminal programs (`$EDITOR`, `vim`, `nvim`, `less`, etc.) call `Terminal::suspend()`, run with inherited stdio, restore raw mode + alternate screen via `Terminal::resume()`, and call `App::reload_clean_columns()` to refresh clean panes and child previews.

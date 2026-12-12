@@ -14,11 +14,11 @@ use crossterm::{
     execute, queue,
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{
-        disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-        LeaveAlternateScreen,
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, Clear, ClearType,
+        EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
-use std::io::{stdout, BufWriter, Stdout, Write};
+use std::io::{stdout, Stdout, Write};
 
 pub(crate) const HELP_LINES: &[&str] = &[
     " Navigation & Column Panes",
@@ -88,9 +88,10 @@ pub struct RenderGroup<'a> {
     pub is_active_group: bool,
 }
 
-/// Terminal wrapper managing raw mode, alternate screen, buffered ANSI output, and modal rendering.
+/// Terminal wrapper managing raw mode, alternate screen, atomic synchronized frame output, and modal rendering.
 pub struct Terminal {
-    stdout: BufWriter<Stdout>,
+    tty: Stdout,
+    stdout: Vec<u8>,
     pub theme: Theme,
     is_active: bool,
     is_headless: bool,
@@ -99,18 +100,18 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Initialize the terminal into raw mode, alternate screen, and buffered I/O.
+    /// Initialize the terminal into raw mode, alternate screen, and reusable atomic frame buffer.
     pub fn init() -> Result<Self> {
         enable_raw_mode()?;
         let mut raw_stdout = stdout();
         execute!(raw_stdout, EnterAlternateScreen, Hide, Clear(ClearType::All))?;
         raw_stdout.flush()?;
 
-        let stdout = BufWriter::with_capacity(64 * 1024, raw_stdout);
         let size = crossterm::terminal::size().unwrap_or((80, 24));
 
         Ok(Self {
-            stdout,
+            tty: raw_stdout,
+            stdout: Vec::with_capacity(64 * 1024),
             theme: Theme::default(),
             is_active: true,
             is_headless: false,
@@ -122,14 +123,27 @@ impl Terminal {
     /// Create an inactive headless `Terminal` instance for unit tests.
     #[cfg(test)]
     pub fn headless() -> Self {
+        Self::headless_with_size(80, 24)
+    }
+
+    /// Create an inactive headless `Terminal` instance at fixed dimensions `(width, height)`.
+    #[cfg(test)]
+    pub fn headless_with_size(width: u16, height: u16) -> Self {
         Self {
-            stdout: BufWriter::new(stdout()),
+            tty: stdout(),
+            stdout: Vec::with_capacity(16 * 1024),
             theme: Theme::default(),
             is_active: false,
             is_headless: true,
             cursorline: true,
-            last_size: (80, 24),
+            last_size: (width, height),
         }
+    }
+
+    /// Inspect ANSI bytes queued during the most recent headless/rendered frame.
+    #[cfg(test)]
+    pub(crate) fn last_frame_bytes(&self) -> &[u8] {
+        &self.stdout
     }
 
     /// Return `true` when raw mode and the alternate screen are currently active.
@@ -145,8 +159,8 @@ impl Terminal {
         if self.is_active {
             self.is_active = false;
             let _ = disable_raw_mode();
-            let _ = execute!(self.stdout, Show, LeaveAlternateScreen);
-            let _ = self.stdout.flush();
+            let _ = execute!(self.tty, Show, LeaveAlternateScreen);
+            let _ = self.tty.flush();
         }
         Ok(())
     }
@@ -158,8 +172,8 @@ impl Terminal {
         }
         if !self.is_active {
             enable_raw_mode()?;
-            execute!(self.stdout, EnterAlternateScreen, Hide, Clear(ClearType::All))?;
-            self.stdout.flush()?;
+            execute!(self.tty, EnterAlternateScreen, Hide, Clear(ClearType::All))?;
+            self.tty.flush()?;
             self.is_active = true;
         }
         Ok(())
@@ -170,14 +184,17 @@ impl Terminal {
         if self.is_active {
             self.is_active = false;
             let _ = disable_raw_mode();
-            let _ = execute!(self.stdout, Show, LeaveAlternateScreen);
-            let _ = self.stdout.flush();
+            let _ = execute!(self.tty, Show, LeaveAlternateScreen);
+            let _ = self.tty.flush();
         }
         Ok(())
     }
 
     /// Get current terminal dimensions (width, height).
     pub fn size(&self) -> (u16, u16) {
+        if self.is_headless {
+            return self.last_size;
+        }
         crossterm::terminal::size().unwrap_or((80, 24))
     }
 
@@ -223,9 +240,52 @@ impl Terminal {
         self.modal_list_height()
     }
 
-    /// Render multi-column view (up to 4 directories in a row like mini.files).
+    /// Render multi-column view and active overlay in a single atomic synchronized update.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
+        &mut self,
+        groups: &mut [RenderGroup<'_>],
+        active_group: usize,
+        mode: &Mode,
+        pending_plan: Option<&FsPlan>,
+        find_session: Option<&FindSession>,
+        bookmarks: &Bookmarks,
+        active_filter: Option<(&str, &[FilteredRow])>,
+        status_msg: Option<&str>,
+        total_dirty: usize,
+    ) -> Result<()> {
+        self.stdout.clear();
+        queue!(
+            self.stdout,
+            BeginSynchronizedUpdate,
+            Hide,
+            SetAttribute(Attribute::Reset),
+            ResetColor
+        )?;
+
+        self.render_frame(
+            groups,
+            active_group,
+            mode,
+            pending_plan,
+            find_session,
+            bookmarks,
+            active_filter,
+            status_msg,
+            total_dirty,
+        )?;
+
+        queue!(self.stdout, EndSynchronizedUpdate)?;
+        if !self.is_headless {
+            self.tty.write_all(&self.stdout)?;
+            self.tty.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Populate `self.stdout` with all panes, bars, modals, and final cursor placement.
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame(
         &mut self,
         groups: &mut [RenderGroup<'_>],
         active_group: usize,
@@ -264,6 +324,7 @@ impl Terminal {
         let active_dir = groups[active_group].columns[active_col_in_group]
             .current_dir
             .clone();
+        let modal_rect = active_modal_rect(mode, pending_plan, width, height);
 
         // 1. Draw Global Top Header
         self.draw_global_header(
@@ -277,7 +338,7 @@ impl Terminal {
             header_row,
         )?;
 
-        // 2. Draw Multi-Group / Multi-Column Panes (up to 4 panes across open `:e` groups)
+        // 2. Draw Multi-Group / Multi-Column Panes (skipping cells occluded by active modals)
         let (
             active_col_x,
             active_prefix_cols,
@@ -288,6 +349,7 @@ impl Terminal {
             groups,
             mode,
             active_filter,
+            modal_rect,
             width,
             content_start_row,
             content_height,
@@ -484,16 +546,11 @@ impl Terminal {
             Mode::FindModal { .. } => {
                 if let Some((cx, cy)) = find_cursor_pos {
                     queue!(self.stdout, Show, MoveTo(cx, cy))?;
-                } else {
-                    queue!(self.stdout, Hide)?;
                 }
             }
-            _ => {
-                queue!(self.stdout, Hide)?;
-            }
+            _ => {}
         }
 
-        self.stdout.flush()?;
         Ok(())
     }
 
@@ -556,6 +613,7 @@ impl Terminal {
         groups: &mut [RenderGroup<'_>],
         mode: &Mode,
         active_filter: Option<(&str, &[FilteredRow])>,
+        modal_rect: Option<ModalRect>,
         width: u16,
         start_row: u16,
         content_height: usize,
@@ -632,7 +690,6 @@ impl Terminal {
             }
 
             // 1. Draw Column Title Row
-            queue!(self.stdout, MoveTo(col_x, start_row))?;
             let folder_name = buf
                 .current_dir
                 .file_name()
@@ -649,29 +706,31 @@ impl Terminal {
                     .iter()
                     .filter(|r| !buf.lines[r.line_idx].is_current_dir)
                     .count();
-                let total = buf.lines.iter().filter(|l| !l.is_current_dir).count();
-                format!(" [/{} {}/{}]", pat, matched, total)
+                format!(" [/{} {}/{}]", pat, matched, buf.lines.iter().filter(|l| !l.is_current_dir).count())
             } else {
                 String::new()
             };
             let dirty_mark = if buf.is_dirty() { " [+]" } else { "" };
             let title = format!("{} 📂 {}{}{}", group_tag, folder_name, filter_badge, dirty_mark);
-
-            if is_active {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(Color::DarkCyan),
-                    SetForegroundColor(Color::White)
-                )?;
-            } else {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(Color::DarkGrey),
-                    SetForegroundColor(Color::White)
-                )?;
-            }
+            let title_style = LineStyle {
+                fg: Some(Color::White),
+                bg: Some(if is_active {
+                    Color::DarkCyan
+                } else {
+                    Color::DarkGrey
+                }),
+                bold: false,
+                underline: false,
+            };
             let padded_title = safe_pad_truncate(&title, col_width as usize);
-            queue!(self.stdout, Print(&padded_title), ResetColor)?;
+            let mut title_writer = ClippedRowWriter::new(
+                &mut self.stdout,
+                col_x as usize,
+                start_row,
+                row_clip_for_span(modal_rect, col_x as usize, col_width as usize, start_row),
+            );
+            title_writer.write_str(&padded_title, title_style)?;
+            title_writer.finish()?;
 
             let visual_start_vis = if let (Some(rows), Mode::Visual { start_row, .. }) =
                 (filtered_slice, mode)
@@ -689,17 +748,21 @@ impl Terminal {
             for row_idx in 0..list_height {
                 let vis_idx = buf.scroll_offset + row_idx;
                 let screen_y = start_row + 1 + row_idx as u16;
-
-                queue!(self.stdout, MoveTo(col_x, screen_y))?;
+                let row_clip =
+                    row_clip_for_span(modal_rect, col_x as usize, col_width as usize, screen_y);
 
                 if vis_idx >= visible_len {
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(Color::DarkGrey),
-                        Print("~"),
-                        Print(" ".repeat((col_width as usize).saturating_sub(1))),
-                        ResetColor
-                    )?;
+                    let empty_style = LineStyle {
+                        fg: Some(Color::DarkGrey),
+                        bg: None,
+                        bold: false,
+                        underline: false,
+                    };
+                    let mut row_writer =
+                        ClippedRowWriter::new(&mut self.stdout, col_x as usize, screen_y, row_clip);
+                    row_writer.write_str("~", empty_style)?;
+                    row_writer.write_spaces((col_width as usize).saturating_sub(1), empty_style)?;
+                    row_writer.finish()?;
                     continue;
                 }
 
@@ -757,23 +820,6 @@ impl Terminal {
                 let (shown_num, shown_icon, prefix_cols) =
                     fit_column_prefix(&line_num_str, icon, col_width as usize);
 
-                if apply_cursorline {
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(self.theme.cursor_line_bg),
-                        SetForegroundColor(Color::Yellow),
-                        SetAttribute(Attribute::Bold),
-                        Print(shown_num)
-                    )?;
-                } else {
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(self.theme.line_number_color),
-                        Print(shown_num),
-                        ResetColor
-                    )?;
-                }
-
                 let item_color = if line.is_dir() {
                     self.theme.dir_color
                 } else if line.is_symlink() {
@@ -785,19 +831,6 @@ impl Terminal {
                 } else {
                     self.theme.file_color
                 };
-
-                if !shown_icon.is_empty() {
-                    if apply_cursorline {
-                        queue!(
-                            self.stdout,
-                            SetBackgroundColor(self.theme.cursor_line_bg),
-                            SetForegroundColor(item_color),
-                            Print(shown_icon)
-                        )?;
-                    } else {
-                        queue!(self.stdout, SetForegroundColor(item_color), Print(shown_icon))?;
-                    }
-                }
 
                 let max_text_cols = (col_width as usize).saturating_sub(prefix_cols);
                 let is_insert_mode = matches!(mode, Mode::Insert | Mode::MultiInsert { .. });
@@ -823,13 +856,44 @@ impl Terminal {
                     Vec::new()
                 };
 
-                self.draw_line_text(
+                let num_style = if apply_cursorline {
+                    LineStyle {
+                        fg: Some(Color::Yellow),
+                        bg: Some(self.theme.cursor_line_bg),
+                        bold: true,
+                        underline: false,
+                    }
+                } else {
+                    LineStyle {
+                        fg: Some(self.theme.line_number_color),
+                        bg: None,
+                        bold: false,
+                        underline: false,
+                    }
+                };
+                let icon_style = LineStyle {
+                    fg: Some(item_color),
+                    bg: apply_cursorline.then_some(self.theme.cursor_line_bg),
+                    bold: apply_cursorline,
+                    underline: false,
+                };
+
+                let mut row_writer =
+                    ClippedRowWriter::new(&mut self.stdout, col_x as usize, screen_y, row_clip);
+                row_writer.write_str(shown_num, num_style)?;
+                if !shown_icon.is_empty() {
+                    row_writer.write_str(shown_icon, icon_style)?;
+                }
+
+                Self::draw_line_text_to(
+                    &mut row_writer,
                     &chars,
                     buf.cursor_col,
                     h_scroll,
                     is_active,
                     is_cursor_row,
                     apply_cursorline,
+                    self.theme.cursor_line_bg,
                     visual_sel,
                     visual_line_wise,
                     multi_cursor_col,
@@ -839,9 +903,10 @@ impl Terminal {
                     item_color,
                     max_text_cols,
                 )?;
+                row_writer.finish()?;
             }
 
-            // Draw vertical separator on the right (use distinct divider across different ':e' groups)
+            // Draw vertical separator on the right (skipping cells occluded by an active modal)
             if v_idx + 1 < num_visible {
                 let next_group = flat_panes[v_idx + 1].0;
                 let (sep_ch, sep_fg) = if next_group != g_idx {
@@ -851,6 +916,9 @@ impl Terminal {
                 };
                 let sep_x = col_x + col_width;
                 for row_y in start_row..start_row + content_height as u16 {
+                    if modal_rect.is_some_and(|r| r.contains(sep_x as usize, row_y as usize)) {
+                        continue;
+                    }
                     queue!(
                         self.stdout,
                         MoveTo(sep_x, row_y),
@@ -871,16 +939,17 @@ impl Terminal {
         ))
     }
 
-    /// Unified character-by-character renderer for buffer lines across Normal, Visual, Multicursor, MultiInsert, Flash, and inactive panes.
+    /// Unified styled character renderer emitting batched ANSI runs via `writer`.
     #[allow(clippy::too_many_arguments)]
-    fn draw_line_text(
-        &mut self,
+    fn draw_line_text_to(
+        writer: &mut ClippedRowWriter<'_>,
         chars: &[char],
         cursor_col: usize,
         h_scroll: usize,
         is_active: bool,
         is_cursor_row: bool,
         apply_cursorline: bool,
+        cursor_line_bg: Color,
         visual_sel: Option<std::ops::Range<usize>>,
         visual_line_wise: bool,
         multi_cursor_col: Option<usize>,
@@ -891,7 +960,7 @@ impl Terminal {
         max_text_cols: usize,
     ) -> Result<()> {
         let base_bg = if apply_cursorline {
-            Some(self.theme.cursor_line_bg)
+            Some(cursor_line_bg)
         } else if !is_active && is_cursor_row {
             Some(Color::AnsiValue(236))
         } else {
@@ -913,21 +982,21 @@ impl Terminal {
                 } else {
                     Color::Green
                 };
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(bg),
-                    SetForegroundColor(Color::Black),
-                    SetAttribute(Attribute::Bold),
-                    Print(" "),
-                    SetAttribute(Attribute::Reset),
-                    ResetColor
+                writer.write_char_with_width(
+                    ' ',
+                    1,
+                    LineStyle {
+                        fg: Some(Color::Black),
+                        bg: Some(bg),
+                        bold: true,
+                        underline: false,
+                    },
                 )?;
                 printed_cols = 1;
             }
         } else {
             for (c_idx, &raw_ch) in chars.iter().enumerate().skip(h_scroll) {
                 let ch = sanitize_display_char(raw_ch);
-                // Flash jump label badge takes highest visual priority at char_col + match_len
                 let label_here = flash_matches.iter().find_map(|m| {
                     let lbl = m.label?;
                     let badge_pos = if m.char_col + m.match_len < chars.len() {
@@ -953,85 +1022,77 @@ impl Terminal {
                 let is_cursor_char = show_block_cursor && c_idx == cursor_col;
                 let is_secondary_cursor = !is_cursor_row && multi_cursor_col == Some(c_idx);
 
-                if let Some(lbl) = label_here {
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(Color::Magenta),
-                        SetForegroundColor(Color::White),
-                        SetAttribute(Attribute::Bold),
-                        Print(lbl),
-                        SetAttribute(Attribute::Reset),
-                        ResetColor
-                    )?;
+                let (rendered_ch, style) = if let Some(lbl) = label_here {
+                    (
+                        lbl,
+                        LineStyle {
+                            fg: Some(Color::White),
+                            bg: Some(Color::Magenta),
+                            bold: true,
+                            underline: false,
+                        },
+                    )
                 } else if is_cursor_char || is_secondary_cursor {
-                    let bg = if is_cursor_char {
-                        Color::Yellow
-                    } else {
-                        Color::Green
-                    };
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(bg),
-                        SetForegroundColor(Color::Black),
-                        SetAttribute(Attribute::Bold),
-                        Print(ch),
-                        SetAttribute(Attribute::Reset),
-                        ResetColor
-                    )?;
+                    (
+                        ch,
+                        LineStyle {
+                            fg: Some(Color::Black),
+                            bg: Some(if is_cursor_char {
+                                Color::Yellow
+                            } else {
+                                Color::Green
+                            }),
+                            bold: true,
+                            underline: false,
+                        },
+                    )
                 } else if in_flash_match {
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(Color::Cyan),
-                        SetAttribute(Attribute::Bold),
-                        SetAttribute(Attribute::Underlined),
-                        Print(ch),
-                        SetAttribute(Attribute::Reset),
-                        ResetColor
-                    )?;
+                    (
+                        ch,
+                        LineStyle {
+                            fg: Some(Color::Cyan),
+                            bg: None,
+                            bold: true,
+                            underline: true,
+                        },
+                    )
                 } else if in_visual {
-                    queue!(
-                        self.stdout,
-                        SetBackgroundColor(Color::DarkMagenta),
-                        SetForegroundColor(Color::White),
-                        Print(ch),
-                        ResetColor
-                    )?;
+                    (
+                        ch,
+                        LineStyle {
+                            fg: Some(Color::White),
+                            bg: Some(Color::DarkMagenta),
+                            bold: false,
+                            underline: false,
+                        },
+                    )
                 } else if in_filter_match {
-                    if let Some(bg) = base_bg {
-                        queue!(self.stdout, SetBackgroundColor(bg))?;
-                    } else {
-                        queue!(self.stdout, SetBackgroundColor(Color::Reset))?;
-                    }
-                    let fg = if apply_cursorline {
-                        Color::Yellow
-                    } else {
-                        Color::Cyan
-                    };
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(fg),
-                        SetAttribute(Attribute::Bold),
-                        Print(ch),
-                        SetAttribute(Attribute::NoBold),
-                        ResetColor
-                    )?;
+                    (
+                        ch,
+                        LineStyle {
+                            fg: Some(if apply_cursorline {
+                                Color::Yellow
+                            } else {
+                                Color::Cyan
+                            }),
+                            bg: base_bg,
+                            bold: true,
+                            underline: false,
+                        },
+                    )
                 } else {
-                    if let Some(bg) = base_bg {
-                        queue!(self.stdout, SetBackgroundColor(bg))?;
-                    } else {
-                        queue!(self.stdout, SetBackgroundColor(Color::Reset))?;
-                    }
-                    if apply_cursorline {
-                        queue!(self.stdout, SetAttribute(Attribute::Bold))?;
-                    }
-                    queue!(
-                        self.stdout,
-                        SetForegroundColor(item_color),
-                        Print(ch),
-                        SetAttribute(Attribute::Reset),
-                        ResetColor
-                    )?;
-                }
+                    (
+                        ch,
+                        LineStyle {
+                            fg: Some(item_color),
+                            bg: base_bg,
+                            bold: apply_cursorline,
+                            underline: false,
+                        },
+                    )
+                };
+
+                writer.write_char_with_width(rendered_ch, ch_w, style)?;
                 printed_cols += ch_w;
             }
 
@@ -1040,14 +1101,15 @@ impl Terminal {
                 && mc >= chars.len()
                 && printed_cols < max_text_cols
             {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(Color::Green),
-                    SetForegroundColor(Color::Black),
-                    SetAttribute(Attribute::Bold),
-                    Print(" "),
-                    SetAttribute(Attribute::Reset),
-                    ResetColor
+                writer.write_char_with_width(
+                    ' ',
+                    1,
+                    LineStyle {
+                        fg: Some(Color::Black),
+                        bg: Some(Color::Green),
+                        bold: true,
+                        underline: false,
+                    },
                 )?;
                 printed_cols += 1;
             }
@@ -1055,23 +1117,22 @@ impl Terminal {
 
         let pad = max_text_cols.saturating_sub(printed_cols);
         if pad > 0 {
-            if visual_line_wise {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(Color::DarkMagenta),
-                    Print(" ".repeat(pad)),
-                    ResetColor
-                )?;
+            let pad_bg = if visual_line_wise {
+                Some(Color::DarkMagenta)
             } else if apply_cursorline {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(self.theme.cursor_line_bg),
-                    Print(" ".repeat(pad)),
-                    ResetColor
-                )?;
+                Some(cursor_line_bg)
             } else {
-                queue!(self.stdout, ResetColor, Print(" ".repeat(pad)))?;
-            }
+                None
+            };
+            writer.write_spaces(
+                pad,
+                LineStyle {
+                    fg: None,
+                    bg: pad_bg,
+                    bold: false,
+                    underline: false,
+                },
+            )?;
         }
         Ok(())
     }
@@ -1328,14 +1389,13 @@ impl Terminal {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let box_w = (width.saturating_sub(10)).min(90) as usize;
-        let box_h = (height.saturating_sub(6)).min(24) as usize;
-        if box_w < 12 || box_h < 5 {
+        let Some(rect) = plan_modal_rect(width, height) else {
             return Ok(());
-        }
-
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
 
         let title = safe_truncate(title_raw, box_w - 2);
 
@@ -1462,14 +1522,13 @@ impl Terminal {
             return Ok(());
         };
 
-        let box_w = (width.saturating_sub(8)).min(84) as usize;
-        let box_h = 11usize.min(height as usize);
-        if box_w < 24 || box_h < 9 {
+        let Some(rect) = archive_choice_modal_rect(width, height) else {
             return Ok(());
-        }
-
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
         let inner_w = box_w - 2;
 
         let from_name = from.file_name().unwrap_or_default().to_string_lossy();
@@ -1605,14 +1664,13 @@ impl Terminal {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let box_w = (width.saturating_sub(8)).min(max_w as u16) as usize;
-        let box_h = (body.len() + 4).min(height as usize);
-        if box_w < 28 || box_h < min_h {
+        let Some(rect) = selectable_modal_rect(body.len(), max_w, min_h, width, height) else {
             return Ok(());
-        }
-
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
         let inner_w = box_w - 2;
 
         let title = safe_truncate(title_raw, inner_w);
@@ -1938,13 +1996,13 @@ impl Terminal {
 
     /// Draw help cheatsheet modal.
     fn draw_help_modal(&mut self, scroll: usize, width: u16, height: u16) -> Result<()> {
-        let box_w = 80.min(width as usize);
-        let box_h = 24.min(height as usize);
-        if box_w < 6 || box_h < 4 {
+        let Some(rect) = help_modal_rect(width, height) else {
             return Ok(());
-        }
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
 
         let title = safe_truncate(" Euler Keybinding Cheatsheet ", box_w - 2);
         let lines = HELP_LINES;
@@ -2020,16 +2078,13 @@ impl Terminal {
         width: u16,
         height: u16,
     ) -> Result<Option<(u16, u16)>> {
-        let box_w = ((width as usize * 4) / 5)
-            .max(64usize.min(width as usize))
-            .min(96)
-            .min(width as usize);
-        let box_h = 22usize.min(height.saturating_sub(2) as usize);
-        if box_w < 16 || box_h < 7 {
+        let Some(rect) = list_modal_rect(16, width, height) else {
             return Ok(None);
-        }
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
         let inner_w = box_w - 2;
         let list_h = box_h - 6;
 
@@ -2291,16 +2346,13 @@ impl Terminal {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let box_w = ((width as usize * 4) / 5)
-            .max(64usize.min(width as usize))
-            .min(96)
-            .min(width as usize);
-        let box_h = 22usize.min(height.saturating_sub(2) as usize);
-        if box_w < 18 || box_h < 7 {
+        let Some(rect) = list_modal_rect(18, width, height) else {
             return Ok(());
-        }
-        let start_x = (width as usize).saturating_sub(box_w) / 2;
-        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        };
+        let box_w = rect.x1 - rect.x0;
+        let box_h = rect.y1 - rect.y0;
+        let start_x = rect.x0;
+        let start_y = rect.y0;
         let inner_w = box_w - 2;
         let list_h = box_h - 6;
 
@@ -2586,6 +2638,339 @@ impl Drop for Terminal {
     /// Ensure raw mode and alternate screen are restored when `Terminal` is dropped.
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+/// Screen bounding box `[x0, x1) x [y0, y1)` of a centered modal overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ModalRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl ModalRect {
+    fn contains(self, x: usize, y: usize) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+fn centered_modal_rect(
+    box_w: usize,
+    box_h: usize,
+    min_w: usize,
+    min_h: usize,
+    width: u16,
+    height: u16,
+) -> Option<ModalRect> {
+    if box_w < min_w || box_h < min_h {
+        return None;
+    }
+    let start_x = (width as usize).saturating_sub(box_w) / 2;
+    let start_y = (height as usize).saturating_sub(box_h) / 2;
+    Some(ModalRect {
+        x0: start_x,
+        y0: start_y,
+        x1: start_x + box_w,
+        y1: start_y + box_h,
+    })
+}
+
+fn plan_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
+    let box_w = (width.saturating_sub(10)).min(90) as usize;
+    let box_h = (height.saturating_sub(6)).min(24) as usize;
+    centered_modal_rect(box_w, box_h, 12, 5, width, height)
+}
+
+fn archive_choice_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
+    let box_w = (width.saturating_sub(8)).min(84) as usize;
+    let box_h = 11usize.min(height as usize);
+    centered_modal_rect(box_w, box_h, 24, 9, width, height)
+}
+
+fn selectable_modal_rect(
+    body_len: usize,
+    max_w: usize,
+    min_h: usize,
+    width: u16,
+    height: u16,
+) -> Option<ModalRect> {
+    let box_w = (width.saturating_sub(8)).min(max_w as u16) as usize;
+    let box_h = (body_len + 4).min(height as usize);
+    centered_modal_rect(box_w, box_h, 28, min_h, width, height)
+}
+
+fn list_modal_rect(min_w: usize, width: u16, height: u16) -> Option<ModalRect> {
+    let box_w = ((width as usize * 4) / 5)
+        .max(64usize.min(width as usize))
+        .min(96)
+        .min(width as usize);
+    let box_h = 22usize.min(height.saturating_sub(2) as usize);
+    centered_modal_rect(box_w, box_h, min_w, 7, width, height)
+}
+
+fn help_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
+    let box_w = 80.min(width as usize);
+    let box_h = 24.min(height as usize);
+    centered_modal_rect(box_w, box_h, 6, 4, width, height)
+}
+
+fn active_modal_rect(
+    mode: &Mode,
+    pending_plan: Option<&FsPlan>,
+    width: u16,
+    height: u16,
+) -> Option<ModalRect> {
+    match mode {
+        Mode::ConfirmModal { .. } | Mode::DiffModal { .. } => {
+            pending_plan.and_then(|_| plan_modal_rect(width, height))
+        }
+        Mode::ArchiveChoiceModal { .. } => pending_plan
+            .and_then(|p| p.next_archive_mismatch())
+            .and_then(|_| archive_choice_modal_rect(width, height)),
+        Mode::ConfirmOpenModal { .. } => selectable_modal_rect(8, 84, 10, width, height),
+        Mode::ConfirmCloseGroupModal { groups, .. } if !groups.is_empty() => {
+            selectable_modal_rect(groups.len() + 3, 84, 8, width, height)
+        }
+        Mode::FindModal { .. } => list_modal_rect(16, width, height),
+        Mode::BookmarkModal { .. } => list_modal_rect(18, width, height),
+        Mode::HelpModal { .. } => help_modal_rect(width, height),
+        Mode::InfoModal { props, .. } => info_modal_layout(props, width, height)
+            .and_then(|l| centered_modal_rect(l.box_w, l.inner_h + 4, 28, 6, width, height)),
+        _ => None,
+    }
+}
+
+fn row_clip_for_span(
+    modal_rect: Option<ModalRect>,
+    col_x: usize,
+    col_width: usize,
+    row_y: u16,
+) -> Option<(usize, usize)> {
+    let r = modal_rect?;
+    let y = row_y as usize;
+    if y < r.y0 || y >= r.y1 {
+        return None;
+    }
+    let col_end = col_x + col_width;
+    if col_end <= r.x0 || col_x >= r.x1 {
+        return None;
+    }
+    Some((r.x0, r.x1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineStyle {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    underline: bool,
+}
+
+/// Horizontal row writer that batches SGR attribute changes and skips cells covered by an active modal.
+struct ClippedRowWriter<'a> {
+    out: &'a mut Vec<u8>,
+    y: u16,
+    cur_x: usize,
+    clip: Option<(usize, usize)>,
+    needs_moveto: bool,
+    active_style: Option<LineStyle>,
+    last_char_visible: bool,
+}
+
+impl<'a> ClippedRowWriter<'a> {
+    fn new(out: &'a mut Vec<u8>, start_x: usize, y: u16, clip: Option<(usize, usize)>) -> Self {
+        Self {
+            out,
+            y,
+            cur_x: start_x,
+            clip,
+            needs_moveto: true,
+            active_style: None,
+            last_char_visible: false,
+        }
+    }
+
+    fn apply_style(&mut self, style: LineStyle) -> Result<()> {
+        if self.active_style == Some(style) {
+            return Ok(());
+        }
+        let need_reset = match self.active_style {
+            Some(prev) => {
+                (prev.bold && !style.bold)
+                    || (prev.underline && !style.underline)
+                    || (prev.fg.is_some() && style.fg.is_none())
+                    || (prev.bg.is_some() && style.bg.is_none())
+            }
+            None => false,
+        };
+        if need_reset {
+            queue!(self.out, SetAttribute(Attribute::Reset))?;
+            if let Some(bg) = style.bg {
+                queue!(self.out, SetBackgroundColor(bg))?;
+            }
+            if let Some(fg) = style.fg {
+                queue!(self.out, SetForegroundColor(fg))?;
+            }
+            if style.bold {
+                queue!(self.out, SetAttribute(Attribute::Bold))?;
+            }
+            if style.underline {
+                queue!(self.out, SetAttribute(Attribute::Underlined))?;
+            }
+        } else {
+            let prev = self.active_style.unwrap_or(LineStyle {
+                fg: None,
+                bg: None,
+                bold: false,
+                underline: false,
+            });
+            if prev.bg != style.bg
+                && let Some(bg) = style.bg
+            {
+                queue!(self.out, SetBackgroundColor(bg))?;
+            }
+            if prev.fg != style.fg
+                && let Some(fg) = style.fg
+            {
+                queue!(self.out, SetForegroundColor(fg))?;
+            }
+            if !prev.bold && style.bold {
+                queue!(self.out, SetAttribute(Attribute::Bold))?;
+            }
+            if !prev.underline && style.underline {
+                queue!(self.out, SetAttribute(Attribute::Underlined))?;
+            }
+        }
+        self.active_style = Some(style);
+        Ok(())
+    }
+
+    fn ensure_positioned(&mut self) -> Result<()> {
+        if self.needs_moveto {
+            queue!(self.out, MoveTo(self.cur_x as u16, self.y))?;
+            self.needs_moveto = false;
+        }
+        Ok(())
+    }
+
+    fn write_char_with_width(&mut self, ch: char, w: usize, style: LineStyle) -> Result<()> {
+        if w == 0 {
+            if self.last_char_visible {
+                self.ensure_positioned()?;
+                self.apply_style(style)?;
+                queue!(self.out, Print(ch))?;
+            }
+            return Ok(());
+        }
+
+        if let Some((mx0, mx1)) = self.clip {
+            let end_x = self.cur_x + w;
+            if self.cur_x >= mx0 && end_x <= mx1 {
+                self.needs_moveto = true;
+                self.last_char_visible = false;
+                self.cur_x = end_x;
+                return Ok(());
+            }
+            if self.cur_x < mx0 && end_x > mx0 {
+                // Wide char straddling left edge of modal: fill only visible prefix with spaces
+                self.ensure_positioned()?;
+                self.apply_style(style)?;
+                queue!(self.out, Print(" ".repeat(mx0 - self.cur_x)))?;
+                self.needs_moveto = true;
+                self.last_char_visible = false;
+                self.cur_x = end_x;
+                return Ok(());
+            }
+            if self.cur_x < mx1 && end_x > mx1 {
+                // Wide char straddling right edge of modal: clear only visible suffix outside modal
+                self.cur_x = mx1;
+                self.needs_moveto = true;
+                self.ensure_positioned()?;
+                self.apply_style(style)?;
+                queue!(self.out, Print(" ".repeat(end_x - mx1)))?;
+                self.last_char_visible = true;
+                self.cur_x = end_x;
+                return Ok(());
+            }
+        }
+
+        self.ensure_positioned()?;
+        self.apply_style(style)?;
+        queue!(self.out, Print(ch))?;
+        self.last_char_visible = true;
+        self.cur_x += w;
+        Ok(())
+    }
+
+    fn write_str(&mut self, text: &str, style: LineStyle) -> Result<()> {
+        if self.clip.is_none() {
+            if text.is_empty() {
+                return Ok(());
+            }
+            self.ensure_positioned()?;
+            self.apply_style(style)?;
+            queue!(self.out, Print(text))?;
+            self.last_char_visible = true;
+            self.cur_x += str_display_width(text);
+            return Ok(());
+        }
+        for ch in text.chars() {
+            let clean = sanitize_display_char(ch);
+            let w = char_display_width(clean);
+            self.write_char_with_width(clean, w, style)?;
+        }
+        Ok(())
+    }
+
+    fn write_spaces(&mut self, count: usize, style: LineStyle) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let end_x = self.cur_x + count;
+        if let Some((mx0, mx1)) = self.clip {
+            if self.cur_x < mx0 {
+                let left_len = mx0.min(end_x) - self.cur_x;
+                if left_len > 0 {
+                    self.ensure_positioned()?;
+                    self.apply_style(style)?;
+                    queue!(self.out, Print(" ".repeat(left_len)))?;
+                }
+            }
+            if end_x > mx0 && self.cur_x < mx1 {
+                self.needs_moveto = true;
+                self.last_char_visible = false;
+            }
+            if end_x > mx1 {
+                let right_start = self.cur_x.max(mx1);
+                let right_len = end_x - right_start;
+                if right_len > 0 {
+                    self.cur_x = right_start;
+                    self.needs_moveto = true;
+                    self.ensure_positioned()?;
+                    self.apply_style(style)?;
+                    queue!(self.out, Print(" ".repeat(right_len)))?;
+                    self.last_char_visible = true;
+                }
+            }
+            self.cur_x = end_x;
+            return Ok(());
+        }
+
+        self.ensure_positioned()?;
+        self.apply_style(style)?;
+        queue!(self.out, Print(" ".repeat(count)))?;
+        self.last_char_visible = true;
+        self.cur_x = end_x;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.active_style.is_some() {
+            queue!(self.out, SetAttribute(Attribute::Reset), ResetColor)?;
+        }
+        Ok(())
     }
 }
 
@@ -2987,5 +3372,117 @@ mod tests {
             assert!(used <= w);
             assert_eq!(str_display_width(n) + str_display_width(ic), used);
         }
+    }
+
+    #[test]
+    fn test_modal_rendering_synchronized_and_clips_occluded_columns() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "euler_modal_render_clip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        for i in 0..16 {
+            let pad = "a".repeat(58);
+            let name = format!("{:02}_OCCLUDED_CENTRE_MARKER_{}_R{:02}", i, pad, i);
+            std::fs::write(temp_dir.join(name), "x").unwrap();
+        }
+
+        let mut buf = DirectoryBuffer::load(&temp_dir, true, true).unwrap();
+        buf.cursor_row = 1;
+        let bookmarks = Bookmarks::default();
+        let mut term = Terminal::headless_with_size(100, 28);
+
+        // 1. Initial Normal frame is wrapped in BeginSynchronizedUpdate / Hide / EndSynchronizedUpdate
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &Mode::Normal,
+                None,
+                None,
+                &bookmarks,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+        }
+        let normal_bytes = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        assert!(normal_bytes.starts_with("\x1b[?2026h\x1b[?25l"));
+        assert!(normal_bytes.ends_with("\x1b[?2026l"));
+        assert!(normal_bytes.contains("OCCLUDED_CENTRE_MARKER"));
+
+        // 2. Re-rendering with ConfirmOpenModal skips cells covered by the modal box and does not clear screen
+        let modal_mode = Mode::ConfirmOpenModal {
+            path: temp_dir.join("app.bin"),
+            reason: "ELF binary".to_string(),
+            editor: "nvim".to_string(),
+            opener: "xdg-open".to_string(),
+            selected: 0,
+        };
+        let rect = active_modal_rect(&modal_mode, None, 100, 28).unwrap();
+        assert_eq!(rect, ModalRect { x0: 8, y0: 8, x1: 92, y1: 20 });
+
+        for _ in 0..3 {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &modal_mode,
+                None,
+                None,
+                &bookmarks,
+                None,
+                Some("Cancelled opening file"),
+                0,
+            )
+            .unwrap();
+
+            let modal_frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+            assert!(modal_frame.starts_with("\x1b[?2026h\x1b[?25l"));
+            assert!(modal_frame.ends_with("\x1b[?2026l"));
+            assert!(!modal_frame.contains("\x1b[2J"));
+            assert!(modal_frame.contains("Confirm Opening Non-Text File"));
+
+            // Row y=10 (file index 8, buffer line index 8) lies inside ConfirmOpenModal y0=8..y1=20,
+            // so its occluded middle marker must never be painted behind the modal, while row 0 (y=2) IS painted.
+            assert!(modal_frame.contains("00_OCCLUDED_CENTRE_MARKER_"));
+            assert!(!modal_frame.contains("07_OCCLUDED_CENTRE_MARKER_"));
+            assert!(modal_frame.contains("R07"));
+        }
+
+        // 3. ClippedRowWriter handles wide characters straddling both modal edges cleanly
+        let mut clip_out = Vec::new();
+        let style = LineStyle {
+            fg: Some(Color::White),
+            bg: None,
+            bold: false,
+            underline: false,
+        };
+        let mut writer = ClippedRowWriter::new(&mut clip_out, 5, 10, Some((6, 10)));
+        // "🦀" at x=5..7 straddles mx0=6, "🦀" at x=9..11 straddles mx1=10
+        writer.write_str("🦀ab🦀Z", style).unwrap();
+        writer.finish().unwrap();
+        let clip_str = String::from_utf8_lossy(&clip_out).into_owned();
+        assert!(!clip_str.contains('🦀'));
+        assert!(!clip_str.contains('a'));
+        assert!(!clip_str.contains('b'));
+        assert!(clip_str.contains('Z'));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

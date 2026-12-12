@@ -17,7 +17,7 @@ Euler combines two ideas:
 
 At runtime, the program is a loop around three pieces:
 - **State (`App` in [src/app.rs](src/app.rs)):** Owns open `DirectoryBuffer` columns, cursor/focus indices, the current `Mode`, clipboards, pending diff plan, and global undo/redo stacks.
-- **View (`Terminal` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Draws the header, visible columns, status bar, command/status line, and any active modal directly using `crossterm` ANSI sequences buffered through a 64 KiB `BufWriter`.
+- **View (`Terminal` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Draws the header, visible columns (skipping modal-occluded cells), status bar, command/status line, and any active modal directly into a reusable ANSI frame buffer written atomically with `BeginSynchronizedUpdate` / `EndSynchronizedUpdate`.
 - **Filesystem Engine (`src/engine/`):** Computes diffs (`diff.rs`), handles archives (`archive.rs`), executes ordered disk actions (`executor.rs`), and records reversible `UndoAction` steps (`undo.rs`).
 
 ```
@@ -112,7 +112,7 @@ A column displays `[+]` and counts as dirty whenever its live non-empty real lin
 
 Inside `App::run` ([src/app.rs](src/app.rs)):
 - Rendering is **event-driven** (`needs_render` boolean) rather than burning CPU in a fixed FPS loop.
-- `event::poll` waits up to `60s` when idle, or `150ms` while a status message is active (status messages auto-expire after `4s` in `current_status()`).
+- `event::poll` waits up to `60s` when idle, or wakes at the 4-second `status_msg` expiry (`next_poll_duration` + `expire_status_if_needed` trigger one redraw only when the banner actually clears).
 - Each loop iteration drains `opener_rx` and `find_session` (`FindSession::drain_messages`) so background opener failures appear immediately and recursive Finder batches stream live (`50ms` poll timeout while scanning).
 
 ### The 18 Modes ([src/input/mode.rs](src/input/mode.rs))
@@ -147,7 +147,7 @@ All horizontal motion, operator range, and visual range helpers live cleanly in 
 
 ## 6. Rendering Pipeline ([src/ui/terminal.rs](src/ui/terminal.rs))
 
-`Terminal::render` writes ANSI cursor positioning and styling commands into a 64 KiB `BufWriter<Stdout>` and flushes once at the end of each frame:
+`Terminal::render` writes batched ANSI positioning and styling commands into an atomic per-frame `Vec<u8>` buffer wrapped in `BeginSynchronizedUpdate` / `EndSynchronizedUpdate` (`Hide` at frame start, skipping column cells occluded by any active modal) and flushes once at the end of each frame:
 - **Screen layout:**
   - Row `0`: Global header (`draw_global_header`) showing active path, total modified column count (visible + stashed), and active pane index, padded cleanly to terminal width.
   - Rows `1 .. height - 3`: Up to 4 visible columns (`draw_columns`), each with a 1-row folder title (`📂 name [+]`) and scrollable file list (`line_num + icon + text`), separated by `│`, with the rightmost column expanding to consume any remainder terminal cells cleanly.
