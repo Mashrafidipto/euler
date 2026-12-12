@@ -1,7 +1,7 @@
 # Keybindings and Modes
 
-Euler implements 17 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
-`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmOpenModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, and `InfoModal`.
+Euler implements 18 interactive modes defined in `Mode` ([src/input/mode.rs](../src/input/mode.rs)):
+`Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmOpenModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, `InfoModal`, and `BookmarkModal`.
 
 > **Disabled Keys:**
 > - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
@@ -53,6 +53,8 @@ Euler implements 17 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `zk` | Enter Flash mode (`flash.nvim`-style incremental screen-wide search with jump labels) |
 | `gf` / `gd` / `gs` | Open recursive fuzzy Finder rooted in active directory filtered to `[Files]` / `[Folders]` / `[All]` |
 | `g.` | Toggle hidden dotfiles (`config.show_hidden`) and reload clean columns |
+| `m` | Toggle bookmark for selected folder (or `.`), or file in `~/.config/euler/bookmarks.yaml` |
+| `gb` | Open the separated Folders / Files Bookmark Menu (`BookmarkModal`) |
 | `gi` | Open file/folder/symlink properties modal (path, type, size, permissions, owner, timestamps, pending status) |
 | `gx` | Open selected item (resolving symlinks) with `config.opener` (`xdg-open`) |
 | `go` | Prompt `Open with: ` and open selected item (resolving symlinks) in that program |
@@ -110,6 +112,7 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 | :--- | :--- |
 | `:e [dir]` / `:edit [dir]` | Open `[dir]` (or folder under cursor) in a split workspace group (`[2, 2]` -> `[2, 1, 1]` -> `[1, 1, 1, 1]`, picking any open group to replace via `ConfirmCloseGroupModal` on a 5th split) |
 | `:trash` / `:tr` | Open the XDG Trash `files` directory (`$XDG_DATA_HOME/Trash/files` or `~/.local/share/Trash/files`) in a split workspace group (creating it if empty; behaves like any regular directory) |
+| `:bm` / `:bookmarks` | Open the separated Folders / Files Bookmark Menu (`BookmarkModal`) |
 | `:close[!] [n]` / `:clo[!] [n]` / `:bd[!] [n]` | Close the active (or `1..=4` numbered) `:e` split group without quitting Euler; warns if dirty unless `!` is appended, and refuses on the last remaining group |
 | `:d` / `:diff` | Preview all pending filesystem changes across dirty columns without writing to disk |
 | `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` if deletions exist and `confirm_diff: true` |
@@ -142,3 +145,8 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.
 - **Help Modal (`HelpModal`):** Scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G` (top / bottom); press `Esc`, `q`, or `<Enter>` to close the modal.
 - **Properties Modal (`InfoModal`, `gi`):** Inspect filesystem metadata (and pending buffer status) for the selected file, folder, `.`, or symlink; scroll with `j` / `k`, `Ctrl-d` / `Ctrl-u`, or `g` / `G`, and press `Esc`, `q`, or `<Enter>` to close.
+- **Bookmark Menu (`BookmarkModal`, `gb` / `:bm`):** Browse separated `[Folders]` and `[Files]` bookmarks saved in `~/.config/euler/bookmarks.yaml`:
+  - `Tab` / `Shift-Tab` / `1` / `2` / `H` / `L` switch between `[1] Folders` and `[2] Files`.
+  - `j` / `k` (`Ctrl-n` / `Ctrl-p`), `Ctrl-d` / `Ctrl-u`, `gg` / `G` navigate entries.
+  - `<Enter>` opens a bookmarked folder in a split pane (`:e` / `ConfirmCloseGroupModal` rules) or opens a bookmarked file's parent directory in a split pane focusing the file; `l` opens folders in a split pane or opens files in `$EDITOR` (with binary/PDF confirmation); `gx` opens the selected folder or file via `config.opener` (`xdg-open`).
+  - `dd` (or `D` / `Delete` / `Backspace`) removes the highlighted bookmark; `Esc` / `q` closes the panel.

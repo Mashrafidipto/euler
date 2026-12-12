@@ -58,8 +58,24 @@ When opening a file (or `.`) with `l`:
 | Trigger | Effect |
 | :--- | :--- |
 | `g.` (Normal mode) | Toggles `show_hidden` and reloads all clean columns |
+| `m` (Normal mode) | Toggles the selected folder (or `.`) or file in `~/.config/euler/bookmarks.yaml` |
 | `:set cursorline` / `:set cul` | Enables active cursor line highlighting |
 | `:set nocursorline` / `:set nocul` | Disables active cursor line highlighting |
+
+---
+
+## Bookmarks (`bookmarks.yaml`)
+
+Folder and file bookmarks are stored separately in `~/.config/euler/bookmarks.yaml` (or `$XDG_CONFIG_HOME/euler/bookmarks.yaml`) using two lists:
+
+```yaml
+folders:
+  - /home/user/Projects/euler
+files:
+  - /home/user/notes/todo.md
+```
+
+Use `m` in Normal mode to toggle a bookmark, and `gb` or `:bm` to open the separated Bookmark Menu (`Tab`/`1`/`2` to switch `[Folders]` / `[Files]`, `Enter` for pane/parent-dir navigation, `gx` for `opener`, `l` for `$EDITOR`, and `dd` to delete).
 
 ---
 

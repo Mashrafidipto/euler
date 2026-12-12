@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Deserialize an optional YAML field, substituting `T::default()` when the value is `null`.
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
     D: Deserializer<'de>,
@@ -185,17 +185,35 @@ impl Config {
     }
 }
 
+/// Expand a leading `~` or `~/` path segment against `home_dir`.
+pub(crate) fn expand_tilde(token: &str, home_dir: Option<&Path>) -> String {
+    let Some(home) = home_dir else {
+        return token.to_string();
+    };
+    if token == "~" {
+        home.to_string_lossy().into_owned()
+    } else if let Some(rest) = token.strip_prefix("~/") {
+        home.join(rest).to_string_lossy().into_owned()
+    } else {
+        token.to_string()
+    }
+}
+
+/// Return the user's home directory from `$HOME` when set and non-empty.
+pub(crate) fn resolve_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Helper to get the user's config directory.
-fn dirs_config_path() -> Option<PathBuf> {
+pub(crate) fn dirs_config_path() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {
         return Some(PathBuf::from(xdg));
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|home| PathBuf::from(home).join(".config"))
+    resolve_home_dir().map(|home| home.join(".config"))
 }
 
 #[cfg(test)]

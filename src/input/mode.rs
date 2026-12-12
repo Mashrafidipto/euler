@@ -1,5 +1,6 @@
 //! Application operating modes.
 
+pub use crate::bookmarks::BookmarkTab;
 use crate::engine::FindFilter;
 
 /// A single jump target highlighted across visible columns during Flash (`zk`) mode.
@@ -100,6 +101,7 @@ pub enum Mode {
     ConfirmCloseGroupModal {
         groups: Vec<(String, usize)>,
         target_dir: std::path::PathBuf,
+        focus_entry: Option<String>,
         selected: usize,
         active_idx: usize,
     },
@@ -136,6 +138,14 @@ pub enum Mode {
         props: FileProperties,
         scroll: usize,
     },
+
+    /// Bookmark Panel Modal (`gb`, `:bm`): manage and open separated folder and file bookmarks.
+    BookmarkModal {
+        tab: BookmarkTab,
+        selected: usize,
+        scroll: usize,
+        pending_prefix: Option<char>,
+    },
 }
 
 impl Mode {
@@ -162,6 +172,7 @@ impl Mode {
             Mode::FindModal { .. } => "FIND",
             Mode::HelpModal { .. } => "HELP",
             Mode::InfoModal { .. } => "INFO",
+            Mode::BookmarkModal { .. } => "BOOKMARKS",
         }
     }
 }

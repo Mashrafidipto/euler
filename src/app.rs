@@ -1,8 +1,11 @@
 //! Application controller: owns multi-column directory state and handles user input.
 
+#[cfg(not(test))]
+use crate::bookmarks::default_bookmarks_path;
+use crate::bookmarks::Bookmarks;
 use crate::buffer::dir_buffer::normalize_lexical_path;
 use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, FilteredRow};
-use crate::config::Config;
+use crate::config::{expand_tilde, resolve_home_dir, Config};
 use crate::engine::executor::{format_system_time_utc, resolve_trash_files_dir};
 use crate::engine::{
     archive::{is_executable_file, strip_archive_extension},
@@ -11,8 +14,8 @@ use crate::engine::{
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
-    visual_char_range_for_row, word_change_end, CharFind, CharFindKind, FileProperties,
-    FlashMatch, LineMotion, Mode, PropertyRow, PropertyTone,
+    visual_char_range_for_row, word_change_end, BookmarkTab, CharFind, CharFindKind,
+    FileProperties, FlashMatch, LineMotion, Mode, PropertyRow, PropertyTone,
 };
 use crate::ui::{RenderGroup, Terminal};
 use anyhow::Result;
@@ -100,6 +103,8 @@ pub struct App {
     pub view_offset: usize,
 
     pub config: Config,
+    pub bookmarks: Bookmarks,
+    pub(crate) bookmarks_path: Option<PathBuf>,
     pub mode: Mode,
     pub pending_plan: Option<FsPlan>,
     pub find_session: Option<FindSession>,
@@ -143,6 +148,22 @@ impl App {
         let mut iter = buffers.into_iter();
         let root_buffer = iter.next().expect("non-empty directory list");
         let (opener_tx, opener_rx) = mpsc::channel();
+        #[cfg(not(test))]
+        let (bookmarks_path, (bookmarks, bookmark_warning)) = {
+            let path = default_bookmarks_path();
+            let loaded = match path.as_deref() {
+                Some(p) => match Bookmarks::load_from_path(p) {
+                    Ok(b) => (b, None),
+                    Err(e) => (Bookmarks::default(), Some(e)),
+                },
+                None => (Bookmarks::default(), None),
+            };
+            (path, loaded)
+        };
+        #[cfg(test)]
+        let (bookmarks_path, bookmarks, bookmark_warning): (Option<PathBuf>, Bookmarks, Option<String>) =
+            (None, Bookmarks::default(), None);
+
         let mut app = Self {
             columns: vec![root_buffer],
             group_slots: vec![None],
@@ -151,6 +172,8 @@ impl App {
             active_col: 0,
             view_offset: 0,
             config,
+            bookmarks,
+            bookmarks_path,
             mode: Mode::Normal,
             pending_plan: None,
             find_session: None,
@@ -162,7 +185,7 @@ impl App {
             search_query: None,
             last_repeat_target: None,
             active_filter: None,
-            status_msg: None,
+            status_msg: bookmark_warning.map(|msg| (msg, Instant::now())),
             opener_tx,
             opener_rx,
             should_quit: false,
@@ -549,6 +572,7 @@ impl App {
                     &self.mode,
                     self.pending_plan.as_ref(),
                     self.find_session.as_ref(),
+                    &self.bookmarks,
                     active_filter_ref,
                     status_msg.as_deref(),
                     total_dirty,
@@ -662,13 +686,15 @@ impl App {
             Mode::ConfirmCloseGroupModal {
                 groups,
                 target_dir,
+                focus_entry,
                 selected,
                 active_idx,
             } => {
                 let grps = groups.clone();
                 let target = target_dir.clone();
+                let focus = focus_entry.clone();
                 let (sel, act) = (*selected, *active_idx);
-                self.handle_confirm_close_group_modal(key, grps, &target, sel, act)?;
+                self.handle_confirm_close_group_modal(key, grps, &target, focus, sel, act)?;
             }
             Mode::ConfirmOpenModal {
                 path,
@@ -717,6 +743,15 @@ impl App {
             Mode::InfoModal { props, scroll } => {
                 let (p, s) = (props.clone(), *scroll);
                 self.handle_info_modal(key, p, s, terminal)?;
+            }
+            Mode::BookmarkModal {
+                tab,
+                selected,
+                scroll,
+                pending_prefix,
+            } => {
+                let (t, sel, sc, pend) = (*tab, *selected, *scroll, *pending_prefix);
+                self.handle_bookmark_modal(key, t, sel, sc, pend, terminal)?;
             }
         }
 
@@ -1062,6 +1097,10 @@ impl App {
             // Global Undo across all columns & filesystem transactions: 'u'
             KeyCode::Char('u') => {
                 self.undo()?;
+            }
+            // Toggle bookmark for current file/folder ('.' bookmarks active folder): 'm'
+            KeyCode::Char('m') => {
+                self.toggle_bookmark_under_cursor();
             }
             KeyCode::Char('r') => {
                 if let Some(next) = Self::read_next_key_press()
@@ -2273,6 +2312,19 @@ impl App {
             return Ok(());
         }
 
+        if matches!(trimmed, "bm" | "bookmarks" | "bookmark") {
+            self.open_bookmark_modal();
+            return Ok(());
+        }
+        if trimmed.starts_with("bm ")
+            || trimmed.starts_with("bookmarks ")
+            || trimmed.starts_with("bookmark ")
+        {
+            self.set_status("Error: usage :bm");
+            self.mode = Mode::Normal;
+            return Ok(());
+        }
+
         if let Some(res) = Self::parse_close_group_cmd(trimmed) {
             match res {
                 Ok((target_num, force)) => {
@@ -3018,6 +3070,7 @@ impl App {
         key: KeyEvent,
         groups: Vec<(String, usize)>,
         target_dir: &Path,
+        focus_entry: Option<String>,
         selected: usize,
         active_idx: usize,
     ) -> Result<()> {
@@ -3040,6 +3093,7 @@ impl App {
             self.mode = Mode::ConfirmCloseGroupModal {
                 groups,
                 target_dir: target_dir.to_path_buf(),
+                focus_entry,
                 selected: (selected + 1) % len,
                 active_idx,
             };
@@ -3050,6 +3104,7 @@ impl App {
             self.mode = Mode::ConfirmCloseGroupModal {
                 groups,
                 target_dir: target_dir.to_path_buf(),
+                focus_entry,
                 selected: prev,
                 active_idx,
             };
@@ -3064,11 +3119,15 @@ impl App {
             KeyCode::Char(c @ '1'..='4') => {
                 let idx = (c as usize) - ('1' as usize);
                 if idx < len {
-                    self.close_group_and_open(idx, target_dir)?;
+                    self.close_group_and_open(idx, target_dir, focus_entry.as_deref())?;
                 }
             }
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.close_group_and_open(selected.min(len - 1), target_dir)?;
+                self.close_group_and_open(
+                    selected.min(len - 1),
+                    target_dir,
+                    focus_entry.as_deref(),
+                )?;
             }
             KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
                 self.mode = Mode::Normal;
@@ -3229,10 +3288,31 @@ impl App {
         }
     }
 
+    /// Move the buffer cursor to `entry_name` when present in `buf`.
+    fn focus_entry_in_buffer(buf: &mut DirectoryBuffer, entry_name: &str) -> bool {
+        if let Some(pos) = buf.lines.iter().position(|l| l.clean_name() == entry_name) {
+            buf.cursor_row = pos;
+            buf.clamp_cursor_normal();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Open `target_dir` in a new split workspace group, or prompt to replace one of 4 open groups.
     fn open_dir_in_split_or_prompt(&mut self, target_dir: PathBuf) -> Result<()> {
+        self.open_dir_in_split_or_prompt_and_focus(target_dir, None)
+    }
+
+    /// Open `target_dir` in a split workspace group (optionally focusing `focus_entry`),
+    /// or prompt to replace one of 4 open groups.
+    fn open_dir_in_split_or_prompt_and_focus(
+        &mut self,
+        target_dir: PathBuf,
+        focus_entry: Option<String>,
+    ) -> Result<()> {
         if self.group_slots.len() < MAX_COLUMNS {
-            self.open_folder_in_new_group(&target_dir)?;
+            self.open_folder_in_new_group_and_focus(&target_dir, focus_entry.as_deref())?;
             self.mode = Mode::Normal;
         } else {
             let groups: Vec<(String, usize)> = (0..self.group_slots.len())
@@ -3249,6 +3329,7 @@ impl App {
             self.mode = Mode::ConfirmCloseGroupModal {
                 groups,
                 target_dir,
+                focus_entry,
                 selected: 0,
                 active_idx: self.active_group,
             };
@@ -3312,16 +3393,37 @@ impl App {
     }
 
     /// Append `dir` as a new `:e` workspace group and focus it cleanly.
+    #[allow(dead_code)]
     fn open_folder_in_new_group(&mut self, dir: &Path) -> Result<()> {
-        let new_buf = self.load_or_unstash_buffer(dir)?;
+        self.open_folder_in_new_group_and_focus(dir, None)
+    }
+
+    /// Append `dir` as a new workspace group, optionally placing the cursor on `focus_entry`.
+    fn open_folder_in_new_group_and_focus(
+        &mut self,
+        dir: &Path,
+        focus_entry: Option<&str>,
+    ) -> Result<()> {
+        let mut new_buf = self.load_or_unstash_buffer(dir)?;
+        let missing_focus = focus_entry.filter(|name| !Self::focus_entry_in_buffer(&mut new_buf, name));
         self.stash_active_group();
         self.push_focused_group(new_buf);
-        self.set_status(format!(
-            "Opened '{}' in group {}/{}",
-            dir.display(),
-            self.active_group + 1,
-            self.group_slots.len()
-        ));
+        if let Some(missing) = missing_focus {
+            self.set_status(format!(
+                "Opened '{}' in group {}/{} ('{}' not present on disk)",
+                dir.display(),
+                self.active_group + 1,
+                self.group_slots.len(),
+                missing
+            ));
+        } else {
+            self.set_status(format!(
+                "Opened '{}' in group {}/{}",
+                dir.display(),
+                self.active_group + 1,
+                self.group_slots.len()
+            ));
+        }
         Ok(())
     }
 
@@ -3397,7 +3499,12 @@ impl App {
     }
 
     /// Close group `remove_idx` (dropping its dirty panes unless shared) and open `dir`.
-    fn close_group_and_open(&mut self, remove_idx: usize, dir: &Path) -> Result<()> {
+    fn close_group_and_open(
+        &mut self,
+        remove_idx: usize,
+        dir: &Path,
+        focus_entry: Option<&str>,
+    ) -> Result<()> {
         // Validate/load the target directory before mutating open groups so a load failure
         // (e.g., folder deleted or unreadable after confirmation opened) preserves all groups intact.
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -3413,18 +3520,28 @@ impl App {
 
         self.remove_group_slot(remove_idx);
 
-        let new_buf = match preloaded {
+        let mut new_buf = match preloaded {
             Some(b) => b,
             None => self.load_or_unstash_buffer(dir)?,
         };
+        let missing_focus = focus_entry.filter(|name| !Self::focus_entry_in_buffer(&mut new_buf, name));
 
         self.push_focused_group(new_buf);
         self.mode = Mode::Normal;
-        self.set_status(format!(
-            "Closed group {} and opened '{}'",
-            remove_idx + 1,
-            dir.display()
-        ));
+        if let Some(missing) = missing_focus {
+            self.set_status(format!(
+                "Closed group {} and opened '{}' ('{}' not present on disk)",
+                remove_idx + 1,
+                dir.display(),
+                missing
+            ));
+        } else {
+            self.set_status(format!(
+                "Closed group {} and opened '{}'",
+                remove_idx + 1,
+                dir.display()
+            ));
+        }
         Ok(())
     }
 
@@ -3564,7 +3681,7 @@ impl App {
         Ok(())
     }
 
-    /// Dispatch a second key after `g` in Normal mode (`gg`, `g.`, `gi`, `gx`, `go`, `gt`, `gf`, `gd`, `gs`).
+    /// Dispatch a second key after `g` in Normal mode (`gg`, `g.`, `gb`, `gi`, `gx`, `go`, `gt`, `gf`, `gd`, `gs`).
     fn handle_g_chord(&mut self, code: KeyCode, terminal: &mut Terminal) -> Result<()> {
         match code {
             KeyCode::Char('g') => {
@@ -3579,6 +3696,9 @@ impl App {
                     "hidden"
                 };
                 self.set_status(format!("Dotfiles are now {}", state));
+            }
+            KeyCode::Char('b') => {
+                self.open_bookmark_modal();
             }
             KeyCode::Char('i') => {
                 self.open_info_modal();
@@ -3609,6 +3729,394 @@ impl App {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Configure a custom bookmarks file path (used by tests to isolate from `~/.config`).
+    #[cfg(test)]
+    pub(crate) fn set_bookmarks_path_for_test(&mut self, path: PathBuf) -> Result<(), String> {
+        self.bookmarks = Bookmarks::load_from_path(&path)?;
+        self.bookmarks_path = Some(path);
+        Ok(())
+    }
+
+    /// Persist `self.bookmarks` to `self.bookmarks_path` when configured, setting status on error.
+    fn save_bookmarks(&mut self) -> bool {
+        let Some(path) = self.bookmarks_path.as_ref() else {
+            return true;
+        };
+        if let Err(err) = self.bookmarks.save_to_path(path) {
+            self.set_status(err);
+            return false;
+        }
+        true
+    }
+
+    /// Toggle bookmark for the item under the active cursor (or active directory on `.`).
+    fn toggle_bookmark_under_cursor(&mut self) {
+        let Some(target) = self.resolve_selected_target_for("bookmark") else {
+            return;
+        };
+        let is_dir = std::fs::metadata(&target).map_or_else(|_| target.is_dir(), |m| m.is_dir());
+        let (kind, added) = if is_dir {
+            ("folder", self.bookmarks.toggle_folder(&target))
+        } else {
+            ("file", self.bookmarks.toggle_file(&target))
+        };
+        if !self.save_bookmarks() {
+            return;
+        }
+        let action = if added {
+            format!("Bookmarked {}", kind)
+        } else {
+            format!("Removed {} bookmark", kind)
+        };
+        self.set_status(format!("{}: {}", action, target.display()));
+    }
+
+    /// Open the Bookmark Menu (`gb` / `:bm`), keeping Folders and Files separated.
+    fn open_bookmark_modal(&mut self) {
+        let tab = if self.bookmarks.folders.is_empty() && !self.bookmarks.files.is_empty() {
+            BookmarkTab::Files
+        } else {
+            BookmarkTab::Folders
+        };
+        self.mode = Mode::BookmarkModal {
+            tab,
+            selected: 0,
+            scroll: 0,
+            pending_prefix: None,
+        };
+    }
+
+    /// Clamp `selected` and adjust `scroll` so `selected` remains visible in `list_h` rows.
+    fn sync_bookmark_viewport(
+        selected: usize,
+        scroll: usize,
+        len: usize,
+        list_h: usize,
+    ) -> (usize, usize) {
+        if len == 0 {
+            return (0, 0);
+        }
+        let sel = selected.min(len - 1);
+        let max_scroll = len.saturating_sub(list_h);
+        let mut sc = scroll.min(max_scroll);
+        if sel < sc {
+            sc = sel;
+        } else if sel >= sc + list_h {
+            sc = sel + 1 - list_h;
+        }
+        (sel, sc)
+    }
+
+    /// Resolve an existing filesystem path from a stored bookmark (resolving symlinks cleanly).
+    fn resolve_bookmark_disk_target(&mut self, raw: &Path) -> Option<PathBuf> {
+        match std::fs::symlink_metadata(raw) {
+            Ok(sym) if sym.file_type().is_symlink() => match std::fs::canonicalize(raw) {
+                Ok(resolved) => Some(resolved),
+                Err(e) => {
+                    self.set_status(format!("Error: cannot open link '{}': {}", raw.display(), e));
+                    None
+                }
+            },
+            Ok(_) => Some(raw.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.set_status(format!(
+                    "Error: cannot open '{}' (does not exist on disk — press dd to remove)",
+                    raw.display()
+                ));
+                None
+            }
+            Err(e) => {
+                self.set_status(format!("Error: cannot open '{}': {}", raw.display(), e));
+                None
+            }
+        }
+    }
+
+    /// Open a folder bookmark in a split pane according to `:e` / group-limit rules.
+    fn open_folder_bookmark_in_pane(&mut self, selected: usize) -> Result<()> {
+        let Some(raw) = self.bookmarks.folders.get(selected).cloned() else {
+            return Ok(());
+        };
+        let Some(resolved) = self.resolve_bookmark_disk_target(&raw) else {
+            return Ok(());
+        };
+        if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            self.set_status(format!("Error: bookmark '{}' is not a directory", raw.display()));
+            return Ok(());
+        }
+        let canon = resolved.canonicalize().unwrap_or(resolved);
+        self.open_dir_in_split_or_prompt_and_focus(canon, None)
+    }
+
+    /// Open a file bookmark's parent directory in a split pane and focus that file.
+    fn open_file_bookmark_parent_in_pane(&mut self, selected: usize) -> Result<()> {
+        let Some(raw) = self.bookmarks.files.get(selected).cloned() else {
+            return Ok(());
+        };
+        let Some(parent) = raw
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+        else {
+            self.set_status(format!(
+                "Error: bookmark '{}' has no parent directory",
+                raw.display()
+            ));
+            return Ok(());
+        };
+        match std::fs::metadata(&parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                self.set_status(format!(
+                    "Error: parent path '{}' is not a directory",
+                    parent.display()
+                ));
+                return Ok(());
+            }
+            Err(e) => {
+                self.set_status(format!(
+                    "Error: cannot open parent folder '{}': {}",
+                    parent.display(),
+                    e
+                ));
+                return Ok(());
+            }
+        }
+        let file_name = raw.file_name().map(|n| n.to_string_lossy().into_owned());
+        if file_name.as_deref().is_some_and(|n| n.starts_with('.')) && !self.config.show_hidden {
+            self.config.show_hidden = true;
+            self.reload_clean_columns();
+        }
+        let parent_canon = parent.canonicalize().unwrap_or(parent);
+        self.open_dir_in_split_or_prompt_and_focus(parent_canon, file_name)
+    }
+
+    /// Open a file bookmark directly in `$EDITOR` (with binary/PDF confirmation check).
+    fn open_file_bookmark_in_editor(
+        &mut self,
+        selected: usize,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        let Some(raw) = self.bookmarks.files.get(selected).cloned() else {
+            return Ok(());
+        };
+        let Some(resolved) = self.resolve_bookmark_disk_target(&raw) else {
+            return Ok(());
+        };
+        if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+            let canon = resolved.canonicalize().unwrap_or(resolved);
+            return self.open_dir_in_split_or_prompt_and_focus(canon, None);
+        }
+        self.mode = Mode::Normal;
+        self.open_in_editor(&resolved, terminal)
+    }
+
+    /// Open the selected folder or file bookmark with `config.opener` (`gx` inside Bookmark Menu).
+    fn open_bookmark_with_opener(&mut self, tab: BookmarkTab, selected: usize) {
+        let Some(raw) = self.bookmarks.list(tab).get(selected).cloned() else {
+            return;
+        };
+        let Some(resolved) = self.resolve_bookmark_disk_target(&raw) else {
+            return;
+        };
+        self.mode = Mode::Normal;
+        self.open_path_with_system_opener(&resolved);
+    }
+
+    /// Remove the currently highlighted bookmark inside `tab`, save, and clamp selection/scroll.
+    fn remove_selected_bookmark(
+        &mut self,
+        tab: BookmarkTab,
+        selected: usize,
+        scroll: usize,
+        list_h: usize,
+    ) {
+        if let Some(removed) = self.bookmarks.remove_at(tab, selected)
+            && self.save_bookmarks()
+        {
+            self.set_status(format!(
+                "Removed {} bookmark: {}",
+                tab.item_kind(),
+                removed.display()
+            ));
+        }
+        let len = self.bookmarks.list(tab).len();
+        let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
+        self.mode = Mode::BookmarkModal {
+            tab,
+            selected: sel,
+            scroll: sc,
+            pending_prefix: None,
+        };
+    }
+
+    /// Bookmark Menu (`gb` / `:bm`) event dispatching.
+    fn handle_bookmark_modal(
+        &mut self,
+        key: KeyEvent,
+        mut tab: BookmarkTab,
+        mut selected: usize,
+        mut scroll: usize,
+        pending_prefix: Option<char>,
+        terminal: &mut Terminal,
+    ) -> Result<()> {
+        let list_h = terminal.bookmark_modal_list_height();
+        let len = self.bookmarks.list(tab).len();
+        let has_ctrl_alt = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if let Some(prefix) = pending_prefix {
+            if !has_ctrl_alt {
+                match (prefix, key.code) {
+                    ('g', KeyCode::Char('g')) => {
+                        let (sel, sc) = Self::sync_bookmark_viewport(0, 0, len, list_h);
+                        self.mode = Mode::BookmarkModal {
+                            tab,
+                            selected: sel,
+                            scroll: sc,
+                            pending_prefix: None,
+                        };
+                        return Ok(());
+                    }
+                    ('g', KeyCode::Char('x')) => {
+                        self.open_bookmark_with_opener(tab, selected);
+                        return Ok(());
+                    }
+                    ('d', KeyCode::Char('d')) => {
+                        self.remove_selected_bookmark(tab, selected, scroll, list_h);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
+            self.mode = Mode::BookmarkModal {
+                tab,
+                selected: sel,
+                scroll: sc,
+                pending_prefix: None,
+            };
+            return Ok(());
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('n') => {
+                    selected = selected.saturating_add(1);
+                }
+                KeyCode::Char('p') => {
+                    selected = selected.saturating_sub(1);
+                }
+                KeyCode::Char('d') => {
+                    selected = selected.saturating_add(10);
+                }
+                KeyCode::Char('u') => {
+                    selected = selected.saturating_sub(10);
+                }
+                _ => return Ok(()),
+            }
+            let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
+            self.mode = Mode::BookmarkModal {
+                tab,
+                selected: sel,
+                scroll: sc,
+                pending_prefix: None,
+            };
+            return Ok(());
+        }
+
+        if has_ctrl_alt {
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::Normal;
+                return Ok(());
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                tab = tab.toggle();
+                selected = 0;
+                scroll = 0;
+            }
+            KeyCode::Char('1') | KeyCode::Left | KeyCode::Char('H') => {
+                if tab != BookmarkTab::Folders {
+                    tab = BookmarkTab::Folders;
+                    selected = 0;
+                    scroll = 0;
+                }
+            }
+            KeyCode::Char('2') | KeyCode::Right | KeyCode::Char('L') => {
+                if tab != BookmarkTab::Files {
+                    tab = BookmarkTab::Files;
+                    selected = 0;
+                    scroll = 0;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                selected = selected.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                selected = selected.saturating_sub(1);
+            }
+            KeyCode::Char('G') => {
+                selected = len.saturating_sub(1);
+            }
+            KeyCode::Char('g') => {
+                let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
+                self.mode = Mode::BookmarkModal {
+                    tab,
+                    selected: sel,
+                    scroll: sc,
+                    pending_prefix: Some('g'),
+                };
+                return Ok(());
+            }
+            KeyCode::Char('d') => {
+                let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
+                self.mode = Mode::BookmarkModal {
+                    tab,
+                    selected: sel,
+                    scroll: sc,
+                    pending_prefix: if len > 0 { Some('d') } else { None },
+                };
+                return Ok(());
+            }
+            KeyCode::Char('D') | KeyCode::Delete | KeyCode::Backspace => {
+                self.remove_selected_bookmark(tab, selected, scroll, list_h);
+                return Ok(());
+            }
+            KeyCode::Enter => {
+                match tab {
+                    BookmarkTab::Folders => self.open_folder_bookmark_in_pane(selected)?,
+                    BookmarkTab::Files => self.open_file_bookmark_parent_in_pane(selected)?,
+                }
+                return Ok(());
+            }
+            KeyCode::Char('l') => {
+                match tab {
+                    BookmarkTab::Folders => self.open_folder_bookmark_in_pane(selected)?,
+                    BookmarkTab::Files => self.open_file_bookmark_in_editor(selected, terminal)?,
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let new_len = self.bookmarks.list(tab).len();
+        let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, new_len, list_h);
+        self.mode = Mode::BookmarkModal {
+            tab,
+            selected: sel,
+            scroll: sc,
+            pending_prefix: None,
+        };
         Ok(())
     }
 
@@ -4907,6 +5415,12 @@ impl App {
     /// Symbolic links are resolved to their original target; broken or missing
     /// targets record an error status and return `None`.
     fn resolve_selected_target(&mut self) -> Option<PathBuf> {
+        self.resolve_selected_target_for("open")
+    }
+
+    /// Resolve the currently selected entry to its real filesystem path using `action`
+    /// (`"open"` or `"bookmark"`) in error messages.
+    fn resolve_selected_target_for(&mut self, action: &str) -> Option<PathBuf> {
         let (raw_path, clean_name, is_dot) = self.columns.get(self.active_col).and_then(|c| {
             c.current_line().map(|l| {
                 (
@@ -4932,12 +5446,15 @@ impl App {
                     Err(e) => {
                         let detail = match std::fs::read_link(&raw_path) {
                             Ok(target) => format!(
-                                "Error: cannot open link '{}' -> '{}': {}",
+                                "Error: cannot {} link '{}' -> '{}': {}",
+                                action,
                                 clean_name,
                                 target.display(),
                                 e
                             ),
-                            Err(_) => format!("Error: cannot open link '{}': {}", clean_name, e),
+                            Err(_) => {
+                                format!("Error: cannot {} link '{}': {}", action, clean_name, e)
+                            }
                         };
                         self.set_status(detail);
                         None
@@ -4947,13 +5464,13 @@ impl App {
             Ok(_) => Some(raw_path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.set_status(format!(
-                    "Error: cannot open '{}' (does not exist on disk)",
-                    clean_name
+                    "Error: cannot {} '{}' (does not exist on disk)",
+                    action, clean_name
                 ));
                 None
             }
             Err(e) => {
-                self.set_status(format!("Error: cannot open '{}': {}", clean_name, e));
+                self.set_status(format!("Error: cannot {} '{}': {}", action, clean_name, e));
                 None
             }
         }
@@ -5624,27 +6141,6 @@ fn split_command_words(cmd: &str) -> Vec<String> {
     words
 }
 
-/// Expand a leading `~` or `~/` path segment against `home_dir`.
-fn expand_tilde(token: &str, home_dir: Option<&Path>) -> String {
-    let Some(home) = home_dir else {
-        return token.to_string();
-    };
-    if token == "~" {
-        home.to_string_lossy().into_owned()
-    } else if let Some(rest) = token.strip_prefix("~/") {
-        home.join(rest).to_string_lossy().into_owned()
-    } else {
-        token.to_string()
-    }
-}
-
-/// Return the user's home directory from `$HOME` when set and non-empty.
-fn resolve_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Resolve an editor/program binary by expanding `~/`, checking `$PATH` and standard user bin
 /// folders, and mapping `"neovim"` to `"nvim"` when no `neovim` binary exists.
 fn resolve_command_bin(
@@ -5790,6 +6286,8 @@ mod tests {
             active_col: 0,
             view_offset: 0,
             config,
+            bookmarks: Bookmarks::default(),
+            bookmarks_path: None,
             mode: Mode::Normal,
             pending_plan: None,
             find_session: None,
@@ -9544,6 +10042,258 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(opener_log.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bookmarks_toggle_menu_split_pane_parent_dir_and_gx() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_bookmarks_app_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let root = temp_dir.join("root");
+        let dir_alpha = temp_dir.join("alpha");
+        let dir_beta = temp_dir.join("beta");
+        let dir_gamma = temp_dir.join("gamma");
+        let dir_delta = temp_dir.join("delta");
+        let parent_docs = temp_dir.join("docs/sub");
+        let note_file = parent_docs.join("readme.md");
+        let dot_file = parent_docs.join(".secret.txt");
+        let pdf_file = parent_docs.join("paper.pdf");
+        let bin_dir = temp_dir.join("bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&dir_alpha).unwrap();
+        fs::create_dir_all(&dir_beta).unwrap();
+        fs::create_dir_all(&dir_gamma).unwrap();
+        fs::create_dir_all(&dir_delta).unwrap();
+        fs::create_dir_all(&parent_docs).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&note_file, "# hello\n").unwrap();
+        fs::write(&dot_file, "secret\n").unwrap();
+        fs::write(&pdf_file, b"%PDF-1.7\n").unwrap();
+
+        let opener_log = temp_dir.join("opener.log");
+        let editor_log = temp_dir.join("editor.log");
+        let fake_opener = bin_dir.join("fake_open.sh");
+        let fake_editor = bin_dir.join("fake_edit.sh");
+        fs::write(
+            &fake_opener,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n", opener_log.display()),
+        )
+        .unwrap();
+        fs::write(
+            &fake_editor,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n", editor_log.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_opener, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&fake_editor, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let bm_path = temp_dir.join("cfg/euler/bookmarks.yaml");
+        let cfg = Config {
+            opener: fake_opener.to_string_lossy().into_owned(),
+            default_editor: fake_editor.to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+
+        let select_name = |app: &mut App, target: &str| {
+            let pos = app
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == target)
+                .expect("target entry in active buffer");
+            app.move_cursor_row(pos);
+        };
+
+        let mut term = Terminal::headless();
+        let mut app = App::new(&temp_dir, cfg.clone()).unwrap();
+        app.set_bookmarks_path_for_test(bm_path.clone()).unwrap();
+
+        // 1. Pressing 'm' on folder toggles bookmark into separated 'folders' list and persists YAML
+        select_name(&mut app, "alpha");
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.bookmarks.folders,
+            vec![dir_alpha.canonicalize().unwrap()]
+        );
+        assert!(app.bookmarks.files.is_empty());
+
+        // Toggle off with second 'm', then toggle '.' inside beta + alpha again
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        assert!(app.bookmarks.folders.is_empty());
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        assert_eq!(app.bookmarks.folders.len(), 1);
+
+        // Enter docs/sub and bookmark readme.md + .secret.txt + paper.pdf into 'files'
+        select_name(&mut app, "docs");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        select_name(&mut app, "sub");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        select_name(&mut app, "readme.md");
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        select_name(&mut app, ".secret.txt");
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        select_name(&mut app, "paper.pdf");
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')), &mut term)
+            .unwrap();
+        assert_eq!(app.bookmarks.folders.len(), 1);
+        assert_eq!(app.bookmarks.files.len(), 3);
+
+        // Reloading from bookmarks.yaml in a fresh App restores separated lists
+        let mut app2 = App::new(&root, cfg).unwrap();
+        app2.set_bookmarks_path_for_test(bm_path.clone()).unwrap();
+        app2.config.show_hidden = false;
+        app2.reload_clean_columns();
+        assert_eq!(app2.bookmarks.folders, app.bookmarks.folders);
+        assert_eq!(app2.bookmarks.files, app.bookmarks.files);
+
+        // 2. 'gb' opens BookmarkModal cleanly; Enter on folder bookmark opens split group per :e rules
+        app2.handle_g_chord(KeyCode::Char('b'), &mut term).unwrap();
+        assert!(matches!(
+            app2.mode,
+            Mode::BookmarkModal {
+                tab: BookmarkTab::Folders,
+                selected: 0,
+                ..
+            }
+        ));
+        app2.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.group_slots.len(), 2);
+        assert_eq!(app2.active_group, 1);
+        assert_eq!(
+            app2.active_buffer().current_dir,
+            dir_alpha.canonicalize().unwrap()
+        );
+
+        // 3. ':bm' opens BookmarkModal; Tab switches to Files; Enter opens file's parent dir & focuses file
+        app2.execute_colon_command("bm", &mut term).unwrap();
+        assert!(matches!(
+            app2.mode,
+            Mode::BookmarkModal {
+                tab: BookmarkTab::Folders,
+                ..
+            }
+        ));
+        app2.handle_key(KeyEvent::from(KeyCode::Tab), &mut term)
+            .unwrap();
+        assert!(matches!(
+            app2.mode,
+            Mode::BookmarkModal {
+                tab: BookmarkTab::Files,
+                selected: 0,
+                ..
+            }
+        ));
+        // Move to hidden .secret.txt (row 1) and press Enter -> opens docs/sub in group 3 with cursor on .secret.txt
+        app2.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.group_slots.len(), 3);
+        assert_eq!(
+            app2.active_buffer().current_dir,
+            parent_docs.canonicalize().unwrap()
+        );
+        assert_eq!(
+            app2.active_buffer().current_line().unwrap().clean_name(),
+            ".secret.txt"
+        );
+
+        // 4. Fill 4th split group via ':e', then test 5th split rule from BookmarkModal (folder & file parent)
+        app2.execute_colon_command(&format!("e {}", dir_beta.display()), &mut term)
+            .unwrap();
+        assert_eq!(app2.group_slots.len(), 4);
+
+        app2.execute_colon_command("bm", &mut term).unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        // row 0 = readme.md -> Enter triggers ConfirmCloseGroupModal targeting parent_docs + focus readme.md
+        app2.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert!(matches!(
+            app2.mode,
+            Mode::ConfirmCloseGroupModal {
+                focus_entry: Some(ref f),
+                ..
+            } if f == "readme.md"
+        ));
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
+        assert_eq!(app2.group_slots.len(), 4);
+        assert_eq!(
+            app2.active_buffer().current_line().unwrap().clean_name(),
+            "readme.md"
+        );
+
+        // 5. Inside BookmarkModal, 'gx' on a bookmarked file opens via config.opener (xdg-open)
+        app2.handle_g_chord(KeyCode::Char('b'), &mut term).unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('G')), &mut term)
+            .unwrap(); // index 2 = paper.pdf
+        app2.handle_key(KeyEvent::from(KeyCode::Char('g')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
+        for _ in 0..40 {
+            if opener_log.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(fs::read_to_string(&opener_log).unwrap().contains("paper.pdf"));
+
+        // 6. 'l' inside BookmarkModal opens plain text in $EDITOR, and PDF prompts ConfirmOpenModal
+        app2.handle_g_chord(KeyCode::Char('b'), &mut term).unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
+        assert!(fs::read_to_string(&editor_log).unwrap().contains("readme.md"));
+
+        app2.handle_g_chord(KeyCode::Char('b'), &mut term).unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('G')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('l')), &mut term)
+            .unwrap();
+        assert!(matches!(app2.mode, Mode::ConfirmOpenModal { .. }));
+        app2.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+
+        // 7. 'dd' removes a bookmark from the active tab and persists to disk
+        app2.handle_g_chord(KeyCode::Char('b'), &mut term).unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('2')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('d')), &mut term)
+            .unwrap();
+        app2.handle_key(KeyEvent::from(KeyCode::Char('d')), &mut term)
+            .unwrap();
+        assert_eq!(app2.bookmarks.files.len(), 2);
+        assert_eq!(Bookmarks::load_from_path(&bm_path).unwrap().files.len(), 2);
+
+        app2.handle_key(KeyEvent::from(KeyCode::Char('q')), &mut term)
+            .unwrap();
+        assert_eq!(app2.mode, Mode::Normal);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -1,6 +1,7 @@
 //! Euler: A modal, buffer-centric TUI file manager inspired by oil.nvim.
 
 pub mod app;
+pub mod bookmarks;
 pub mod buffer;
 pub mod config;
 pub mod engine;
@@ -43,6 +44,7 @@ Keybindings (Normal Mode):
     cw, C, cc, r        Change word / to end of line / whole line / replace char
     yy, p, P            Yank / paste below (after) / paste above (before)
     u, Ctrl-r           Undo / Redo buffer edits or FS transactions
+    m, gb, :bm          Toggle folder/file bookmark / Open Bookmark Menu
     g.                  Toggle hidden files (dotfiles, visible by default)
     gi                  Show file/folder properties modal
     gx                  Open item with xdg-open

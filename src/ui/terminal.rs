@@ -1,11 +1,12 @@
 //! Terminal lifecycle and multi-column buffered rendering engine.
 
 use super::theme::Theme;
+use crate::bookmarks::Bookmarks;
 use crate::buffer::{DirectoryBuffer, FilteredRow};
 use crate::engine::{archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsPlan};
 use crate::input::{
-    per_cursor_selection_range, visual_char_range_for_row, FileProperties, FlashMatch, Mode,
-    PropertyTone,
+    per_cursor_selection_range, visual_char_range_for_row, BookmarkTab, FileProperties, FlashMatch,
+    Mode, PropertyTone,
 };
 use anyhow::Result;
 use crossterm::{
@@ -61,6 +62,7 @@ pub(crate) const HELP_LINES: &[&str] = &[
     "   MultiInsert       Typed chars, Backspace, Del, Ctrl-w, Ctrl-u edit all rows",
     "",
     " Openers, Archives & Subshells",
+    "   m / gb / :bm      Toggle bookmark (dir/file) / Open separated Bookmark Menu",
     "   g. / gi / gx / go Dotfiles / properties / xdg-open / prompt custom program",
     "   gt / :sh / :shell Open interactive $SHELL in active dir (sets EULER_LEVEL)",
     "   :!<cmd> / :!      Run shell command in active dir / open interactive shell",
@@ -204,11 +206,21 @@ impl Terminal {
         layout.lines.len().saturating_sub(layout.inner_h)
     }
 
-    /// Number of visible result rows inside the Finder modal at the current terminal height.
-    pub fn find_modal_list_height(&self) -> usize {
+    /// Number of visible result rows inside standard 22-row list modals (`FindModal`, `BookmarkModal`).
+    fn modal_list_height(&self) -> usize {
         let (_, height) = self.size();
         let box_h = 22usize.min(height.saturating_sub(2) as usize);
         box_h.saturating_sub(6).max(1)
+    }
+
+    /// Number of visible result rows inside the Finder modal at the current terminal height.
+    pub fn find_modal_list_height(&self) -> usize {
+        self.modal_list_height()
+    }
+
+    /// Number of visible rows inside the Bookmark Menu at the current terminal height.
+    pub fn bookmark_modal_list_height(&self) -> usize {
+        self.modal_list_height()
     }
 
     /// Render multi-column view (up to 4 directories in a row like mini.files).
@@ -220,6 +232,7 @@ impl Terminal {
         mode: &Mode,
         pending_plan: Option<&FsPlan>,
         find_session: Option<&FindSession>,
+        bookmarks: &Bookmarks,
         active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
         total_dirty: usize,
@@ -326,6 +339,7 @@ impl Terminal {
                 target_dir,
                 selected,
                 active_idx,
+                ..
             } => {
                 self.draw_confirm_close_group_modal(
                     groups,
@@ -401,6 +415,22 @@ impl Terminal {
             }
             Mode::InfoModal { props, scroll } => {
                 self.draw_info_modal(props, *scroll, width, height)?;
+            }
+            Mode::BookmarkModal {
+                tab,
+                selected,
+                scroll,
+                pending_prefix,
+            } => {
+                self.draw_bookmark_modal(
+                    bookmarks,
+                    *tab,
+                    *selected,
+                    *scroll,
+                    *pending_prefix,
+                    width,
+                    height,
+                )?;
             }
             _ => {}
         }
@@ -1078,7 +1108,7 @@ impl Terminal {
             Mode::ArchiveChoiceModal { .. } => (Color::Yellow, Color::Black),
             Mode::FindModal { .. } => (Color::Blue, Color::White),
             Mode::HelpModal { .. } => (Color::DarkGrey, Color::White),
-            Mode::InfoModal { .. } => (Color::Blue, Color::White),
+            Mode::InfoModal { .. } | Mode::BookmarkModal { .. } => (Color::Blue, Color::White),
         };
 
         queue!(
@@ -2247,6 +2277,308 @@ impl Terminal {
         )?;
 
         Ok(Some(cursor_pos))
+    }
+
+    /// Draw the separated Folders / Files Bookmark Menu modal (`gb` / `:bm`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bookmark_modal(
+        &mut self,
+        bookmarks: &Bookmarks,
+        tab: BookmarkTab,
+        selected: usize,
+        scroll: usize,
+        pending_prefix: Option<char>,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        let box_w = ((width as usize * 4) / 5)
+            .max(64usize.min(width as usize))
+            .min(96)
+            .min(width as usize);
+        let box_h = 22usize.min(height.saturating_sub(2) as usize);
+        if box_w < 18 || box_h < 7 {
+            return Ok(());
+        }
+        let start_x = (width as usize).saturating_sub(box_w) / 2;
+        let start_y = (height as usize).saturating_sub(box_h) / 2;
+        let inner_w = box_w - 2;
+        let list_h = box_h - 6;
+
+        let raw_title = match pending_prefix {
+            Some(ch) => format!(" Bookmarks ({}-) — ~/.config/euler/bookmarks.yaml ", ch),
+            None => " Bookmarks — ~/.config/euler/bookmarks.yaml ".to_string(),
+        };
+        let title = safe_truncate(&raw_title, inner_w);
+        let title_w = str_display_width(title);
+        let pad_left = inner_w.saturating_sub(title_w) / 2;
+        let pad_right = inner_w.saturating_sub(title_w + pad_left);
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, start_y as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("┌"),
+            Print("─".repeat(pad_left)),
+            Print(title),
+            Print("─".repeat(pad_right)),
+            Print("┐")
+        )?;
+
+        // Separated Folders / Files tab bar
+        let folders_label = format!(" [1] 📁 Folders ({}) ", bookmarks.folders.len());
+        let files_label = format!(" [2] 📄 Files ({}) ", bookmarks.files.len());
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + 1) as u16),
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+        let mut tab_used = 0usize;
+        if inner_w > 0 {
+            queue!(self.stdout, SetBackgroundColor(Color::Black), Print(" "))?;
+            tab_used += 1;
+        }
+        let f_shown = safe_truncate(&folders_label, inner_w.saturating_sub(tab_used));
+        if !f_shown.is_empty() {
+            if tab == BookmarkTab::Folders {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Cyan),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold),
+                    Print(f_shown),
+                    SetAttribute(Attribute::Reset),
+                    SetBackgroundColor(Color::Black)
+                )?;
+            } else {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Black),
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(f_shown)
+                )?;
+            }
+            tab_used += str_display_width(f_shown);
+        }
+        if inner_w.saturating_sub(tab_used) >= 2 {
+            queue!(self.stdout, SetBackgroundColor(Color::Black), Print("  "))?;
+            tab_used += 2;
+        }
+        let fi_shown = safe_truncate(&files_label, inner_w.saturating_sub(tab_used));
+        if !fi_shown.is_empty() {
+            if tab == BookmarkTab::Files {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Cyan),
+                    SetForegroundColor(Color::Black),
+                    SetAttribute(Attribute::Bold),
+                    Print(fi_shown),
+                    SetAttribute(Attribute::Reset),
+                    SetBackgroundColor(Color::Black)
+                )?;
+            } else {
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(Color::Black),
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(fi_shown)
+                )?;
+            }
+            tab_used += str_display_width(fi_shown);
+        }
+        let tab_pad = inner_w.saturating_sub(tab_used);
+        if tab_pad > 0 {
+            queue!(
+                self.stdout,
+                SetBackgroundColor(Color::Black),
+                Print(" ".repeat(tab_pad))
+            )?;
+        }
+        queue!(
+            self.stdout,
+            SetBackgroundColor(Color::Black),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let entries = bookmarks.list(tab);
+        let clamped_sel = selected.min(entries.len().saturating_sub(1));
+        let max_scroll = entries.len().saturating_sub(list_h);
+        let mut clamped_scroll = scroll.min(max_scroll);
+        if clamped_sel < clamped_scroll {
+            clamped_scroll = clamped_sel;
+        } else if clamped_sel >= clamped_scroll + list_h {
+            clamped_scroll = clamped_sel + 1 - list_h;
+        }
+
+        for i in 0..list_h {
+            let row_y = (start_y + 3 + i) as u16;
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, row_y),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+
+            if entries.is_empty() {
+                let empty_msg = if i == 0 {
+                    match tab {
+                        BookmarkTab::Folders => {
+                            "  (no folder bookmarks — press 'm' on a folder in Normal mode)"
+                        }
+                        BookmarkTab::Files => {
+                            "  (no file bookmarks — press 'm' on a file in Normal mode)"
+                        }
+                    }
+                } else {
+                    ""
+                };
+                queue!(
+                    self.stdout,
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(safe_pad_truncate(empty_msg, inner_w))
+                )?;
+            } else if let Some(path) = entries.get(clamped_scroll + i) {
+                let is_sel = (clamped_scroll + i) == clamped_sel;
+                let row_bg = if is_sel {
+                    self.theme.cursor_line_bg
+                } else {
+                    Color::Black
+                };
+
+                let (icon, item_fg, is_missing) = match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if path.exists() {
+                            ("🔗 ", self.theme.symlink_color, false)
+                        } else {
+                            ("⚠ ", Color::Red, true)
+                        }
+                    }
+                    Ok(_) => match tab {
+                        BookmarkTab::Folders => ("📁 ", self.theme.dir_color, false),
+                        BookmarkTab::Files => {
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or_default();
+                            if strip_archive_extension(name).is_some() {
+                                ("📦 ", self.theme.archive_color, false)
+                            } else if name.starts_with('.') {
+                                ("📄 ", self.theme.hidden_color, false)
+                            } else {
+                                ("📄 ", self.theme.file_color, false)
+                            }
+                        }
+                    },
+                    Err(_) => ("⚠ ", Color::Red, true),
+                };
+
+                let marker = if is_sel { "▶ " } else { "  " };
+                let prefix = format!("{}{}", marker, icon);
+                let prefix_shown = safe_truncate(&prefix, inner_w);
+                let mut used_w = str_display_width(prefix_shown);
+
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(row_bg),
+                    SetForegroundColor(if is_sel { Color::Yellow } else { item_fg }),
+                    Print(prefix_shown)
+                )?;
+
+                let raw_display = if is_missing {
+                    format!("{} [missing]", path.display())
+                } else {
+                    path.display().to_string()
+                };
+                let path_shown = safe_truncate(&raw_display, inner_w.saturating_sub(used_w));
+                let sanitized_path: String = path_shown.chars().map(sanitize_display_char).collect();
+                used_w += str_display_width(&sanitized_path);
+
+                queue!(
+                    self.stdout,
+                    SetBackgroundColor(row_bg),
+                    SetForegroundColor(if is_missing {
+                        Color::Red
+                    } else if is_sel {
+                        Color::White
+                    } else {
+                        item_fg
+                    }),
+                    Print(&sanitized_path)
+                )?;
+
+                let pad = inner_w.saturating_sub(used_w);
+                if pad > 0 {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(row_bg),
+                        Print(" ".repeat(pad))
+                    )?;
+                }
+                queue!(self.stdout, SetBackgroundColor(Color::Black))?;
+            } else {
+                queue!(self.stdout, Print(" ".repeat(inner_w)))?;
+            }
+
+            queue!(
+                self.stdout,
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+        }
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("├"),
+            Print("─".repeat(inner_w)),
+            Print("┤")
+        )?;
+
+        let footer = match tab {
+            BookmarkTab::Folders => {
+                " [Tab/1/2] Folders|Files  [Enter/l] Open pane  [gx] xdg-open  [dd] Del  [q/Esc] Close "
+            }
+            BookmarkTab::Files => {
+                " [Tab/1/2] Folders|Files  [Enter] Parent dir  [gx] xdg-open  [l] $EDITOR  [dd] Del  [q/Esc] Close "
+            }
+        };
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("│"),
+            SetForegroundColor(Color::White),
+            Print(safe_pad_truncate(footer, inner_w)),
+            SetForegroundColor(self.theme.border_color),
+            Print("│")
+        )?;
+
+        queue!(
+            self.stdout,
+            MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
+            SetForegroundColor(self.theme.border_color),
+            Print("└"),
+            Print("─".repeat(inner_w)),
+            Print("┘"),
+            ResetColor
+        )?;
+
+        Ok(())
     }
 }
 
