@@ -562,6 +562,13 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         .iter()
         .filter_map(|a| a.vacated_source().map(normalize_lexical_path))
         .collect();
+    let deleted_paths: Vec<PathBuf> = actions
+        .iter()
+        .filter_map(|a| match a {
+            FsAction::Delete { path, .. } => Some(normalize_lexical_path(path)),
+            _ => None,
+        })
+        .collect();
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     for action in &actions {
         if let Some(target) = action.target_path() {
@@ -572,9 +579,10 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
                     target
                 );
             }
-            let is_vacated = vacated_paths
-                .iter()
-                .any(|v| norm_target == *v || norm_target.starts_with(v));
+            // Only exact vacated paths (or descendants of deleted directories) will be cleared before
+            // a fresh write; writes inside a renamed/moved directory run BEFORE that directory moves.
+            let is_vacated = vacated_paths.contains(&norm_target)
+                || deleted_paths.iter().any(|d| norm_target.starts_with(d));
             if target.symlink_metadata().is_ok() && !is_vacated {
                 bail!(
                     "Collision detected: Destination already exists: {:?}",
@@ -584,19 +592,25 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
         }
     }
 
+    let has_mismatches = actions
+        .iter()
+        .any(|a| matches!(a, FsAction::ArchiveMismatch { .. }));
+
     let mut transfers: Vec<(usize, PathBuf, PathBuf, FsAction)> = Vec::new();
     let mut units: Vec<PlanUnit> = Vec::new();
 
     for (idx, action) in actions.into_iter().enumerate() {
         match &action {
-            FsAction::Rename { from, to } | FsAction::Move { from, to } => {
+            FsAction::Rename { from, to } | FsAction::Move { from, to } if !has_mismatches => {
                 transfers.push((idx, from.clone(), to.clone(), action));
             }
             _ => units.push(PlanUnit::from_single(action, idx)),
         }
     }
 
-    units.extend(build_transfer_units(transfers));
+    if !has_mismatches {
+        units.extend(build_transfer_units(transfers));
+    }
 
     let ordered = topological_order_units(units);
     Ok(FsPlan { actions: ordered })
@@ -748,7 +762,7 @@ fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
             }
 
             // 1. Vacating a path must happen before writing to that path (or inside a deleted dir);
-            //    non-vacating readers (e.g. Copy) must read a path BEFORE another action vacates it.
+            //    non-vacating readers must read a path (or its descendants) BEFORE another action vacates it.
             for vac in &units[i].vacates {
                 for w in &units[j].writes {
                     let writes_under_deleted = units[i].deletes.contains(vac)
@@ -758,9 +772,9 @@ fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
                         add_edge(i, j);
                     }
                 }
-                if !units[j].vacates.contains(vac)
-                    && units[j].reads.contains(vac)
-                    && !units[j].writes.contains(vac)
+                if !units[j].vacates.iter().any(|v| v == vac || vac.starts_with(v))
+                    && units[j].reads.iter().any(|r| r == vac || r.starts_with(vac))
+                    && !units[j].writes.iter().any(|w| w == vac)
                 {
                     add_edge(j, i);
                 }

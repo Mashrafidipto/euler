@@ -14,15 +14,21 @@ pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.push(comp.as_os_str());
-                } else {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp.as_os_str());
                 }
             }
             Component::Normal(s) => out.push(s),
             Component::RootDir | Component::Prefix(_) => out.push(comp.as_os_str()),
         }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
     }
     out
 }
@@ -574,5 +580,23 @@ mod tests {
         assert!(!norm_buf.is_dirty());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_normalize_lexical_path_root_and_curdir_edge_cases() {
+        assert_eq!(normalize_lexical_path(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical_path(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(normalize_lexical_path(Path::new(".")), PathBuf::from("."));
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/..")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("../a")),
+            PathBuf::from("../a")
+        );
     }
 }

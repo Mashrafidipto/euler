@@ -63,11 +63,30 @@ fn normalize_editor_alias(val: &mut serde_yaml::Value) {
         Some(serde_yaml::Value::String(s)) if !s.trim().is_empty()
     );
 
-    if !has_non_empty_default
-        && let Some(serde_yaml::Value::String(s)) = editor_val
-        && !s.trim().is_empty()
+    if !has_non_empty_default {
+        if let Some(v) = editor_val {
+            match &v {
+                serde_yaml::Value::Null => {}
+                serde_yaml::Value::String(s) if s.trim().is_empty() => {}
+                _ => {
+                    let default_is_blank_or_absent = matches!(
+                        map.get(&default_key),
+                        None | Some(serde_yaml::Value::Null)
+                    ) || matches!(
+                        map.get(&default_key),
+                        Some(serde_yaml::Value::String(s)) if s.trim().is_empty()
+                    );
+                    if default_is_blank_or_absent {
+                        map.insert(default_key, v);
+                    }
+                }
+            }
+        }
+    } else if let Some(v) = editor_val
+        && !matches!(v, serde_yaml::Value::String(_) | serde_yaml::Value::Null)
     {
-        map.insert(default_key, serde_yaml::Value::String(s));
+        // Keep invalid non-string `editor` values so YAML validation reports an error.
+        map.insert(editor_key, v);
     }
 }
 
@@ -193,7 +212,12 @@ pub(crate) fn expand_tilde(token: &str, home_dir: Option<&Path>) -> String {
     if token == "~" {
         home.to_string_lossy().into_owned()
     } else if let Some(rest) = token.strip_prefix("~/") {
-        home.join(rest).to_string_lossy().into_owned()
+        let rest = rest.trim_start_matches('/');
+        if rest.is_empty() {
+            home.to_string_lossy().into_owned()
+        } else {
+            home.join(rest).to_string_lossy().into_owned()
+        }
     } else {
         token.to_string()
     }
@@ -320,6 +344,27 @@ mod tests {
 
         let err = Config::load_from_path(&cfg_path).unwrap_err();
         assert!(err.starts_with("Error:"), "Expected Error prefix, got: {}", err);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_expand_tilde_multi_slash_and_invalid_editor_alias_error() {
+        let home = Path::new("/home/alice");
+        assert_eq!(expand_tilde("~//docs/a.txt", Some(home)), "/home/alice/docs/a.txt");
+        assert_eq!(expand_tilde("~/", Some(home)), "/home/alice");
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_cfg_alias_bad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cfg_path = temp_dir.join("config.yaml");
+
+        fs::write(&cfg_path, "editor: 123\n").unwrap();
+        assert!(Config::load_from_path(&cfg_path).is_err());
+
+        fs::write(&cfg_path, "default_editor: hx\neditor: [nvim]\n").unwrap();
+        assert!(Config::load_from_path(&cfg_path).is_err());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

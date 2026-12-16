@@ -254,12 +254,6 @@ impl App {
         timeout
     }
 
-    /// Return the active non-expired status message, clearing it if its 4-second TTL elapsed.
-    fn current_status(&mut self) -> Option<String> {
-        self.expire_status_if_needed();
-        self.status_msg.as_ref().map(|(msg, _)| msg.clone())
-    }
-
     /// Preserve a modified buffer in [`Self::stashed_buffers`] before closing or replacing its pane.
     fn stash_if_dirty(&mut self, buf: DirectoryBuffer) {
         if buf.is_dirty() {
@@ -555,7 +549,7 @@ impl App {
             if self.expire_status_if_needed() {
                 needs_render = true;
             }
-            let status_msg = self.current_status();
+            let status_msg = self.status_msg.as_ref().map(|(msg, _)| msg.clone());
 
             if needs_render {
                 terminal.cursorline = self.config.cursorline;
@@ -901,6 +895,7 @@ impl App {
                 }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_char_under();
+                self.sync_cursor_to_filtered_view(false);
             }
 
             // 'g' prefix chords
@@ -1071,6 +1066,7 @@ impl App {
                 }
                 self.push_undo_snapshot();
                 self.active_buffer_mut().delete_to_end_of_line();
+                self.sync_cursor_to_filtered_view(false);
             }
 
             // Yank & Paste: 'yy', 'p', 'P'
@@ -1141,6 +1137,7 @@ impl App {
                     self.active_buffer_mut().delete_char_under();
                     self.active_buffer_mut().insert_char(ch);
                     self.active_buffer_mut().clamp_cursor_normal();
+                    self.sync_cursor_to_filtered_view(false);
                 }
             }
 
@@ -1471,11 +1468,13 @@ impl App {
             KeyCode::Esc => {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
+                self.sync_cursor_to_filtered_view(false);
                 return Ok(());
             }
             KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
+                self.sync_cursor_to_filtered_view(false);
                 return Ok(());
             }
             KeyCode::Char('v') if !has_ctrl_alt => {
@@ -2150,6 +2149,7 @@ impl App {
                 } else {
                     self.active_buffer_mut().clamp_cursor_normal();
                     self.mode = Mode::Normal;
+                    self.sync_cursor_to_filtered_view(false);
                 }
             }
             return;
@@ -2996,6 +2996,12 @@ impl App {
         force: bool,
         terminal: &mut Terminal,
     ) -> Result<()> {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
         let choice_opt = match key.code {
             KeyCode::Char('1') => Some(ArchiveResolutionChoice::Convert),
             KeyCode::Char('2') => Some(ArchiveResolutionChoice::Wrap),
@@ -3046,7 +3052,7 @@ impl App {
         if delta >= 0 {
             scroll.saturating_add(delta as usize).min(max_scroll)
         } else {
-            scroll.saturating_sub(delta.unsigned_abs())
+            scroll.saturating_sub(delta.unsigned_abs()).min(max_scroll)
         }
     }
 
@@ -3542,22 +3548,16 @@ impl App {
         // Validate/load the target directory before mutating open groups so a load failure
         // (e.g., folder deleted or unreadable after confirmation opened) preserves all groups intact.
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-        let preloaded = if self.stashed_buffers.contains_key(&canon) {
-            None
+        let preloaded = if let Some(buf) = self.stashed_buffers.get(&canon).cloned() {
+            buf
         } else {
-            Some(DirectoryBuffer::load(
-                &canon,
-                self.config.show_hidden,
-                self.config.natural_sort,
-            )?)
+            DirectoryBuffer::load(&canon, self.config.show_hidden, self.config.natural_sort)?
         };
+        self.stashed_buffers.remove(&canon);
 
         self.remove_group_slot(remove_idx);
 
-        let mut new_buf = match preloaded {
-            Some(b) => b,
-            None => self.load_or_unstash_buffer(dir)?,
-        };
+        let mut new_buf = preloaded;
         let missing_focus = focus_entry.filter(|name| !Self::focus_entry_in_buffer(&mut new_buf, name));
 
         self.push_focused_group(new_buf);
@@ -3586,6 +3586,31 @@ impl App {
         scroll: usize,
         terminal: &mut Terminal,
     ) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.mode = Mode::ConfirmModal {
+                        scroll: self.scroll_plan_modal(scroll, 10, terminal),
+                    };
+                }
+                KeyCode::Char('u') => {
+                    self.mode = Mode::ConfirmModal {
+                        scroll: self.scroll_plan_modal(scroll, -10, terminal),
+                    };
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
                 if let Some(plan) = self.pending_plan.take() {
@@ -3613,16 +3638,6 @@ impl App {
                     scroll: self.scroll_plan_modal(scroll, -1, terminal),
                 };
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, 10, terminal),
-                };
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::ConfirmModal {
-                    scroll: self.scroll_plan_modal(scroll, -10, terminal),
-                };
-            }
             _ => {}
         }
         Ok(())
@@ -3635,6 +3650,31 @@ impl App {
         scroll: usize,
         terminal: &mut Terminal,
     ) -> Result<()> {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.mode = Mode::DiffModal {
+                        scroll: self.scroll_plan_modal(scroll, 10, terminal),
+                    };
+                }
+                KeyCode::Char('u') => {
+                    self.mode = Mode::DiffModal {
+                        scroll: self.scroll_plan_modal(scroll, -10, terminal),
+                    };
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.pending_plan = None;
@@ -3657,16 +3697,6 @@ impl App {
                     scroll: self.scroll_plan_modal(scroll, -1, terminal),
                 };
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, 10, terminal),
-                };
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::DiffModal {
-                    scroll: self.scroll_plan_modal(scroll, -10, terminal),
-                };
-            }
             _ => {}
         }
         Ok(())
@@ -3680,6 +3710,31 @@ impl App {
         terminal: &Terminal,
     ) -> Result<()> {
         let max_scroll = terminal.help_modal_max_scroll();
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.mode = Mode::HelpModal {
+                        scroll: Self::advance_scroll(scroll, 5, max_scroll),
+                    };
+                }
+                KeyCode::Char('u') => {
+                    self.mode = Mode::HelpModal {
+                        scroll: Self::advance_scroll(scroll, -5, max_scroll),
+                    };
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.mode = Mode::Normal;
@@ -3692,16 +3747,6 @@ impl App {
             KeyCode::Char('k') => {
                 self.mode = Mode::HelpModal {
                     scroll: Self::advance_scroll(scroll, -1, max_scroll),
-                };
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::HelpModal {
-                    scroll: Self::advance_scroll(scroll, 5, max_scroll),
-                };
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mode = Mode::HelpModal {
-                    scroll: Self::advance_scroll(scroll, -5, max_scroll),
                 };
             }
             KeyCode::Char('g') => {
@@ -3949,15 +3994,16 @@ impl App {
     }
 
     /// Open the selected folder or file bookmark with `config.opener` (`gx` inside Bookmark Menu).
-    fn open_bookmark_with_opener(&mut self, tab: BookmarkTab, selected: usize) {
+    fn open_bookmark_with_opener(&mut self, tab: BookmarkTab, selected: usize) -> bool {
         let Some(raw) = self.bookmarks.list(tab).get(selected).cloned() else {
-            return;
+            return false;
         };
         let Some(resolved) = self.resolve_bookmark_disk_target(&raw) else {
-            return;
+            return false;
         };
         self.mode = Mode::Normal;
         self.open_path_with_system_opener(&resolved);
+        true
     }
 
     /// Remove the currently highlighted bookmark inside `tab`, save, and clamp selection/scroll.
@@ -4017,8 +4063,9 @@ impl App {
                         return Ok(());
                     }
                     ('g', KeyCode::Char('x')) => {
-                        self.open_bookmark_with_opener(tab, selected);
-                        return Ok(());
+                        if self.open_bookmark_with_opener(tab, selected) {
+                            return Ok(());
+                        }
                     }
                     ('d', KeyCode::Char('d')) => {
                         self.remove_selected_bookmark(tab, selected, scroll, list_h);
@@ -5183,13 +5230,16 @@ impl App {
                 return Err(err);
             }
         };
-        if !undo_batch.is_empty() {
-            // Materialized uncommitted buffer edits are now represented by this FsCommit
+        if count > 0 {
+            // Materialized uncommitted buffer edits are now represented by the applied commit
+            // (even for non-undoable permanent deletions so `u` cannot resurrect deleted entries).
             self.undo_history
                 .retain(|e| matches!(e, GlobalUndoEntry::FsCommit { .. }));
-            self.undo_history
-                .push(GlobalUndoEntry::FsCommit { actions: undo_batch });
             self.redo_history.clear();
+            if !undo_batch.is_empty() {
+                self.undo_history
+                    .push(GlobalUndoEntry::FsCommit { actions: undo_batch });
+            }
         }
 
         self.stashed_buffers.clear();
@@ -5322,6 +5372,7 @@ impl App {
                 }
             }
             self.active_buffer_mut().clamp_cursor_normal();
+            self.sync_cursor_to_filtered_view(false);
             return;
         }
 
@@ -10506,6 +10557,193 @@ mod tests {
         assert!(app.should_quit);
         assert!(!trashed_b.exists());
         assert!(!info_b.exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_permanent_delete_clears_buffer_undo_modal_modifiers_bookmark_gx_and_filter_cursor_sync() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_audit_app_fixes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let trash_files = temp_dir.join("Trash/files");
+        let dir_b = temp_dir.join("dir_b");
+        let dir_c = temp_dir.join("dir_c");
+        let dir_d = temp_dir.join("dir_d");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&trash_files).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_c).unwrap();
+        fs::create_dir_all(&dir_d).unwrap();
+        fs::write(work_dir.join("keep.txt"), "k").unwrap();
+        fs::write(work_dir.join("victim.txt"), "v").unwrap();
+        fs::write(work_dir.join("other.rs"), "o").unwrap();
+
+        let cfg = Config {
+            confirm_diff: false,
+            trash_deletes: false,
+            default_editor: "true".to_string(),
+            opener: "true".to_string(),
+            ..Config::default()
+        };
+        let mut app = App::new(&work_dir, cfg).unwrap();
+        app.trash_files_override = Some(trash_files);
+        let mut term = Terminal::headless_with_size(100, 28);
+
+        // 1. Permanent deletion (empty undo_batch) clears prior BufferEdit snapshots & redo_history so 'u' cannot resurrect deleted item
+        let victim_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "victim.txt")
+            .unwrap();
+        app.move_cursor_row(victim_pos);
+        app.push_undo_snapshot();
+        app.active_buffer_mut().delete_line();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(!work_dir.join("victim.txt").exists());
+        assert!(!app.undo().unwrap(), "Permanent delete must not leave BufferEdit on undo stack");
+        assert!(
+            app.active_buffer()
+                .lines
+                .iter()
+                .all(|l| l.clean_name() != "victim.txt")
+        );
+
+        // 2. Modal modifier guards reject Ctrl-y / Ctrl-w / Ctrl-1 / Ctrl-q
+        let keep_path = work_dir.join("keep.txt");
+        app.pending_plan = Some(crate::engine::FsPlan {
+            actions: vec![FsAction::Delete {
+                path: keep_path.clone(),
+                is_dir: false,
+            }],
+        });
+        app.mode = Mode::ConfirmModal { scroll: 0 };
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { .. }));
+        assert!(keep_path.exists());
+
+        app.mode = Mode::DiffModal { scroll: 0 };
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(matches!(app.mode, Mode::DiffModal { .. }));
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(matches!(app.mode, Mode::DiffModal { .. }));
+
+        app.pending_plan = Some(crate::engine::FsPlan {
+            actions: vec![FsAction::ArchiveMismatch {
+                from: work_dir.join("a.zip"),
+                to: work_dir.join("a.tar.gz"),
+                from_format: crate::engine::ArchiveFormat::Zip,
+                to_format: crate::engine::ArchiveFormat::TarGz,
+                remove_source: true,
+            }],
+        });
+        app.mode = Mode::ArchiveChoiceModal {
+            selected: 0,
+            force: false,
+        };
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(matches!(app.mode, Mode::ArchiveChoiceModal { .. }));
+
+        app.mode = Mode::HelpModal { scroll: 0 };
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            &mut term,
+        )
+        .unwrap();
+        assert!(matches!(app.mode, Mode::HelpModal { .. }));
+        app.mode = Mode::Normal;
+        app.pending_plan = None;
+
+        // 3. BookmarkModal 'gx' on empty list or missing target clears pending_prefix instead of remaining stuck
+        app.mode = Mode::BookmarkModal {
+            tab: crate::bookmarks::BookmarkTab::Files,
+            selected: 0,
+            scroll: 0,
+            pending_prefix: None,
+        };
+        app.handle_key(KeyEvent::from(KeyCode::Char('g')), &mut term)
+            .unwrap();
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        assert_eq!(
+            app.mode,
+            Mode::BookmarkModal {
+                tab: crate::bookmarks::BookmarkTab::Files,
+                selected: 0,
+                scroll: 0,
+                pending_prefix: None,
+            }
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // 4. Filter stays synchronized across x, D, and Multicursor Esc when edit stops matching active filter
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')), &mut term)
+            .unwrap();
+        for ch in "keep".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)), &mut term)
+                .unwrap();
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+            .unwrap();
+        assert!(app.active_filter.is_some());
+        let rows = app.active_filtered_rows().unwrap();
+        assert!(rows.len() >= 2);
+        app.move_cursor_row(rows[1].line_idx);
+        // Removing first char turns 'keep.txt' into 'eep.txt' which no longer matches 'keep',
+        // so sync_cursor_to_filtered_view keeps cursor on a visible row ('.') or drops empty filter cleanly
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        let cur_row = app.active_buffer().cursor_row;
+        if let Some(vis_rows) = app.active_filtered_rows() {
+            assert!(
+                vis_rows.iter().any(|r| r.line_idx == cur_row),
+                "Cursor row {} must stay inside filtered rows",
+                cur_row
+            );
+        }
+
+        // Clear any leftover filter and verify advance_scroll clamps down on terminal height growth
+        app.active_filter = None;
+        app.reload_clean_columns();
+        assert_eq!(App::advance_scroll(50, -1, 5), 5);
+
+        // 5. close_group_and_open preserves pre-stashed dirty buffer for target directory
+        app.open_folder_in_new_group_and_focus(&dir_b, None).unwrap();
+        app.open_folder_in_new_group_and_focus(&dir_c, None).unwrap();
+        app.open_folder_in_new_group_and_focus(&dir_d, None).unwrap();
+        let mut dirty_work = DirectoryBuffer::load(&work_dir, true, true).unwrap();
+        let mut new_line = crate::buffer::BufferLine::new_empty();
+        new_line.text = "unsaved_stashed.txt".to_string();
+        dirty_work.lines.push(new_line);
+        app.stashed_buffers
+            .insert(work_dir.canonicalize().unwrap(), dirty_work);
+        app.close_group_and_open(0, &work_dir, None).unwrap();
+        assert!(app.active_buffer().is_dirty());
+        assert!(app
+            .active_buffer()
+            .lines
+            .iter()
+            .any(|l| l.text == "unsaved_stashed.txt"));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

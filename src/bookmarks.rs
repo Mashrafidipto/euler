@@ -53,8 +53,16 @@ pub(crate) fn default_bookmarks_path() -> Option<PathBuf> {
 impl Bookmarks {
     /// Load bookmarks from `path`, returning empty bookmarks if the file does not exist yet.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::default());
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "Error: failed to read bookmarks '{}': {}",
+                    path.display(),
+                    e
+                ));
+            }
+            Ok(_) => {}
         }
 
         let content = fs::read_to_string(path).map_err(|e| {
@@ -202,7 +210,10 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 }
 
 fn contains_path(list: &[PathBuf], target: &Path) -> bool {
-    list.iter().any(|existing| paths_match(existing, target))
+    let Some(norm) = normalize_bookmark_path(target) else {
+        return false;
+    };
+    list.iter().any(|existing| paths_match(existing, &norm))
 }
 
 fn toggle_in_list(list: &mut Vec<PathBuf>, target: &Path) -> bool {
@@ -279,5 +290,28 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bookmarks_contains_normalizes_and_broken_symlink_errors() {
+        let mut bm = Bookmarks::default();
+        let target = PathBuf::from("/tmp/euler_nonexistent_dir_xyz/sub");
+        assert!(bm.toggle_folder(&target));
+        assert!(bm.contains_folder(&PathBuf::from(
+            "/tmp/euler_nonexistent_dir_xyz/nested/../sub"
+        )));
+        assert!(!bm.contains_file(Path::new("   ")));
+
+        #[cfg(unix)]
+        {
+            let temp_dir = std::env::temp_dir()
+                .join(format!("euler_bookmarks_broken_sym_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&temp_dir);
+            fs::create_dir_all(&temp_dir).unwrap();
+            let yaml_link = temp_dir.join("bookmarks.yaml");
+            std::os::unix::fs::symlink(temp_dir.join("missing.yaml"), &yaml_link).unwrap();
+            assert!(Bookmarks::load_from_path(&yaml_link).is_err());
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
     }
 }

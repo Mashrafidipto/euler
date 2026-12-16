@@ -610,3 +610,103 @@ fn test_archive_extract_compress_convert_redo_preserves_contents() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_swap_with_archive_mismatch_collision_under_moved_dir_and_compress_reader_order() {
+    use euler::engine::{
+        finalize_plan_actions, ArchiveFormat, ArchiveResolutionChoice, FsPlan,
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!("euler_diff_bugs_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    // 1. Swap cycle combined with ArchiveMismatch must not double-stage swap temp files
+    let a = temp_dir.join("a.txt");
+    let b = temp_dir.join("b.txt");
+    let arc_zip = temp_dir.join("arc.zip");
+    let arc_tar_gz = temp_dir.join("arc.tar.gz");
+    fs::write(&a, "content_a").unwrap();
+    fs::write(&b, "content_b").unwrap();
+    let payload = temp_dir.join("payload.txt");
+    fs::write(&payload, "hello archive").unwrap();
+    execute_plan(
+        &FsPlan {
+            actions: vec![FsAction::Compress {
+                source: payload.clone(),
+                archive: arc_zip.clone(),
+                format: ArchiveFormat::Zip,
+                remove_source: true,
+            }],
+        },
+        false,
+    )
+    .unwrap();
+
+    let mut plan: FsPlan = finalize_plan_actions(vec![
+        FsAction::Rename {
+            from: a.clone(),
+            to: b.clone(),
+        },
+        FsAction::Rename {
+            from: b.clone(),
+            to: a.clone(),
+        },
+        FsAction::ArchiveMismatch {
+            from: arc_zip.clone(),
+            to: arc_tar_gz.clone(),
+            from_format: ArchiveFormat::Zip,
+            to_format: ArchiveFormat::TarGz,
+            remove_source: true,
+        },
+    ])
+    .unwrap();
+    plan.resolve_next_archive_mismatch(ArchiveResolutionChoice::Convert)
+        .unwrap();
+    execute_plan(&plan, false).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "content_b");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "content_a");
+    assert!(!arc_zip.exists());
+    assert!(arc_tar_gz.exists());
+
+    // 2. Creating an already-existing file inside a renamed directory is rejected instead of truncating it
+    let sub = temp_dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let existing = sub.join("existing.txt");
+    fs::write(&existing, "precious").unwrap();
+    let collision_res = finalize_plan_actions(vec![
+        FsAction::Rename {
+            from: sub.clone(),
+            to: temp_dir.join("sub_renamed"),
+        },
+        FsAction::CreateFile {
+            path: existing.clone(),
+        },
+    ]);
+    assert!(collision_res.is_err());
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "precious");
+
+    // 3. Copying a descendant of a compressed-and-removed directory runs before the directory is removed
+    let backup = temp_dir.join("backup.txt");
+    let sub_zip = temp_dir.join("sub.zip");
+    let compress_copy_plan = finalize_plan_actions(vec![
+        FsAction::Compress {
+            source: sub.clone(),
+            archive: sub_zip.clone(),
+            format: ArchiveFormat::Zip,
+            remove_source: true,
+        },
+        FsAction::Copy {
+            from: existing.clone(),
+            to: backup.clone(),
+            is_dir: false,
+        },
+    ])
+    .unwrap();
+    execute_plan(&compress_copy_plan, false).unwrap();
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "precious");
+    assert!(!sub.exists());
+    assert!(sub_zip.exists());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

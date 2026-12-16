@@ -84,11 +84,16 @@ impl UndoAction {
     pub fn reapply(&self) -> Result<()> {
         match self {
             UndoAction::CreatedFile(path) => {
-                if let Some(parent) = path.parent() {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     fs::create_dir_all(parent)?;
                 }
                 if fs::symlink_metadata(path).is_err() {
-                    fs::File::create(path)?;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)?;
                 }
             }
             UndoAction::CreatedDir(path) => {
@@ -101,6 +106,12 @@ impl UndoAction {
             }
             UndoAction::Renamed { from, to } => {
                 if fs::symlink_metadata(from).is_ok() {
+                    if fs::symlink_metadata(to).is_ok() {
+                        bail!(
+                            "Cannot redo rename/move: destination {:?} already exists",
+                            to
+                        );
+                    }
                     move_path_safe(from, to)?;
                 }
             }
@@ -152,6 +163,12 @@ impl UndoAction {
             }
             UndoAction::Trashed { original_path, trash_path } => {
                 if fs::symlink_metadata(original_path).is_ok() {
+                    if fs::symlink_metadata(trash_path).is_ok() {
+                        bail!(
+                            "Cannot redo trash move: destination {:?} already exists",
+                            trash_path
+                        );
+                    }
                     let resolved = canonicalize_parent_preserving_leaf(original_path);
                     move_path_safe(original_path, trash_path)?;
                     write_trash_info(&resolved, trash_path);

@@ -612,7 +612,9 @@ impl Terminal {
             String::new()
         };
 
-        let title = format!(" 📁 {}{}", active_dir.display(), dirty_str);
+        let active_dir_raw = active_dir.display().to_string();
+        let clean_dir = sanitize_display_str(&active_dir_raw);
+        let title = format!(" 📁 {}{}", clean_dir, dirty_str);
         let pane_info = if total_groups > 1 {
             format!(
                 "Group {}/{} · Pane {}/{} ",
@@ -1293,7 +1295,8 @@ impl Terminal {
         let mut printed_len = 0;
         match mode {
             Mode::Command { input } => {
-                let shown = safe_truncate(input, w.saturating_sub(1));
+                let clean_input = sanitize_display_str(input);
+                let shown = safe_truncate(&clean_input, w.saturating_sub(1));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
@@ -1305,7 +1308,8 @@ impl Terminal {
                 printed_len = 1 + str_display_width(shown);
             }
             Mode::Search { input } => {
-                let shown = safe_truncate(input, w.saturating_sub(1));
+                let clean_input = sanitize_display_str(input);
+                let shown = safe_truncate(&clean_input, w.saturating_sub(1));
                 let input_w = str_display_width(shown);
                 let raw_info = if let Some((_, rows)) = active_filter {
                     let matched = rows
@@ -1332,7 +1336,8 @@ impl Terminal {
             Mode::Flash { input, matches } => {
                 let prompt = "Flash: ";
                 let prompt_w = prompt.len();
-                let shown_input = safe_truncate(input, w.saturating_sub(prompt_w));
+                let clean_input = sanitize_display_str(input);
+                let shown_input = safe_truncate(&clean_input, w.saturating_sub(prompt_w));
                 let input_w = str_display_width(shown_input);
                 let raw_info = if input.is_empty() {
                     String::new()
@@ -1356,7 +1361,8 @@ impl Terminal {
             }
             Mode::OpenWith { input } => {
                 let prompt = "Open with: ";
-                let shown = safe_truncate(input, w.saturating_sub(prompt.len()));
+                let clean_input = sanitize_display_str(input);
+                let shown = safe_truncate(&clean_input, w.saturating_sub(prompt.len()));
                 queue!(
                     self.stdout,
                     SetForegroundColor(Color::Yellow),
@@ -1369,14 +1375,15 @@ impl Terminal {
             }
             _ => {
                 if let Some(msg) = status_msg {
-                    let is_error = msg.starts_with("Error:")
-                        || msg.starts_with("Failed")
-                        || msg.starts_with("Opener error");
+                    let clean_msg = sanitize_display_str(msg);
+                    let is_error = clean_msg.starts_with("Error:")
+                        || clean_msg.starts_with("Failed")
+                        || clean_msg.starts_with("Opener error");
                     let color = if is_error { Color::Red } else { Color::Yellow };
                     if is_error {
                         queue!(self.stdout, SetAttribute(Attribute::Bold))?;
                     }
-                    let shown = safe_truncate(msg, w);
+                    let shown = safe_truncate(&clean_msg, w);
                     queue!(
                         self.stdout,
                         SetForegroundColor(color),
@@ -1390,7 +1397,11 @@ impl Terminal {
                         .iter()
                         .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
                         .count();
-                    let hint = format!("Filter: /{}  ({} matches, Esc to clear)", pat, matched);
+                    let hint = sanitize_display_str(&format!(
+                        "Filter: /{}  ({} matches, Esc to clear)",
+                        pat, matched
+                    ))
+                    .into_owned();
                     let shown = safe_truncate(&hint, w);
                     queue!(
                         self.stdout,
@@ -1677,11 +1688,8 @@ impl Terminal {
             (Color::White, String::new()),
         ];
 
-        for (i, (fg, text)) in rows.iter().enumerate() {
-            if i >= box_h - 3 {
-                break;
-            }
-            let is_selected_row = i >= 2 && (i - 2) == selected;
+        let body_slots = box_h.saturating_sub(4);
+        for i in 0..body_slots {
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, (start_y + 1 + i) as u16),
@@ -1689,22 +1697,27 @@ impl Terminal {
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
             )?;
-            if is_selected_row {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(self.theme.cursor_line_bg),
-                    SetForegroundColor(*fg),
-                    SetAttribute(Attribute::Bold),
-                    Print(safe_pad_truncate(text, inner_w)),
-                    SetAttribute(Attribute::Reset),
-                    SetBackgroundColor(Color::Black)
-                )?;
+            if let Some((fg, text)) = rows.get(i) {
+                let is_selected_row = (2..5).contains(&i) && (i - 2) == selected;
+                if is_selected_row {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(self.theme.cursor_line_bg),
+                        SetForegroundColor(*fg),
+                        SetAttribute(Attribute::Bold),
+                        Print(safe_pad_truncate(text, inner_w)),
+                        SetAttribute(Attribute::Reset),
+                        SetBackgroundColor(Color::Black)
+                    )?;
+                } else {
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(*fg),
+                        Print(safe_pad_truncate(text, inner_w))
+                    )?;
+                }
             } else {
-                queue!(
-                    self.stdout,
-                    SetForegroundColor(*fg),
-                    Print(safe_pad_truncate(text, inner_w))
-                )?;
+                queue!(self.stdout, Print(" ".repeat(inner_w)))?;
             }
             queue!(
                 self.stdout,
@@ -1779,10 +1792,8 @@ impl Terminal {
             Print("┐")
         )?;
 
-        for (i, (fg, text, is_sel)) in body.iter().enumerate() {
-            if i >= box_h - 4 {
-                break;
-            }
+        let body_slots = box_h.saturating_sub(4);
+        for i in 0..body_slots {
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, (start_y + 1 + i) as u16),
@@ -1790,22 +1801,26 @@ impl Terminal {
                 SetForegroundColor(self.theme.border_color),
                 Print("│"),
             )?;
-            if *is_sel {
-                queue!(
-                    self.stdout,
-                    SetBackgroundColor(self.theme.cursor_line_bg),
-                    SetForegroundColor(*fg),
-                    SetAttribute(Attribute::Bold),
-                    Print(safe_pad_truncate(text, inner_w)),
-                    SetAttribute(Attribute::Reset),
-                    SetBackgroundColor(Color::Black)
-                )?;
+            if let Some((fg, text, is_sel)) = body.get(i) {
+                if *is_sel {
+                    queue!(
+                        self.stdout,
+                        SetBackgroundColor(self.theme.cursor_line_bg),
+                        SetForegroundColor(*fg),
+                        SetAttribute(Attribute::Bold),
+                        Print(safe_pad_truncate(text, inner_w)),
+                        SetAttribute(Attribute::Reset),
+                        SetBackgroundColor(Color::Black)
+                    )?;
+                } else {
+                    queue!(
+                        self.stdout,
+                        SetForegroundColor(*fg),
+                        Print(safe_pad_truncate(text, inner_w))
+                    )?;
+                }
             } else {
-                queue!(
-                    self.stdout,
-                    SetForegroundColor(*fg),
-                    Print(safe_pad_truncate(text, inner_w))
-                )?;
+                queue!(self.stdout, Print(" ".repeat(inner_w)))?;
             }
             queue!(
                 self.stdout,
@@ -1864,47 +1879,56 @@ impl Terminal {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let body = vec![
-            (Color::White, format!(" File   : {}", file_name), false),
-            (Color::Yellow, format!(" Reason : {}", reason), false),
-            (Color::Cyan, format!(" Editor : {}", editor), false),
-            (Color::White, String::new(), false),
-            (
+        let h = height as usize;
+        let mut body = Vec::new();
+        if h >= 12 {
+            body.push((Color::White, format!(" File   : {}", file_name), false));
+            body.push((Color::Yellow, format!(" Reason : {}", reason), false));
+            body.push((Color::Cyan, format!(" Editor : {}", editor), false));
+            body.push((Color::White, String::new(), false));
+            body.push((
                 Color::DarkGrey,
                 format!(" Not a plain text file; open in {} anyway?", editor),
                 false,
+            ));
+        } else {
+            if h >= 10 {
+                body.push((Color::White, format!(" File   : {}", file_name), false));
+            }
+            if h >= 9 {
+                body.push((Color::Yellow, format!(" Reason : {}", reason), false));
+            }
+        }
+        body.push((
+            if selected == 0 { Color::Cyan } else { Color::White },
+            format!(
+                "{} [y] Open in {} anyway",
+                if selected == 0 { ">" } else { " " },
+                editor
             ),
-            (
-                if selected == 0 { Color::Cyan } else { Color::White },
-                format!(
-                    "{} [y] Open in {} anyway",
-                    if selected == 0 { ">" } else { " " },
-                    editor
-                ),
-                selected == 0,
+            selected == 0,
+        ));
+        body.push((
+            if selected == 1 { Color::Cyan } else { Color::White },
+            format!(
+                "{} [o] Open with {} (system opener)",
+                if selected == 1 { ">" } else { " " },
+                opener
             ),
-            (
-                if selected == 1 { Color::Cyan } else { Color::White },
-                format!(
-                    "{} [o] Open with {} (system opener)",
-                    if selected == 1 { ">" } else { " " },
-                    opener
-                ),
-                selected == 1,
-            ),
-            (
-                if selected == 2 { Color::Cyan } else { Color::White },
-                format!("{} [n] Cancel", if selected == 2 { ">" } else { " " }),
-                selected == 2,
-            ),
-        ];
+            selected == 1,
+        ));
+        body.push((
+            if selected == 2 { Color::Cyan } else { Color::White },
+            format!("{} [n] Cancel", if selected == 2 { ">" } else { " " }),
+            selected == 2,
+        ));
 
         self.draw_selectable_modal(
             " Confirm Opening Non-Text File ",
             &body,
             " [y/Enter] Open in editor   [o] System opener   [n/Esc] Cancel ",
             84,
-            10,
+            7,
             width,
             height,
         )
@@ -1921,17 +1945,23 @@ impl Terminal {
         width: u16,
         height: u16,
     ) -> Result<()> {
-        let mut body: Vec<(Color, String, bool)> = Vec::with_capacity(groups.len() + 3);
-        body.push((
-            Color::Cyan,
-            format!(" Opening: {}", target_dir.display()),
-            false,
-        ));
-        body.push((
-            Color::DarkGrey,
-            " Choose which open folder group to close & replace:".to_string(),
-            false,
-        ));
+        let h = height as usize;
+        let full_len = groups.len() + 3;
+        let mut body: Vec<(Color, String, bool)> = Vec::with_capacity(full_len);
+        if h >= full_len + 3 {
+            body.push((
+                Color::Cyan,
+                format!(" Opening: {}", target_dir.display()),
+                false,
+            ));
+        }
+        if h >= full_len + 4 {
+            body.push((
+                Color::DarkGrey,
+                " Choose which open folder group to close & replace:".to_string(),
+                false,
+            ));
+        }
         for (idx, (dir, dirty)) in groups.iter().enumerate() {
             let is_sel = idx == selected;
             let marker = if is_sel { ">" } else { " " };
@@ -1954,7 +1984,9 @@ impl Terminal {
                 is_sel,
             ));
         }
-        body.push((Color::White, String::new(), false));
+        if h >= full_len + 4 {
+            body.push((Color::White, String::new(), false));
+        }
 
         self.draw_selectable_modal(
             " 4 Splits Open (:e) — Choose Group to Close ",
@@ -2790,7 +2822,7 @@ fn plan_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
 
 fn archive_choice_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
     let box_w = (width.saturating_sub(8)).min(84) as usize;
-    let box_h = 11usize.min(height as usize);
+    let box_h = 10usize.min(height as usize);
     centered_modal_rect(box_w, box_h, 24, 9, width, height)
 }
 
@@ -2821,6 +2853,31 @@ fn help_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
     centered_modal_rect(box_w, box_h, 6, 4, width, height)
 }
 
+fn confirm_open_modal_body_len(height: u16) -> usize {
+    let h = height as usize;
+    if h >= 12 {
+        8
+    } else if h >= 10 {
+        5
+    } else if h >= 9 {
+        4
+    } else {
+        3
+    }
+}
+
+fn confirm_close_group_modal_body_len(group_count: usize, height: u16) -> usize {
+    let h = height as usize;
+    let full_len = group_count + 3;
+    if h >= full_len + 4 {
+        full_len
+    } else if h >= full_len + 3 {
+        group_count + 1
+    } else {
+        group_count
+    }
+}
+
 fn active_modal_rect(
     mode: &Mode,
     pending_plan: Option<&FsPlan>,
@@ -2834,10 +2891,16 @@ fn active_modal_rect(
         Mode::ArchiveChoiceModal { .. } => pending_plan
             .and_then(|p| p.next_archive_mismatch())
             .and_then(|_| archive_choice_modal_rect(width, height)),
-        Mode::ConfirmOpenModal { .. } => selectable_modal_rect(8, 84, 10, width, height),
-        Mode::ConfirmCloseGroupModal { groups, .. } if !groups.is_empty() => {
-            selectable_modal_rect(groups.len() + 3, 84, 8, width, height)
+        Mode::ConfirmOpenModal { .. } => {
+            selectable_modal_rect(confirm_open_modal_body_len(height), 84, 7, width, height)
         }
+        Mode::ConfirmCloseGroupModal { groups, .. } if !groups.is_empty() => selectable_modal_rect(
+            confirm_close_group_modal_body_len(groups.len(), height),
+            84,
+            8,
+            width,
+            height,
+        ),
         Mode::FindModal { .. } => list_modal_rect(16, width, height),
         Mode::BookmarkModal { .. } => list_modal_rect(18, width, height),
         Mode::HelpModal { .. } => help_modal_rect(width, height),
@@ -3014,11 +3077,12 @@ impl<'a> ClippedRowWriter<'a> {
             if text.is_empty() {
                 return Ok(());
             }
+            let clean = sanitize_display_str(text);
             self.ensure_positioned()?;
             self.apply_style(style)?;
-            queue!(self.out, Print(text))?;
+            queue!(self.out, Print(clean.as_ref()))?;
             self.last_char_visible = true;
-            self.cur_x += str_display_width(text);
+            self.cur_x += str_display_width(clean.as_ref());
             return Ok(());
         }
         for ch in text.chars() {
@@ -3199,6 +3263,15 @@ fn sanitize_display_char(c: char) -> char {
     if c.is_control() { ' ' } else { c }
 }
 
+/// Sanitize a string for single-row terminal output, borrowing without allocating when clean.
+fn sanitize_display_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.chars().map(sanitize_display_char).collect())
+    }
+}
+
 /// Approximate terminal cell width of a single Unicode character (0 for combining, 2 for wide/emoji, 1 otherwise).
 fn char_display_width(c: char) -> usize {
     if c.is_control()
@@ -3256,7 +3329,8 @@ fn safe_truncate(s: &str, max_cols: usize) -> &str {
 
 /// Safely format string to exact terminal display column width with space padding or safe truncation.
 fn safe_pad_truncate(s: &str, width: usize) -> String {
-    let truncated = safe_truncate(s, width);
+    let clean = sanitize_display_str(s);
+    let truncated = safe_truncate(&clean, width);
     let used = str_display_width(truncated);
     format!("{}{}", truncated, " ".repeat(width.saturating_sub(used)))
 }
@@ -3708,6 +3782,106 @@ mod tests {
             term.plan_modal_max_scroll_with_warning(30, true),
             term.plan_modal_max_scroll(30) + 2
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_archive_choice_gapless_compact_modals_and_control_char_sanitization() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_ui_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let weird_file = temp_dir.join("ok.txt");
+        std::fs::write(&weird_file, "ok").unwrap();
+
+        let mut buf = DirectoryBuffer::load(&temp_dir, true, true).unwrap();
+        // Inject control/escape characters into a display buffer line to verify unclipped ClipRowWriter + modals sanitize them
+        let mut esc_line = crate::buffer::BufferLine::new_empty();
+        esc_line.text = "bad\x1b[31m\nname.txt".to_string();
+        buf.lines.push(esc_line);
+
+        let bookmarks = Bookmarks::default();
+        let mut term = Terminal::headless_with_size(90, 26);
+
+        // 1. ArchiveChoiceModal fills every single row inside rect (height matches drawn rows)
+        let arch_rect = archive_choice_modal_rect(90, 26).unwrap();
+        assert_eq!(arch_rect.y1 - arch_rect.y0, 10);
+        let mismatch_plan = FsPlan {
+            actions: vec![FsAction::ArchiveMismatch {
+                from: temp_dir.join("a\n\x1b[31m.zip"),
+                to: temp_dir.join("a.tar.gz"),
+                from_format: crate::engine::ArchiveFormat::Zip,
+                to_format: crate::engine::ArchiveFormat::TarGz,
+                remove_source: true,
+            }],
+        };
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &Mode::ArchiveChoiceModal {
+                    selected: 0,
+                    force: false,
+                },
+                Some(&mismatch_plan),
+                None,
+                &bookmarks,
+                temp_dir.as_path(),
+                None,
+                Some("err\x1b[31m\nmsg"),
+                0,
+            )
+            .unwrap();
+        }
+        let frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        // No raw CSI red color injection from filenames or status messages
+        assert!(!frame.contains("\x1b[31m"));
+        assert!(frame.contains("Archive Format Mismatch Warning"));
+        assert!(frame.contains("err"));
+
+        // 2. ConfirmOpenModal keeps all [y]/[o]/[n] choices visible even at tight terminal height = 8
+        let mut tight_term = Terminal::headless_with_size(80, 8);
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            tight_term
+                .render(
+                    &mut groups,
+                    0,
+                    &Mode::ConfirmOpenModal {
+                        path: weird_file.clone(),
+                        reason: "binary".to_string(),
+                        editor: "nvim".to_string(),
+                        opener: "xdg-open".to_string(),
+                        selected: 2,
+                    },
+                    None,
+                    None,
+                    &bookmarks,
+                    temp_dir.as_path(),
+                    None,
+                    None,
+                    0,
+                )
+                .unwrap();
+        }
+        let tight_frame = String::from_utf8_lossy(tight_term.last_frame_bytes()).into_owned();
+        assert!(tight_frame.contains("[y] Open in nvim anyway"));
+        assert!(tight_frame.contains("[o] Open with xdg-open"));
+        assert!(tight_frame.contains("[n] Cancel"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

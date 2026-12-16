@@ -93,26 +93,61 @@ fn execute_single_action(
 ) -> Result<()> {
     match action {
         FsAction::CreateDir { path } => {
-            if !path.exists() {
-                fs::create_dir_all(path)
-                    .with_context(|| format!("Failed to create directory: {:?}", path))?;
-                undo_log.push(UndoAction::CreatedDir(path.clone()));
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir_all(path)
+                        .with_context(|| format!("Failed to create directory: {:?}", path))?;
+                    undo_log.push(UndoAction::CreatedDir(path.clone()));
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to inspect directory: {:?}", path));
+                }
+                Ok(_) if path.is_dir() => {}
+                Ok(_) => {
+                    anyhow::bail!(
+                        "Cannot create directory {:?}: a non-directory entry already exists",
+                        path
+                    );
+                }
             }
         }
 
         FsAction::CreateFile { path } => {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create parent dirs for: {:?}", path))?;
             }
-            fs::File::create(path)
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
                 .with_context(|| format!("Failed to create file: {:?}", path))?;
             undo_log.push(UndoAction::CreatedFile(path.clone()));
         }
 
         FsAction::Rename { from, to } | FsAction::Move { from, to } => {
+            let from_info = trash_info_path_in_dir(from, trash_files_dir);
+            let to_info = trash_info_path_in_dir(to, trash_files_dir);
             move_path_safe(from, to)
                 .with_context(|| format!("Failed to move {:?} to {:?}", from, to))?;
+            if let Some(src_info) = from_info
+                && src_info.symlink_metadata().is_ok()
+            {
+                if let Some(dst_info) = to_info {
+                    if src_info != dst_info {
+                        if dst_info.symlink_metadata().is_err() {
+                            let _ = fs::rename(&src_info, &dst_info);
+                        } else {
+                            let _ = fs::remove_file(&src_info);
+                        }
+                    }
+                } else {
+                    let _ = fs::remove_file(&src_info);
+                }
+            }
             undo_log.push(UndoAction::Renamed {
                 from: from.clone(),
                 to: to.clone(),
@@ -233,7 +268,7 @@ fn remove_path_with_trash_root(
         } else {
             fs::remove_file(path).with_context(|| format!("Failed to remove file: {:?}", path))?;
         }
-        if inside_trash && let Some(info_path) = trash_info_path_for(path) {
+        if inside_trash && let Some(info_path) = trash_info_path_in_dir(path, trash_files_dir) {
             let _ = fs::remove_file(info_path);
         }
     }
@@ -243,8 +278,9 @@ fn remove_path_with_trash_root(
 /// Move a file or directory into `files_dir` following the XDG trash specification.
 fn move_to_trash(target: &Path, files_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(files_dir)?;
-    if let Some(trash_root) = files_dir.parent() {
-        fs::create_dir_all(trash_root.join("info"))?;
+    let info_dir = files_dir.parent().map(|root| root.join("info"));
+    if let Some(dir) = &info_dir {
+        fs::create_dir_all(dir)?;
     }
 
     let file_name = target
@@ -252,11 +288,18 @@ fn move_to_trash(target: &Path, files_dir: &Path) -> Result<PathBuf> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "unnamed".to_string());
 
-    // Avoid trash collisions (using symlink_metadata so broken symlinks are not overwritten)
-    let mut dest_file = files_dir.join(&file_name);
+    // Avoid trash and .trashinfo collisions (using symlink_metadata so broken symlinks are not overwritten)
+    let info_exists = |name: &str| -> bool {
+        info_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join(format!("{}.trashinfo", name)).symlink_metadata().is_ok())
+    };
+    let mut candidate_name = file_name.clone();
+    let mut dest_file = files_dir.join(&candidate_name);
     let mut counter = 1;
-    while dest_file.symlink_metadata().is_ok() {
-        dest_file = files_dir.join(format!("{}.{}", file_name, counter));
+    while dest_file.symlink_metadata().is_ok() || info_exists(&candidate_name) {
+        candidate_name = format!("{}.{}", file_name, counter);
+        dest_file = files_dir.join(&candidate_name);
         counter += 1;
     }
 
@@ -271,6 +314,22 @@ fn move_to_trash(target: &Path, files_dir: &Path) -> Result<PathBuf> {
     write_trash_info(&original_path, &dest_file);
 
     Ok(dest_file)
+}
+
+/// Compute the `.trashinfo` path when `entry` is a direct child of `trash_files_dir`.
+fn trash_info_path_in_dir(entry: &Path, trash_files_dir: &Path) -> Option<PathBuf> {
+    let parent = entry.parent()?;
+    let norm_parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+    let norm_files = trash_files_dir
+        .canonicalize()
+        .unwrap_or_else(|_| trash_files_dir.to_path_buf());
+    if norm_parent != norm_files && parent != trash_files_dir {
+        return None;
+    }
+    let trash_root = trash_files_dir.parent()?;
+    let mut info_name = entry.file_name()?.to_os_string();
+    info_name.push(".trashinfo");
+    Some(trash_root.join("info").join(info_name))
 }
 
 /// Compute the XDG `.trashinfo` path matching a trashed entry under `.../Trash/files/`.
@@ -298,7 +357,7 @@ pub(crate) fn write_trash_info(original_path: &Path, trash_file: &Path) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let info_content = format!(
-        "[Trash Info]\nPath={}\nDeletionTimestamp={}\n",
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
         percent_encode_trash_path(original_path),
         format_unix_timestamp_iso8601(secs)
     );
@@ -404,7 +463,9 @@ pub(crate) fn is_inside_trash_files_dir(path: &Path, trash_files_dir: &Path) -> 
 
 /// Copy a file, symlink, or directory tree to `to`.
 pub(crate) fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()> {
-    if let Some(parent) = to.parent() {
+    if let Some(parent) = to.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let sym_meta = fs::symlink_metadata(from)?;
@@ -413,15 +474,19 @@ pub(crate) fn copy_path_safe(from: &Path, to: &Path, is_dir: bool) -> Result<()>
         std::os::unix::fs::symlink(&target, to)?;
     } else if is_dir || sym_meta.is_dir() {
         copy_dir_recursive(from, to)?;
-    } else {
+    } else if sym_meta.is_file() {
         fs::copy(from, to)?;
+    } else {
+        anyhow::bail!("Cannot copy special file {:?}: unsupported file type", from);
     }
     Ok(())
 }
 
 /// Move a file, symlink, or directory across paths, falling back to copy+remove on EXDEV (errno 18).
 pub(crate) fn move_path_safe(from: &Path, to: &Path) -> Result<()> {
-    if let Some(parent) = to.parent() {
+    if let Some(parent) = to.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create parent dirs for: {:?}", to))?;
     }
@@ -433,14 +498,26 @@ pub(crate) fn move_path_safe(from: &Path, to: &Path) -> Result<()> {
                 std::os::unix::fs::symlink(&target, to)?;
                 fs::remove_file(from)?;
             } else if sym_meta.is_dir() {
-                copy_dir_recursive(from, to)?;
+                if let Err(copy_err) = copy_dir_recursive(from, to) {
+                    let _ = fs::remove_dir_all(to);
+                    return Err(copy_err);
+                }
                 fs::remove_dir_all(from)
                     .with_context(|| format!("Failed to remove source dir after cross-device move: {:?}", from))?;
-            } else {
-                fs::copy(from, to)
-                    .with_context(|| format!("Failed to copy file across devices: {:?} to {:?}", from, to))?;
+            } else if sym_meta.is_file() {
+                if let Err(copy_err) = fs::copy(from, to) {
+                    let _ = fs::remove_file(to);
+                    return Err(copy_err).with_context(|| {
+                        format!("Failed to copy file across devices: {:?} to {:?}", from, to)
+                    });
+                }
                 fs::remove_file(from)
                     .with_context(|| format!("Failed to remove source file after cross-device move: {:?}", from))?;
+            } else {
+                anyhow::bail!(
+                    "Cannot move special file {:?} across filesystems: unsupported file type",
+                    from
+                );
             }
         } else {
             return Err(e.into());
@@ -462,8 +539,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             std::os::unix::fs::symlink(&target, &dest_path)?;
         } else if sym_meta.is_dir() {
             copy_dir_recursive(&entry_path, &dest_path)?;
-        } else {
+        } else if sym_meta.is_file() {
             fs::copy(&entry_path, &dest_path)?;
+        } else {
+            anyhow::bail!(
+                "Cannot copy special file {:?}: unsupported file type",
+                entry_path
+            );
         }
     }
     Ok(())
@@ -547,6 +629,96 @@ mod tests {
         assert!(!files_dir.join("victim.txt.1").exists());
         assert!(!expected_info.exists());
         assert!(undo_log.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_trash_spec_deletion_date_move_cleanup_collision_and_overwrite_guards() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_exec_hardening_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let files_dir = temp_dir.join("Trash/files");
+        let info_dir = temp_dir.join("Trash/info");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&files_dir).unwrap();
+        fs::create_dir_all(&info_dir).unwrap();
+
+        // 1. write_trash_info emits XDG DeletionDate= and orphaned .trashinfo triggers .1 suffix
+        fs::write(info_dir.join("orphan.txt.trashinfo"), "stale").unwrap();
+        let src = work_dir.join("orphan.txt");
+        fs::write(&src, "data").unwrap();
+        let trashed_dest = move_to_trash(&src, &files_dir).unwrap();
+        assert_eq!(trashed_dest.file_name().unwrap(), "orphan.txt.1");
+        let info_text =
+            fs::read_to_string(info_dir.join("orphan.txt.1.trashinfo")).unwrap();
+        assert!(info_text.contains("DeletionDate="));
+        assert!(!info_text.contains("DeletionTimestamp="));
+
+        // 2. Rename inside Trash/files renames .trashinfo; Move out of Trash/files deletes .trashinfo
+        let renamed_trash = files_dir.join("renamed.txt");
+        let rename_plan = FsPlan {
+            actions: vec![FsAction::Rename {
+                from: trashed_dest.clone(),
+                to: renamed_trash.clone(),
+            }],
+        };
+        execute_plan_with_trash_root(&rename_plan, true, None, &files_dir).unwrap();
+        assert!(!info_dir.join("orphan.txt.1.trashinfo").exists());
+        assert!(info_dir.join("renamed.txt.trashinfo").exists());
+
+        let restored = work_dir.join("restored.txt");
+        let move_out_plan = FsPlan {
+            actions: vec![FsAction::Move {
+                from: renamed_trash.clone(),
+                to: restored.clone(),
+            }],
+        };
+        execute_plan_with_trash_root(&move_out_plan, true, None, &files_dir).unwrap();
+        assert!(restored.exists());
+        assert!(!info_dir.join("renamed.txt.trashinfo").exists());
+
+        // 3. Removing a file under an unrelated "files/" folder does not remove its "info/" metadata
+        let proj_files = temp_dir.join("proj/files");
+        let proj_info = temp_dir.join("proj/info");
+        fs::create_dir_all(&proj_files).unwrap();
+        fs::create_dir_all(&proj_info).unwrap();
+        let non_trash_file = proj_files.join("keep.txt");
+        let non_trash_info = proj_info.join("keep.txt.trashinfo");
+        fs::write(&non_trash_file, "x").unwrap();
+        fs::write(&non_trash_info, "keep metadata").unwrap();
+        let mut log = Vec::new();
+        remove_path_with_trash_root(&non_trash_file, false, false, &files_dir, &mut log).unwrap();
+        assert!(non_trash_info.exists());
+
+        // 4. CreateFile refuses to overwrite an existing file, and Undo reapply refuses overwrite
+        fs::write(&restored, "important").unwrap();
+        let create_existing = FsPlan {
+            actions: vec![FsAction::CreateFile {
+                path: restored.clone(),
+            }],
+        };
+        assert!(execute_plan_with_trash_root(&create_existing, false, None, &files_dir).is_err());
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "important");
+
+        let colliding_dst = work_dir.join("dst.txt");
+        fs::write(&colliding_dst, "keep_dst").unwrap();
+        let redo_rename = UndoAction::Renamed {
+            from: restored.clone(),
+            to: colliding_dst.clone(),
+        };
+        assert!(redo_rename.reapply().is_err());
+        assert_eq!(fs::read_to_string(&colliding_dst).unwrap(), "keep_dst");
+
+        let occupied_trash = files_dir.join("occupied.txt");
+        fs::write(&occupied_trash, "keep_trash").unwrap();
+        let redo_trash = UndoAction::Trashed {
+            original_path: restored.clone(),
+            trash_path: occupied_trash.clone(),
+        };
+        assert!(redo_trash.reapply().is_err());
+        assert_eq!(fs::read_to_string(&occupied_trash).unwrap(), "keep_trash");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

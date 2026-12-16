@@ -224,21 +224,31 @@ impl FindSession {
         let mut got_entries = false;
         let mut state_changed = false;
 
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                FindScanMsg::Batch(mut batch) => {
+        let mut disconnected = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(FindScanMsg::Batch(mut batch)) => {
                     if !batch.is_empty() {
                         self.entries.append(&mut batch);
                         got_entries = true;
                         state_changed = true;
                     }
                 }
-                FindScanMsg::Done { truncated } => {
+                Ok(FindScanMsg::Done { truncated }) => {
                     self.scanning = false;
                     self.truncated = truncated;
                     state_changed = true;
                 }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
+        }
+        if disconnected && self.scanning {
+            self.scanning = false;
+            state_changed = true;
         }
 
         if got_entries {
@@ -299,12 +309,16 @@ impl FindSession {
     }
 }
 
-/// Convert a background `ignore::DirEntry` under `root` into a [`FindEntry`].
-fn dir_entry_to_find_entry(root: &std::path::Path, dent: &DirEntry) -> Option<FindEntry> {
+/// Convert a background `ignore::DirEntry` under `walk_root` into a [`FindEntry`] rooted at `root`.
+fn dir_entry_to_find_entry(
+    root: &std::path::Path,
+    walk_root: &std::path::Path,
+    dent: &DirEntry,
+) -> Option<FindEntry> {
     if dent.depth() == 0 {
         return None;
     }
-    let rel = dent.path().strip_prefix(root).ok()?;
+    let rel = dent.path().strip_prefix(walk_root).ok()?;
     let rel_path = rel.to_string_lossy().replace('\\', "/");
     if rel_path.is_empty() {
         return None;
@@ -322,9 +336,15 @@ fn dir_entry_to_find_entry(root: &std::path::Path, dent: &DirEntry) -> Option<Fi
         _ => FindEntryKind::File,
     };
 
+    let abs_path = if root == walk_root {
+        dent.path().to_path_buf()
+    } else {
+        root.join(rel)
+    };
+
     Some(FindEntry {
         rel_path,
-        abs_path: dent.path().to_path_buf(),
+        abs_path,
         kind,
         depth: dent.depth().saturating_sub(1),
     })
@@ -345,7 +365,17 @@ fn spawn_finder_walk(
         let total_sent = Arc::new(AtomicUsize::new(0));
         let truncated = Arc::new(AtomicBool::new(false));
 
-        let mut builder = WalkBuilder::new(&root);
+        // Canonicalize only when `root` itself is a symlinked directory so WalkBuilder descends
+        // while still keeping `follow_links(false)` inside the tree.
+        let walk_root = if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
+            && root.is_dir()
+        {
+            fs::canonicalize(&root).unwrap_or_else(|_| root.clone())
+        } else {
+            root.clone()
+        };
+
+        let mut builder = WalkBuilder::new(&walk_root);
         builder
             .hidden(!show_hidden)
             .git_ignore(respect_ignore)
@@ -363,6 +393,7 @@ fn spawn_finder_walk(
             let total_sent = Arc::clone(&total_sent);
             let truncated = Arc::clone(&truncated);
             let root = root.clone();
+            let walk_root = walk_root.clone();
 
             Box::new(move |res| {
                 if cancelled.load(Ordering::Relaxed) {
@@ -371,7 +402,7 @@ fn spawn_finder_walk(
                 let Ok(dent) = res else {
                     return WalkState::Continue;
                 };
-                if let Some(entry) = dir_entry_to_find_entry(&root, &dent) {
+                if let Some(entry) = dir_entry_to_find_entry(&root, &walk_root, &dent) {
                     let prev = total_sent.fetch_add(1, Ordering::Relaxed);
                     if prev >= MAX_FIND_ENTRIES {
                         truncated.store(true, Ordering::Relaxed);
@@ -681,5 +712,48 @@ mod tests {
         assert!(!all_paths.iter().any(|p| p.starts_with(".git/")));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_finder_disconnect_stops_scanning_and_symlink_root_walks() {
+        let (tx, rx) = mpsc::channel();
+        let mut disconnected_session = FindSession {
+            root: PathBuf::from("/tmp"),
+            entries: Vec::new(),
+            matches: Vec::new(),
+            scanning: true,
+            truncated: false,
+            rx,
+            _scan_handle: FindScanHandle {
+                cancelled: Arc::new(AtomicBool::new(true)),
+            },
+        };
+        drop(tx);
+        assert!(disconnected_session.drain_messages("", FindFilter::All));
+        assert!(!disconnected_session.scanning);
+
+        #[cfg(unix)]
+        {
+            let temp_dir =
+                std::env::temp_dir().join(format!("euler_finder_sym_root_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&temp_dir);
+            let real_root = temp_dir.join("real_root");
+            let sym_root = temp_dir.join("sym_root");
+            fs::create_dir_all(&real_root).unwrap();
+            fs::write(real_root.join("inside.rs"), "fn main() {}").unwrap();
+            std::os::unix::fs::symlink(&real_root, &sym_root).unwrap();
+
+            let mut sym_session =
+                FindSession::start(sym_root.clone(), true, false, "", FindFilter::All);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while sym_session.scanning && Instant::now() < deadline {
+                sym_session.drain_messages("", FindFilter::All);
+                thread::sleep(Duration::from_millis(10));
+            }
+            sym_session.drain_messages("", FindFilter::All);
+            assert!(!sym_session.scanning);
+            assert!(sym_session.entries.iter().any(|e| e.rel_path == "inside.rs"));
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
     }
 }

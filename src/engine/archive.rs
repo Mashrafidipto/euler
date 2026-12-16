@@ -157,6 +157,28 @@ fn find_command_in_path(bin: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
+/// Resolve `path`'s parent directory canonically while preserving the final filename component.
+fn absolutize_preserving_leaf(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path
+            .canonicalize()
+            .unwrap_or_else(|_| path.to_path_buf());
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_parent) = parent.canonicalize() {
+        return canon_parent.join(file_name);
+    }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return cwd.join(path);
+    }
+    path.to_path_buf()
+}
+
 /// Create a temporary staging path next to `target` for atomic archive operations.
 fn make_staging_path(target: &Path, suffix: &str) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -273,9 +295,7 @@ pub fn extract_archive(
         );
     }
 
-    let abs_archive = archive
-        .canonicalize()
-        .unwrap_or_else(|_| archive.to_path_buf());
+    let abs_archive = absolutize_preserving_leaf(archive);
     let staging_dir = make_staging_path(dest_dir, "extract");
     fs::create_dir_all(&staging_dir)
         .with_context(|| format!("Failed to create staging directory {:?}", staging_dir))?;
@@ -286,7 +306,9 @@ pub fn extract_archive(
         return Err(e);
     }
 
-    if let Some(parent) = dest_dir.parent() {
+    if let Some(parent) = dest_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     fs::rename(&staging_dir, dest_dir)
@@ -406,10 +428,12 @@ fn extract_into_dir(
             let out_file_path = staging_dir.join(inner_name);
             let out_file = File::create(&out_file_path)
                 .with_context(|| format!("Failed to create {:?}", out_file_path))?;
+            let in_file = File::open(archive)
+                .with_context(|| format!("Failed to open archive {:?}", archive))?;
 
             let output = Command::new(bin)
-                .args(["-dc", &arch_str])
-                .stdin(Stdio::null())
+                .arg("-dc")
+                .stdin(Stdio::from(in_file))
                 .stdout(Stdio::from(out_file))
                 .stderr(Stdio::piped())
                 .output()
@@ -471,11 +495,10 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
         );
     }
 
-    let abs_source = source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
-
-    if abs_source.is_dir() {
+    if source.is_dir() {
+        let abs_source = source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf());
         if matches!(fmt, ArchiveFormat::Gz | ArchiveFormat::Xz | ArchiveFormat::Zst) {
             bail!(
                 "Cannot compress directory {:?} directly with single-file format; use .tar.gz / .tar.xz / .tar.zst",
@@ -506,6 +529,7 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
 
         compress_entries_to_archive(&entry_names, &abs_source, archive_path, fmt)
     } else {
+        let abs_source = absolutize_preserving_leaf(source);
         let src_parent = abs_source.parent().unwrap_or_else(|| Path::new("."));
         let src_name = abs_source
             .file_name()
@@ -560,14 +584,19 @@ fn compress_entries_to_archive(
     archive_path: &Path,
     fmt: ArchiveFormat,
 ) -> Result<()> {
-    if let Some(parent) = archive_path.parent() {
+    if let Some(parent) = archive_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
 
-    let abs_parent = archive_path
+    let parent_for_canon = archive_path
         .parent()
-        .and_then(|p| p.canonicalize().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let abs_parent = parent_for_canon
+        .canonicalize()
+        .unwrap_or_else(|_| parent_for_canon.to_path_buf());
     let abs_archive_path = abs_parent.join(
         archive_path
             .file_name()
@@ -675,9 +704,11 @@ fn compress_entries_to_archive(
             }
             let out_file = File::create(&staging_archive)
                 .with_context(|| format!("Failed to create {:?}", staging_archive))?;
+            let in_file = File::open(&single_path)
+                .with_context(|| format!("Failed to open source {:?}", single_path))?;
             let output = Command::new(bin)
-                .args(["-c", &single_path.to_string_lossy()])
-                .stdin(Stdio::null())
+                .arg("-c")
+                .stdin(Stdio::from(in_file))
                 .stdout(Stdio::from(out_file))
                 .stderr(Stdio::piped())
                 .output()
@@ -858,5 +889,46 @@ mod tests {
         assert!(!dest.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_archive_relative_dest_and_symlink_gz_name() {
+        let abs = absolutize_preserving_leaf(Path::new("rel.zip"));
+        assert!(abs.is_absolute());
+        assert_eq!(abs.file_name().unwrap(), "rel.zip");
+
+        #[cfg(unix)]
+        {
+            let temp_dir = std::env::temp_dir()
+                .join(format!("euler_arch_symlink_gz_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&temp_dir);
+            fs::create_dir_all(&temp_dir).unwrap();
+
+            let raw = temp_dir.join("raw.txt");
+            fs::write(&raw, "hello symlink gz").unwrap();
+            let real_gz = temp_dir.join("blob.gz");
+            compress_to_archive(&raw, &real_gz, ArchiveFormat::Gz).unwrap();
+
+            let link_gz = temp_dir.join("friendly.txt.gz");
+            std::os::unix::fs::symlink(&real_gz, &link_gz).unwrap();
+
+            let out_dir = temp_dir.join("unpacked");
+            extract_archive(&link_gz, &out_dir, ArchiveFormat::Gz, None).unwrap();
+            assert_eq!(
+                fs::read_to_string(out_dir.join("friendly.txt")).unwrap(),
+                "hello symlink gz"
+            );
+
+            // Symlink source keeps symlink leaf name inside .gz
+            let alias_txt = temp_dir.join("alias.txt");
+            std::os::unix::fs::symlink(&raw, &alias_txt).unwrap();
+            let alias_zip = temp_dir.join("alias.zip");
+            compress_to_archive(&alias_txt, &alias_zip, ArchiveFormat::Zip).unwrap();
+            let out_zip = temp_dir.join("out_zip");
+            extract_archive(&alias_zip, &out_zip, ArchiveFormat::Zip, None).unwrap();
+            assert!(out_zip.join("alias.txt").exists());
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
     }
 }
