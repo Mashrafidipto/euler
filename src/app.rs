@@ -6,11 +6,13 @@ use crate::bookmarks::Bookmarks;
 use crate::buffer::dir_buffer::normalize_lexical_path;
 use crate::buffer::{compute_filtered_rows, BufferLine, DirectoryBuffer, FilteredRow};
 use crate::config::{expand_tilde, resolve_home_dir, Config};
-use crate::engine::executor::{format_system_time_utc, resolve_trash_files_dir};
+use crate::engine::executor::{
+    execute_plan_with_trash_root, format_system_time_utc, resolve_trash_files_dir,
+};
 use crate::engine::{
     archive::{is_executable_file, strip_archive_extension},
-    compute_diff_actions, execute_plan_with_terminal, finalize_plan_actions,
-    ArchiveResolutionChoice, FindFilter, FindSession, FsAction, FsPlan, UndoAction,
+    compute_diff_actions, finalize_plan_actions, ArchiveResolutionChoice, FindFilter, FindSession,
+    FsAction, FsPlan, UndoAction,
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
@@ -558,6 +560,7 @@ impl App {
             if needs_render {
                 terminal.cursorline = self.config.cursorline;
                 let total_dirty = self.dirty_dir_count();
+                let trash_dir = self.active_trash_files_dir();
                 let filter_view = self
                     .current_filter_query()
                     .map(str::to_string)
@@ -601,6 +604,7 @@ impl App {
                     self.pending_plan.as_ref(),
                     self.find_session.as_ref(),
                     &self.bookmarks,
+                    &trash_dir,
                     active_filter_ref,
                     status_msg.as_deref(),
                     total_dirty,
@@ -2943,6 +2947,7 @@ impl App {
     }
 
     /// Route a pending `FsPlan` through archive mismatch prompts, deletion confirmation, or direct execution.
+    /// Deletions inside XDG Trash `files/` are permanent and always prompt with the diff warning.
     fn commit_or_prompt_plan(
         &mut self,
         plan: FsPlan,
@@ -2950,6 +2955,8 @@ impl App {
         quit_after: bool,
         terminal: Option<&mut Terminal>,
     ) -> Result<()> {
+        let trash_dir = self.active_trash_files_dir();
+        let has_trash_deletions = plan.has_trash_deletions(&trash_dir);
         if plan.is_empty() {
             if quit_after {
                 self.should_quit = true;
@@ -2964,7 +2971,9 @@ impl App {
                 selected: 0,
                 force,
             };
-        } else if plan.has_deletions() && self.config.confirm_diff && !force {
+        } else if has_trash_deletions
+            || (plan.has_deletions() && self.config.confirm_diff && !force)
+        {
             self.pending_plan = Some(plan);
             self.quit_after_confirm = quit_after;
             self.mode = Mode::ConfirmModal { scroll: 0 };
@@ -3043,11 +3052,14 @@ impl App {
 
     /// Clamp and advance modal scroll offset by `delta` lines within `self.pending_plan`.
     fn scroll_plan_modal(&self, scroll: usize, delta: isize, terminal: &Terminal) -> usize {
-        let len = self.pending_plan.as_ref().map_or(0, |p| p.len());
-        if len == 0 {
+        let Some(plan) = self.pending_plan.as_ref() else {
+            return 0;
+        };
+        if plan.is_empty() {
             return 0;
         }
-        let max_scroll = terminal.plan_modal_max_scroll(len);
+        let has_trash_warning = plan.has_trash_deletions(&self.active_trash_files_dir());
+        let max_scroll = terminal.plan_modal_max_scroll_with_warning(plan.len(), has_trash_warning);
         Self::advance_scroll(scroll, delta, max_scroll)
     }
 
@@ -3366,16 +3378,19 @@ impl App {
         self.open_dir_in_split_or_prompt(target_dir)
     }
 
+    /// Active XDG Trash `files/` directory (respecting `trash_files_override` in unit tests).
+    fn active_trash_files_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = &self.trash_files_override {
+            return dir.clone();
+        }
+        resolve_trash_files_dir()
+    }
+
     /// Handle `:trash` / `:tr`: open `$XDG_DATA_HOME/Trash/files` (or `~/.local/share/Trash/files`)
     /// in a pane group so trashed entries behave like any regular directory.
     fn handle_trash_command(&mut self) -> Result<()> {
-        #[cfg(test)]
-        let trash_files = self
-            .trash_files_override
-            .clone()
-            .unwrap_or_else(resolve_trash_files_dir);
-        #[cfg(not(test))]
-        let trash_files = resolve_trash_files_dir();
+        let trash_files = self.active_trash_files_dir();
         if let Err(e) = std::fs::create_dir_all(&trash_files) {
             self.set_status(format!(
                 "Error: cannot open trash '{}': {}",
@@ -5144,8 +5159,13 @@ impl App {
         terminal: Option<&mut Terminal>,
     ) -> Result<()> {
         let count = plan.len();
-        let undo_batch = match execute_plan_with_terminal(&plan, self.config.trash_deletes, terminal)
-        {
+        let trash_dir = self.active_trash_files_dir();
+        let undo_batch = match execute_plan_with_trash_root(
+            &plan,
+            self.config.trash_deletes,
+            terminal,
+            &trash_dir,
+        ) {
             Ok(batch) => batch,
             Err(err) => {
                 if let Some(partial) = err.downcast_ref::<crate::engine::PartialExecutionError>()
@@ -10380,6 +10400,112 @@ mod tests {
         assert!(app.status_msg.is_none());
         assert!(!app.expire_status_if_needed());
         assert_eq!(app.next_poll_duration(), Duration::from_secs(60));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_trash_deletion_always_shows_diff_and_permanent_warning() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_trash_perm_confirm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let work_dir = temp_dir.join("work");
+        let trash_root = temp_dir.join("xdg_data/Trash");
+        let trash_files = trash_root.join("files");
+        let trash_info = trash_root.join("info");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&trash_files).unwrap();
+        fs::create_dir_all(&trash_info).unwrap();
+
+        let trashed_a = trash_files.join("alpha.txt");
+        let trashed_b = trash_files.join("beta.txt");
+        let info_a = trash_info.join("alpha.txt.trashinfo");
+        let info_b = trash_info.join("beta.txt.trashinfo");
+        fs::write(&trashed_a, "bye a").unwrap();
+        fs::write(&trashed_b, "bye b").unwrap();
+        fs::write(&info_a, "[Trash Info]\nPath=/tmp/alpha.txt\n").unwrap();
+        fs::write(&info_b, "[Trash Info]\nPath=/tmp/beta.txt\n").unwrap();
+
+        let mut term = Terminal::headless();
+        // Disable confirm_diff intentionally to verify Trash deletions ALWAYS prompt
+        let cfg = Config {
+            confirm_diff: false,
+            ..Config::default()
+        };
+        let mut app = App::new(&work_dir, cfg).unwrap();
+        app.trash_files_override = Some(trash_files.clone());
+
+        // Non-Trash deletion with confirm_diff: false still commits immediately on :w
+        let work_file = work_dir.join("normal.txt");
+        fs::write(&work_file, "work").unwrap();
+        app.reload_clean_columns();
+        let norm_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "normal.txt")
+            .unwrap();
+        app.move_cursor_row(norm_pos);
+        app.active_buffer_mut().delete_line();
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Open Trash pane via :trash and delete alpha.txt
+        app.execute_colon_command("trash", &mut term).unwrap();
+        let a_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "alpha.txt")
+            .unwrap();
+        app.move_cursor_row(a_pos);
+        app.active_buffer_mut().delete_line();
+
+        // 1. Even with confirm_diff: false, ':w' MUST show ConfirmModal with permanent Trash warning
+        app.execute_colon_command("w", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { scroll: 0 }));
+        let plan = app.pending_plan.as_ref().unwrap();
+        assert!(plan.has_trash_deletions(&app.active_trash_files_dir()));
+        assert!(trashed_a.exists());
+
+        // Aborting leaves trashed file + .trashinfo intact
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(trashed_a.exists());
+        assert!(info_a.exists());
+
+        // 2. Even ':w!' MUST show ConfirmModal before permanently deleting from Trash
+        app.execute_colon_command("w!", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { scroll: 0 }));
+        assert!(trashed_a.exists());
+
+        // Confirming 'y' permanently deletes file + .trashinfo (not moved back to Trash, not restorable)
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term)
+            .unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!trashed_a.exists());
+        assert!(!info_a.exists());
+        assert!(trashed_b.exists());
+
+        // 3. ':wq' on Trash deletion with confirm_diff: false also prompts ConfirmModal before quitting
+        let b_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "beta.txt")
+            .unwrap();
+        app.move_cursor_row(b_pos);
+        app.active_buffer_mut().delete_line();
+        app.execute_colon_command("wq", &mut term).unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { scroll: 0 }));
+        assert!(!app.should_quit);
+        assert!(trashed_b.exists());
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')), &mut term)
+            .unwrap();
+        assert!(app.should_quit);
+        assert!(!trashed_b.exists());
+        assert!(!info_b.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -56,6 +56,7 @@ When `:d`, `:w`, or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/ap
 - **Deletes:**
   - Uses `fs::symlink_metadata(path)` so broken symlinks are not skipped.
   - When `config.trash_deletes` is `true` (default), resolves `$XDG_DATA_HOME/Trash` (or `~/.local/share/Trash`, ignoring empty/whitespace env values), captures the canonicalized pre-move source path, moves items with collision-avoidance suffixes (`.1`, `.2`, ...), and writes an XDG-compliant `.trashinfo` file under `info/` with a percent-encoded `Path=` and `YYYY-MM-DDThh:mm:ss` timestamp.
+  - When committing changes inside XDG Trash `files/` (any `FsAction::Delete` or source-removing archive action under `Trash/files/`), `commit_or_prompt_plan` **always** opens `ConfirmModal` (even with `confirm_diff: false` or `:w!`), and both `:d` and `ConfirmModal` display a permanent-deletion warning banner (`[PERM]`) before removing items and their matching `.trashinfo` files permanently.
   - When `config.trash_deletes` is `false`, permanently deletes via `fs::remove_dir_all` / `fs::remove_file`.
 
 ---

@@ -3,6 +3,7 @@
 use super::archive::{
     is_archive_format_mismatch, is_compress_transition, is_extract_transition, ArchiveFormat,
 };
+use super::executor::is_inside_trash_files_dir;
 use crate::buffer::{dir_buffer::normalize_lexical_path, BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -196,6 +197,29 @@ impl FsAction {
             }
         }
     }
+
+    /// Return `true` when committing this action will permanently remove an entry inside `trash_files_dir`.
+    pub fn is_permanent_trash_deletion(&self, trash_files_dir: &Path) -> bool {
+        match self {
+            FsAction::Delete { path, .. } => is_inside_trash_files_dir(path, trash_files_dir),
+            FsAction::Extract {
+                archive,
+                remove_source: true,
+                ..
+            } => is_inside_trash_files_dir(archive, trash_files_dir),
+            FsAction::Compress {
+                source,
+                remove_source: true,
+                ..
+            } => is_inside_trash_files_dir(source, trash_files_dir),
+            FsAction::ConvertArchive {
+                from,
+                remove_source: true,
+                ..
+            } => is_inside_trash_files_dir(from, trash_files_dir),
+            _ => false,
+        }
+    }
 }
 
 /// A collection of ordered filesystem actions.
@@ -218,6 +242,13 @@ impl FsPlan {
     /// Whether this plan contains any file or directory deletion actions.
     pub fn has_deletions(&self) -> bool {
         self.actions.iter().any(|a| matches!(a, FsAction::Delete { .. }))
+    }
+
+    /// Whether this plan permanently deletes any entry inside `trash_files_dir`.
+    pub fn has_trash_deletions(&self, trash_files_dir: &Path) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a.is_permanent_trash_deletion(trash_files_dir))
     }
 
     /// Whether any action still needs the user to resolve an archive-to-archive format mismatch.

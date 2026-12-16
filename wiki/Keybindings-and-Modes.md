@@ -115,11 +115,11 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
 | `:bm` / `:bookmark[s]` | Open the separated Folders / Files Bookmark Menu (`BookmarkModal`) |
 | `:close[!] [n]` / `:clo[!] [n]` / `:bd[!] [n]` | Close the active (or `1..=4` numbered) `:e` split group without quitting Euler; warns if dirty unless `!` is appended, and refuses on the last remaining group |
 | `:d` / `:diff` | Preview all pending filesystem changes across dirty columns without writing to disk |
-| `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` if deletions exist and `confirm_diff: true` |
-| `:w!` | Force commit all changes across all dirty columns without confirmation |
+| `:w` / `:write` | Compute diff across all dirty columns; commit immediately, or open `ConfirmModal` when `confirm_diff: true` on deletions or whenever deleting from XDG Trash |
+| `:w!` | Force commit all changes without confirmation (still opens `ConfirmModal` with permanent-deletion warning when deleting inside XDG Trash) |
 | `:q` / `:quit` | Quit Euler (blocked with status warning if any column is dirty) |
 | `:q!` | Force quit immediately, discarding uncommitted edits |
-| `:wq` / `:x` | Save all dirty columns (prompting only on deletions if `confirm_diff: true`) and quit |
+| `:wq` / `:x` | Save all dirty columns (prompting on deletions when `confirm_diff: true`, and always prompting on permanent XDG Trash deletions) and quit |
 | `:find [query]` | Open recursive fuzzy Finder (`[All]`), optionally pre-filled with `[query]` |
 | `:!<cmd>` | Run `<cmd>` via `$SHELL -c` in the active directory and pause for `<Enter>` |
 | `:!` / `:sh` / `:shell` | Open an interactive `$SHELL` in the active directory |
@@ -138,8 +138,8 @@ Type characters to incrementally filter all visible columns (`Flash: <query>`); 
   - `Ctrl-h` toggles hidden dotfiles and `.gitignore` filtering.
   - `Backspace` / `Ctrl-w` / `Ctrl-u` delete character / delete previous word / clear query.
   - `<Enter>` jumps Euler's columns directly to the item (preserving stashed dirty panes); `Ctrl-o` jumps and immediately opens (`$EDITOR` / enter directory); `Esc` closes.
-- **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u`; press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
-- **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list.
+- **Pending Diff Modal (`DiffModal`, `:d` / `:diff`):** Scroll pending changes with `j` / `k` or `Ctrl-d` / `Ctrl-u` (shows a permanent-deletion warning banner and `[PERM]` badge when deleting items inside XDG Trash); press `w` to apply changes (`:w` flow), or `Esc`, `q`, or `<Enter>` to close without writing to disk.
+- **Diff Confirmation Modal (`ConfirmModal`):** `y` or `<Enter>` applies the `FsPlan`; `n`, `q`, or `Esc` aborts; `j` / `k` or `Ctrl-d` / `Ctrl-u` scrolls the action list (always shown with a permanent-deletion warning when deleting entries inside XDG Trash, regardless of `confirm_diff` or `:w!`).
 - **Non-Text Open Confirmation Modal (`ConfirmOpenModal`):** Triggered when pressing `l` on a binary file, PDF, archive, media file, or special file with an editor configured; press `y` (or `<Enter>` on the default option) to open in `$EDITOR`, `o` or `x` to open with `config.opener` (`xdg-open`), `j` / `k` (`Ctrl-n` / `Ctrl-p`) to switch choices, or `n` / `q` / `Esc` to cancel.
 - **Close Group Confirmation Modal (`ConfirmCloseGroupModal`):** Triggered by `:e`, `:trash`/`:tr`, or Bookmark Menu folder/parent-dir opens when 4 workspace groups are already open, listing all 4 open groups (`1..=4`) and their unsaved pane counts; press `1`-`4` directly or `j` / `k` (`Ctrl-n` / `Ctrl-p`) + `<Enter>` / `y` to close the chosen group and open the new folder, or `n` / `q` / `Esc` to abort.
 - **Archive Format Mismatch Modal (`ArchiveChoiceModal`):** Shown when renaming/copying an archive to a different archive extension (e.g. `f1.tar.gz` → `f1.zip`). Press `1` to convert format, `2` to wrap the archive inside the new archive, `r` for plain rename/copy, `j` / `k` + `<Enter>` to select, or `n` / `q` / `Esc` to cancel.

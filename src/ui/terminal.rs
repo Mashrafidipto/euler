@@ -3,7 +3,9 @@
 use super::theme::Theme;
 use crate::bookmarks::Bookmarks;
 use crate::buffer::{DirectoryBuffer, FilteredRow};
-use crate::engine::{archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsPlan};
+use crate::engine::{
+    archive::strip_archive_extension, FindEntryKind, FindFilter, FindSession, FsAction, FsPlan,
+};
 use crate::input::{
     per_cursor_selection_range, visual_char_range_for_row, BookmarkTab, FileProperties, FlashMatch,
     Mode, PropertyTone,
@@ -200,9 +202,19 @@ impl Terminal {
 
     /// Maximum valid scroll offset for the diff/confirm modal at the current terminal height.
     pub fn plan_modal_max_scroll(&self, item_count: usize) -> usize {
+        self.plan_modal_max_scroll_with_warning(item_count, false)
+    }
+
+    /// Maximum valid scroll offset for the diff/confirm modal, accounting for the permanent-deletion banner.
+    pub fn plan_modal_max_scroll_with_warning(
+        &self,
+        item_count: usize,
+        has_trash_warning: bool,
+    ) -> usize {
         let (_, height) = self.size();
         let box_h = (height.saturating_sub(6)).min(24) as usize;
-        let list_h = box_h.saturating_sub(4).max(1);
+        let warning_rows = plan_modal_warning_rows(box_h, has_trash_warning);
+        let list_h = box_h.saturating_sub(4 + warning_rows).max(1);
         item_count.saturating_sub(list_h)
     }
 
@@ -250,6 +262,7 @@ impl Terminal {
         pending_plan: Option<&FsPlan>,
         find_session: Option<&FindSession>,
         bookmarks: &Bookmarks,
+        trash_files_dir: &std::path::Path,
         active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
         total_dirty: usize,
@@ -270,6 +283,7 @@ impl Terminal {
             pending_plan,
             find_session,
             bookmarks,
+            trash_files_dir,
             active_filter,
             status_msg,
             total_dirty,
@@ -293,6 +307,7 @@ impl Terminal {
         pending_plan: Option<&FsPlan>,
         find_session: Option<&FindSession>,
         bookmarks: &Bookmarks,
+        trash_files_dir: &std::path::Path,
         active_filter: Option<(&str, &[FilteredRow])>,
         status_msg: Option<&str>,
         total_dirty: usize,
@@ -386,11 +401,18 @@ impl Terminal {
         match mode {
             Mode::ConfirmModal { scroll } => {
                 if let Some(plan) = pending_plan {
+                    let has_trash_warning = plan.has_trash_deletions(trash_files_dir);
+                    let title = if has_trash_warning {
+                        " WARNING: Permanent Deletion from Trash (:w) "
+                    } else {
+                        " Confirm Filesystem Changes Across Directories (:w) "
+                    };
                     self.draw_plan_modal(
                         plan,
                         *scroll,
-                        " Confirm Filesystem Changes Across Directories (:w) ",
+                        title,
                         " [y / Enter] Apply all changes     [n / Esc] Cancel ",
+                        trash_files_dir,
                         width,
                         height,
                     )?;
@@ -432,16 +454,26 @@ impl Terminal {
             Mode::DiffModal { scroll } => {
                 if let Some(plan) = pending_plan {
                     let plural = if plan.len() == 1 { "" } else { "s" };
-                    let title = format!(
-                        " Pending Diff & Changes (:d) — {} action{} ",
-                        plan.len(),
-                        plural
-                    );
+                    let has_trash_warning = plan.has_trash_deletions(trash_files_dir);
+                    let title = if has_trash_warning {
+                        format!(
+                            " Pending Diff (:d) — {} action{} [PERMANENT TRASH DELETE] ",
+                            plan.len(),
+                            plural
+                        )
+                    } else {
+                        format!(
+                            " Pending Diff & Changes (:d) — {} action{} ",
+                            plan.len(),
+                            plural
+                        )
+                    };
                     self.draw_plan_modal(
                         plan,
                         *scroll,
                         &title,
                         " [j/k] Scroll   [w] Apply (:w)   [q / Esc / Enter] Close ",
+                        trash_files_dir,
                         width,
                         height,
                     )?;
@@ -1380,12 +1412,14 @@ impl Terminal {
     }
 
     /// Draw scrollable FsPlan modal for `:w` confirmation or `:d` pending-diff inspection.
+    #[allow(clippy::too_many_arguments)]
     fn draw_plan_modal(
         &mut self,
         plan: &FsPlan,
         scroll: usize,
         title_raw: &str,
         footer_raw: &str,
+        trash_files_dir: &std::path::Path,
         width: u16,
         height: u16,
     ) -> Result<()> {
@@ -1396,6 +1430,8 @@ impl Terminal {
         let box_h = rect.y1 - rect.y0;
         let start_x = rect.x0;
         let start_y = rect.y0;
+        let has_trash_warning = plan.has_trash_deletions(trash_files_dir);
+        let warning_rows = plan_modal_warning_rows(box_h, has_trash_warning);
 
         let title = safe_truncate(title_raw, box_w - 2);
 
@@ -1404,15 +1440,51 @@ impl Terminal {
             self.stdout,
             MoveTo(start_x as u16, start_y as u16),
             SetBackgroundColor(Color::Black),
-            SetForegroundColor(self.theme.border_color),
+            SetForegroundColor(if has_trash_warning {
+                Color::Red
+            } else {
+                self.theme.border_color
+            }),
             Print("┌"),
             Print(format!("{:─^width$}", title, width = box_w - 2)),
             Print("┐")
         )?;
 
-        let list_h = box_h.saturating_sub(4);
+        if warning_rows >= 1 {
+            let warn = safe_pad_truncate(
+                " ! WARNING: Deleting from Trash is PERMANENT and cannot be undone!",
+                box_w - 2,
+            );
+            queue!(
+                self.stdout,
+                MoveTo(start_x as u16, (start_y + 1) as u16),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│"),
+                SetBackgroundColor(Color::DarkRed),
+                SetForegroundColor(Color::White),
+                SetAttribute(Attribute::Bold),
+                Print(warn),
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(Color::Black),
+                SetForegroundColor(self.theme.border_color),
+                Print("│")
+            )?;
+            if warning_rows == 2 {
+                queue!(
+                    self.stdout,
+                    MoveTo(start_x as u16, (start_y + 2) as u16),
+                    SetForegroundColor(self.theme.border_color),
+                    Print("├"),
+                    Print("─".repeat(box_w - 2)),
+                    Print("┤")
+                )?;
+            }
+        }
+
+        let list_h = box_h.saturating_sub(4 + warning_rows);
         let clamped_scroll = scroll.min(plan.len().saturating_sub(list_h.max(1)));
-        let items: Vec<&crate::engine::FsAction> = plan
+        let items: Vec<&FsAction> = plan
             .actions
             .iter()
             .skip(clamped_scroll)
@@ -1420,20 +1492,31 @@ impl Terminal {
             .collect();
 
         for (i, action) in items.iter().enumerate() {
-            let row = start_y + 1 + i;
+            let row = start_y + 1 + warning_rows + i;
+            let is_perm_trash = action.is_permanent_trash_deletion(trash_files_dir);
             let badge_color = match action {
-                crate::engine::FsAction::CreateFile { .. }
-                | crate::engine::FsAction::CreateDir { .. }
-                | crate::engine::FsAction::Copy { .. } => self.theme.create_color,
-                crate::engine::FsAction::Rename { .. } => self.theme.rename_color,
-                crate::engine::FsAction::Move { .. }
-                | crate::engine::FsAction::Extract { .. }
-                | crate::engine::FsAction::Compress { .. }
-                | crate::engine::FsAction::ConvertArchive { .. } => self.theme.move_color,
-                crate::engine::FsAction::ArchiveMismatch { .. } => Color::Yellow,
-                crate::engine::FsAction::Delete { .. } => self.theme.delete_color,
+                FsAction::CreateFile { .. }
+                | FsAction::CreateDir { .. }
+                | FsAction::Copy { .. } => self.theme.create_color,
+                FsAction::Rename { .. } => self.theme.rename_color,
+                FsAction::Move { .. }
+                | FsAction::Extract { .. }
+                | FsAction::Compress { .. }
+                | FsAction::ConvertArchive { .. } => self.theme.move_color,
+                FsAction::ArchiveMismatch { .. } => Color::Yellow,
+                FsAction::Delete { .. } => self.theme.delete_color,
             };
-            let desc = action.description();
+            let desc = if is_perm_trash {
+                match action {
+                    FsAction::Delete { path, is_dir } => {
+                        let suffix = if *is_dir { "/" } else { "" };
+                        format!("- DELETE [PERM] {}{}", path.display(), suffix)
+                    }
+                    other => format!("{} [PERMANENT REMOVE]", other.description()),
+                }
+            } else {
+                action.description()
+            };
 
             let max_w = box_w.saturating_sub(4);
             let truncated = if str_display_width(&desc) > max_w {
@@ -1450,15 +1533,27 @@ impl Terminal {
                 MoveTo(start_x as u16, row as u16),
                 SetForegroundColor(self.theme.border_color),
                 Print("│ "),
-                SetForegroundColor(badge_color),
+                SetForegroundColor(if is_perm_trash {
+                    self.theme.delete_color
+                } else {
+                    badge_color
+                }),
+            )?;
+            if is_perm_trash {
+                queue!(self.stdout, SetAttribute(Attribute::Bold))?;
+            }
+            queue!(
+                self.stdout,
                 Print(truncated),
+                SetAttribute(Attribute::Reset),
+                SetBackgroundColor(Color::Black),
                 SetForegroundColor(self.theme.border_color),
                 Print(" │")
             )?;
         }
 
         for i in items.len()..list_h {
-            let row = start_y + 1 + i;
+            let row = start_y + 1 + warning_rows + i;
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, row as u16),
@@ -2677,6 +2772,16 @@ fn centered_modal_rect(
     })
 }
 
+fn plan_modal_warning_rows(box_h: usize, has_trash_warning: bool) -> usize {
+    if !has_trash_warning || box_h < 6 {
+        0
+    } else if box_h >= 7 {
+        2
+    } else {
+        1
+    }
+}
+
 fn plan_modal_rect(width: u16, height: u16) -> Option<ModalRect> {
     let box_w = (width.saturating_sub(10)).min(90) as usize;
     let box_h = (height.saturating_sub(6)).min(24) as usize;
@@ -3409,6 +3514,7 @@ mod tests {
                 None,
                 None,
                 &bookmarks,
+                temp_dir.as_path(),
                 None,
                 None,
                 0,
@@ -3446,6 +3552,7 @@ mod tests {
                 None,
                 None,
                 &bookmarks,
+                temp_dir.as_path(),
                 None,
                 Some("Cancelled opening file"),
                 0,
@@ -3482,6 +3589,125 @@ mod tests {
         assert!(!clip_str.contains('a'));
         assert!(!clip_str.contains('b'));
         assert!(clip_str.contains('Z'));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_plan_modal_renders_permanent_trash_deletion_warning() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_trash_modal_ui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let trash_files = temp_dir.join("Trash/files");
+        let regular_dir = temp_dir.join("regular");
+        std::fs::create_dir_all(&trash_files).unwrap();
+        std::fs::create_dir_all(&regular_dir).unwrap();
+
+        let mut buf = DirectoryBuffer::load(&trash_files, true, true).unwrap();
+        let bookmarks = Bookmarks::default();
+        let mut term = Terminal::headless_with_size(100, 28);
+
+        // 1. Trash deletion plan shows permanent deletion warning banner + [PERM] badge
+        let trash_plan = FsPlan {
+            actions: vec![FsAction::Delete {
+                path: trash_files.join("old_report.pdf"),
+                is_dir: false,
+            }],
+        };
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &Mode::ConfirmModal { scroll: 0 },
+                Some(&trash_plan),
+                None,
+                &bookmarks,
+                &trash_files,
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        }
+        let trash_frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        assert!(trash_frame.contains("WARNING: Permanent Deletion from Trash (:w)"));
+        assert!(trash_frame.contains("Deleting from Trash is PERMANENT and cannot be undone"));
+        assert!(trash_frame.contains("- DELETE [PERM]"));
+        assert!(trash_frame.contains("old_report.pdf"));
+
+        // DiffModal (:d) also displays permanent trash deletion warning
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &Mode::DiffModal { scroll: 0 },
+                Some(&trash_plan),
+                None,
+                &bookmarks,
+                &trash_files,
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        }
+        let diff_frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        assert!(diff_frame.contains("[PERMANENT TRASH DELETE]"));
+        assert!(diff_frame.contains("Deleting from Trash is PERMANENT and cannot be undone"));
+
+        // 2. Regular (non-Trash) deletion shows standard confirmation without permanent Trash warning
+        let normal_plan = FsPlan {
+            actions: vec![FsAction::Delete {
+                path: regular_dir.join("temp.txt"),
+                is_dir: false,
+            }],
+        };
+        {
+            let mut groups = [RenderGroup {
+                columns: std::slice::from_mut(&mut buf),
+                active_col: 0,
+                view_offset: 0,
+                budget: 4,
+                is_active_group: true,
+            }];
+            term.render(
+                &mut groups,
+                0,
+                &Mode::ConfirmModal { scroll: 0 },
+                Some(&normal_plan),
+                None,
+                &bookmarks,
+                &trash_files,
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+        }
+        let normal_frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        assert!(normal_frame.contains("Confirm Filesystem Changes Across Directories (:w)"));
+        assert!(!normal_frame.contains("PERMANENT"));
+        assert!(!normal_frame.contains("[PERM]"));
+
+        // Scrolling bounds account for the 2-row permanent deletion warning banner cleanly
+        assert_eq!(
+            term.plan_modal_max_scroll_with_warning(30, true),
+            term.plan_modal_max_scroll(30) + 2
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

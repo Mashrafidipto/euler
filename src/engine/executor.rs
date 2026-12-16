@@ -34,14 +34,29 @@ pub fn execute_plan(plan: &FsPlan, trash_deletes: bool) -> Result<Vec<UndoAction
 pub fn execute_plan_with_terminal(
     plan: &FsPlan,
     trash_deletes: bool,
+    terminal: Option<&mut Terminal>,
+) -> Result<Vec<UndoAction>> {
+    let trash_files_dir = resolve_trash_files_dir();
+    execute_plan_with_trash_root(plan, trash_deletes, terminal, &trash_files_dir)
+}
+
+/// Execute all actions in the given plan against an explicit `trash_files_dir` root.
+pub(crate) fn execute_plan_with_trash_root(
+    plan: &FsPlan,
+    trash_deletes: bool,
     mut terminal: Option<&mut Terminal>,
+    trash_files_dir: &Path,
 ) -> Result<Vec<UndoAction>> {
     let mut undo_log = Vec::new();
 
     for action in &plan.actions {
-        if let Err(err) =
-            execute_single_action(action, trash_deletes, terminal.as_deref_mut(), &mut undo_log)
-        {
+        if let Err(err) = execute_single_action(
+            action,
+            trash_deletes,
+            terminal.as_deref_mut(),
+            trash_files_dir,
+            &mut undo_log,
+        ) {
             let mut un_reverted = Vec::new();
             for done in undo_log.into_iter().rev() {
                 if done.revert().is_err() {
@@ -73,6 +88,7 @@ fn execute_single_action(
     action: &FsAction,
     trash_deletes: bool,
     terminal: Option<&mut Terminal>,
+    trash_files_dir: &Path,
     undo_log: &mut Vec<UndoAction>,
 ) -> Result<()> {
     match action {
@@ -129,7 +145,7 @@ fn execute_single_action(
                 format: *format,
             });
             if *remove_source {
-                remove_path_with_undo(archive, false, trash_deletes, undo_log)?;
+                remove_path_with_trash_root(archive, false, trash_deletes, trash_files_dir, undo_log)?;
             }
         }
 
@@ -146,7 +162,13 @@ fn execute_single_action(
                 format: *format,
             });
             if *remove_source {
-                remove_path_with_undo(source, source.is_dir(), trash_deletes, undo_log)?;
+                remove_path_with_trash_root(
+                    source,
+                    source.is_dir(),
+                    trash_deletes,
+                    trash_files_dir,
+                    undo_log,
+                )?;
             }
         }
 
@@ -173,28 +195,16 @@ fn execute_single_action(
                 to_format: *to_format,
             });
             if *remove_source {
-                remove_path_with_undo(from, false, trash_deletes, undo_log)?;
+                remove_path_with_trash_root(from, false, trash_deletes, trash_files_dir, undo_log)?;
             }
         }
 
         FsAction::Delete { path, is_dir } => {
-            remove_path_with_undo(path, *is_dir, trash_deletes, undo_log)?;
+            remove_path_with_trash_root(path, *is_dir, trash_deletes, trash_files_dir, undo_log)?;
         }
     }
 
     Ok(())
-}
-
-/// Remove or trash `path`, appending `UndoAction::Trashed` when moved to XDG Trash.
-/// Entries already inside XDG Trash `files/` are permanently removed (along with any matching `.trashinfo`).
-fn remove_path_with_undo(
-    path: &Path,
-    is_dir_hint: bool,
-    trash_deletes: bool,
-    undo_log: &mut Vec<UndoAction>,
-) -> Result<()> {
-    let trash_files_dir = resolve_trash_files_dir();
-    remove_path_with_trash_root(path, is_dir_hint, trash_deletes, &trash_files_dir, undo_log)
 }
 
 /// Remove or trash `path` relative to `trash_files_dir` (permanently removing entries already in `trash_files_dir`).
@@ -211,7 +221,7 @@ fn remove_path_with_trash_root(
 
     let inside_trash = is_inside_trash_files_dir(path, trash_files_dir);
     if trash_deletes && !inside_trash {
-        let trash_dest = move_to_trash(path)?;
+        let trash_dest = move_to_trash(path, trash_files_dir)?;
         undo_log.push(UndoAction::Trashed {
             original_path: path.to_path_buf(),
             trash_path: trash_dest,
@@ -230,14 +240,12 @@ fn remove_path_with_trash_root(
     Ok(())
 }
 
-/// Move a file or directory to the user's system trash following the XDG trash spec.
-fn move_to_trash(target: &Path) -> Result<PathBuf> {
-    let trash_dir = get_trash_dir()?;
-    let files_dir = trash_dir.join("files");
-    let info_dir = trash_dir.join("info");
-
-    fs::create_dir_all(&files_dir)?;
-    fs::create_dir_all(&info_dir)?;
+/// Move a file or directory into `files_dir` following the XDG trash specification.
+fn move_to_trash(target: &Path, files_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(files_dir)?;
+    if let Some(trash_root) = files_dir.parent() {
+        fs::create_dir_all(trash_root.join("info"))?;
+    }
 
     let file_name = target
         .file_name()
@@ -376,14 +384,6 @@ fn resolve_trash_dir(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf
     PathBuf::from("/tmp/Trash")
 }
 
-/// Retrieve the XDG trash directory ($XDG_DATA_HOME/Trash or ~/.local/share/Trash).
-fn get_trash_dir() -> Result<PathBuf> {
-    Ok(resolve_trash_dir(
-        std::env::var("XDG_DATA_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    ))
-}
-
 /// Return the XDG Trash `files` directory (`$XDG_DATA_HOME/Trash/files` or `~/.local/share/Trash/files`).
 pub(crate) fn resolve_trash_files_dir() -> PathBuf {
     resolve_trash_dir(
@@ -394,7 +394,7 @@ pub(crate) fn resolve_trash_files_dir() -> PathBuf {
 }
 
 /// Return `true` when `path` is inside `trash_files_dir`.
-fn is_inside_trash_files_dir(path: &Path, trash_files_dir: &Path) -> bool {
+pub(crate) fn is_inside_trash_files_dir(path: &Path, trash_files_dir: &Path) -> bool {
     let canon_files = trash_files_dir
         .canonicalize()
         .unwrap_or_else(|_| trash_files_dir.to_path_buf());
