@@ -11212,4 +11212,59 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_move_inner_folder_out_and_delete_outer_via_app() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_app_replace_outer_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let outer = temp_dir.join("bundle");
+        let inner = outer.join("bundle");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("readme.txt"), "hello").unwrap();
+
+        let cfg = Config {
+            trash_deletes: false,
+            confirm_diff: false,
+            ..Default::default()
+        };
+        let mut app = App::new(&temp_dir, cfg).unwrap();
+        let mut term = Terminal::headless();
+
+        // Enter outer `bundle/`
+        let outer_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "bundle")
+            .unwrap();
+        app.active_buffer_mut().cursor_row = outer_pos;
+        app.ensure_child_preview();
+        app.active_col = 1;
+
+        // Cut inner `bundle` (dd)
+        let inner_pos = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "bundle")
+            .unwrap();
+        app.active_buffer_mut().cursor_row = inner_pos;
+        let cut_inner = app.active_buffer_mut().delete_line().unwrap();
+        app.clipboard = vec![ClipboardItem {
+            line: cut_inner,
+            is_cut: true,
+        }];
+
+        // Return to parent, delete outer `bundle`, paste inner `bundle`, and commit (:w)
+        app.active_col = 0;
+        let _ = app.active_buffer_mut().delete_line();
+        app.paste_clipboard(true);
+        app.execute_colon_command("w", &mut term).unwrap();
+
+        assert_eq!(fs::read_to_string(outer.join("readme.txt")).unwrap(), "hello");
+        assert!(!outer.join("bundle").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

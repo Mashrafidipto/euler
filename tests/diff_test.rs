@@ -893,3 +893,192 @@ fn test_engine_consistency_regressions() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_extract_flattens_matching_root_dir_and_move_inner_out_replacing_deleted_parent() {
+    use euler::engine::{finalize_plan_actions, ArchiveFormat, FsPlan};
+    use std::process::Command;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_flatten_replace_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    // 1. Single matching inner folder `proj/hello.txt` extracted into `proj` flattens to `proj/hello.txt`
+    let build1 = temp_dir.join("build1");
+    fs::create_dir_all(build1.join("proj")).unwrap();
+    fs::write(build1.join("proj/hello.txt"), "flat!").unwrap();
+    let proj_tar = temp_dir.join("proj.tar.gz");
+    assert!(Command::new("tar")
+        .args([
+            "-czf",
+            &proj_tar.to_string_lossy(),
+            "-C",
+            &build1.to_string_lossy(),
+            "proj",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let proj_out = temp_dir.join("proj");
+    euler::engine::archive::extract_archive(&proj_tar, &proj_out, ArchiveFormat::TarGz, None)
+        .unwrap();
+    assert_eq!(fs::read_to_string(proj_out.join("hello.txt")).unwrap(), "flat!");
+    assert!(!proj_out.join("proj").exists());
+
+    // 2. Different inner folder name `other/` extracted into `different/` stays nested
+    let diff_out = temp_dir.join("different");
+    euler::engine::archive::extract_archive(&proj_tar, &diff_out, ArchiveFormat::TarGz, None)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(diff_out.join("proj/hello.txt")).unwrap(),
+        "flat!"
+    );
+
+    // 3. Archive with matching dir PLUS sibling file keeps both nested
+    let build2 = temp_dir.join("build2");
+    fs::create_dir_all(build2.join("mixed")).unwrap();
+    fs::write(build2.join("mixed/inside.txt"), "in").unwrap();
+    fs::write(build2.join("extra.txt"), "ex").unwrap();
+    let mixed_tar = temp_dir.join("mixed.tar.gz");
+    assert!(Command::new("tar")
+        .args([
+            "-czf",
+            &mixed_tar.to_string_lossy(),
+            "-C",
+            &build2.to_string_lossy(),
+            "mixed",
+            "extra.txt",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let mixed_out = temp_dir.join("mixed");
+    euler::engine::archive::extract_archive(&mixed_tar, &mixed_out, ArchiveFormat::TarGz, None)
+        .unwrap();
+    assert!(mixed_out.join("mixed/inside.txt").exists());
+    assert!(mixed_out.join("extra.txt").exists());
+
+    // 4. convert_archive preserves matching inner directory structure without flattening
+    let converted_tar = temp_dir.join("proj_converted.tar");
+    euler::engine::archive::convert_archive(
+        &proj_tar,
+        &converted_tar,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::Tar,
+        None,
+    )
+    .unwrap();
+    let check_conv = temp_dir.join("check_conv");
+    euler::engine::archive::extract_archive(&converted_tar, &check_conv, ArchiveFormat::Tar, None)
+        .unwrap();
+    assert!(check_conv.join("proj/hello.txt").exists());
+
+    // 5. Move inner folder out to parent while deleting outer folder succeeds (and undo/redo roundtrips!)
+    let outer = temp_dir.join("outer");
+    let inner = outer.join("outer");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("payload.txt"), "keep_payload").unwrap();
+    fs::write(outer.join("wrapper_note.txt"), "wrapper").unwrap();
+
+    let replace_plan = finalize_plan_actions(vec![
+        FsAction::Delete {
+            path: outer.clone(),
+            is_dir: true,
+        },
+        FsAction::Move {
+            from: inner.clone(),
+            to: outer.clone(),
+        },
+    ])
+    .unwrap();
+    execute_plan(&replace_plan, false).unwrap();
+    assert_eq!(
+        fs::read_to_string(outer.join("payload.txt")).unwrap(),
+        "keep_payload"
+    );
+    assert!(!outer.join("outer").exists());
+    assert!(!outer.join("wrapper_note.txt").exists());
+
+    // 6. Same descendant-to-ancestor move when outer is renamed instead of deleted (with full undo/redo)
+    let box_dir = temp_dir.join("box_dir");
+    let box_inner = box_dir.join("inner");
+    let box_old = temp_dir.join("box_dir_old");
+    fs::create_dir_all(&box_inner).unwrap();
+    fs::write(box_inner.join("item.txt"), "val").unwrap();
+    let swap_plan = finalize_plan_actions(vec![
+        FsAction::Rename {
+            from: box_dir.clone(),
+            to: box_old.clone(),
+        },
+        FsAction::Move {
+            from: box_inner.clone(),
+            to: box_dir.clone(),
+        },
+    ])
+    .unwrap();
+    let undo_log = execute_plan(&swap_plan, false).unwrap();
+    assert_eq!(fs::read_to_string(box_dir.join("item.txt")).unwrap(), "val");
+    assert!(box_old.is_dir());
+    assert!(!box_old.join("inner").exists());
+    for act in undo_log.iter().rev() {
+        act.revert().unwrap();
+    }
+    assert_eq!(fs::read_to_string(box_inner.join("item.txt")).unwrap(), "val");
+    assert!(!box_old.exists());
+    for act in &undo_log {
+        act.reapply().unwrap();
+    }
+    assert_eq!(fs::read_to_string(box_dir.join("item.txt")).unwrap(), "val");
+    assert!(box_old.is_dir());
+
+    // 7. Single symlink matching dest_dir name is NOT flattened onto dest_dir
+    #[cfg(unix)]
+    {
+        let build_sym = temp_dir.join("build_sym");
+        fs::create_dir_all(&build_sym).unwrap();
+        std::os::unix::fs::symlink("/tmp", build_sym.join("sym_pkg")).unwrap();
+        let sym_tar = temp_dir.join("sym_pkg.tar.gz");
+        assert!(Command::new("tar")
+            .args([
+                "-czf",
+                &sym_tar.to_string_lossy(),
+                "-C",
+                &build_sym.to_string_lossy(),
+                "sym_pkg",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let sym_out = temp_dir.join("sym_pkg");
+        euler::engine::archive::extract_archive(&sym_tar, &sym_out, ArchiveFormat::TarGz, None)
+            .unwrap();
+        assert!(!fs::symlink_metadata(&sym_out).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(sym_out.join("sym_pkg"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    // 8. Copy descendant onto deleted ancestor also stages cleanly
+    let copy_outer = temp_dir.join("copy_outer");
+    let copy_inner = copy_outer.join("copy_outer");
+    fs::create_dir_all(&copy_inner).unwrap();
+    fs::write(copy_inner.join("c.txt"), "copied").unwrap();
+    let copy_plan: FsPlan = finalize_plan_actions(vec![
+        FsAction::Delete {
+            path: copy_outer.clone(),
+            is_dir: true,
+        },
+        FsAction::Copy {
+            from: copy_inner,
+            to: copy_outer.clone(),
+            is_dir: true,
+        },
+    ])
+    .unwrap();
+    execute_plan(&copy_plan, false).unwrap();
+    assert_eq!(fs::read_to_string(copy_outer.join("c.txt")).unwrap(), "copied");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

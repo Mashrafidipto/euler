@@ -684,12 +684,50 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     for (idx, action) in actions.into_iter().enumerate() {
         match &action {
             FsAction::Rename { from, to } | FsAction::Move { from, to } if !has_mismatches => {
-                transfers.push((
-                    idx,
-                    normalize_lexical_path(from),
-                    normalize_lexical_path(to),
-                    action,
-                ));
+                let norm_from = normalize_lexical_path(from);
+                let norm_to = normalize_lexical_path(to);
+                if norm_from != norm_to
+                    && norm_from.starts_with(&norm_to)
+                    && vacated_paths.contains(&norm_to)
+                {
+                    let tmp = allocate_swap_temp_path(&norm_to, &mut reserved_paths);
+                    units.push(PlanUnit::from_single(
+                        make_transfer_action(norm_from, tmp.clone()),
+                        idx,
+                    ));
+                    let mut phase_b =
+                        PlanUnit::from_single(make_transfer_action(tmp, norm_to), idx);
+                    phase_b.vacates.clear();
+                    phase_b.transfer_edges.clear();
+                    units.push(phase_b);
+                } else {
+                    transfers.push((idx, norm_from, norm_to, action));
+                }
+            }
+            FsAction::Copy { from, to, is_dir } if !has_mismatches => {
+                let norm_from = normalize_lexical_path(from);
+                let norm_to = normalize_lexical_path(to);
+                if norm_from != norm_to
+                    && norm_from.starts_with(&norm_to)
+                    && vacated_paths.contains(&norm_to)
+                {
+                    let tmp = allocate_swap_temp_path(&norm_to, &mut reserved_paths);
+                    units.push(PlanUnit::from_single(
+                        FsAction::Copy {
+                            from: norm_from,
+                            to: tmp.clone(),
+                            is_dir: *is_dir,
+                        },
+                        idx,
+                    ));
+                    let mut phase_b =
+                        PlanUnit::from_single(make_transfer_action(tmp, norm_to), idx);
+                    phase_b.vacates.clear();
+                    phase_b.transfer_edges.clear();
+                    units.push(phase_b);
+                } else {
+                    units.push(PlanUnit::from_single(action, idx));
+                }
             }
             _ => units.push(PlanUnit::from_single(action, idx)),
         }
@@ -701,6 +739,26 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
 
     let ordered = topological_order_units(units);
     Ok(FsPlan { actions: ordered })
+}
+
+/// Allocate a unique non-UTF-8-safe staging path adjacent to `base` for cyclic or
+/// descendant-replacing transfers, avoiding disk files, `.trashinfo`, and reserved plan paths.
+fn allocate_swap_temp_path(base: &Path, reserved_paths: &mut HashSet<PathBuf>) -> PathBuf {
+    let mut temp_os = base.as_os_str().to_os_string();
+    temp_os.push(".__euler_swap_tmp__");
+    let mut temp_path = PathBuf::from(temp_os);
+    let mut counter = 1usize;
+    while temp_path.symlink_metadata().is_ok()
+        || trash_info_path_for(&temp_path).is_some_and(|p| p.symlink_metadata().is_ok())
+        || reserved_paths.contains(&temp_path)
+    {
+        let mut next_os = base.as_os_str().to_os_string();
+        next_os.push(format!(".__euler_swap_tmp_{}__", counter));
+        temp_path = PathBuf::from(next_os);
+        counter += 1;
+    }
+    reserved_paths.insert(temp_path.clone());
+    temp_path
 }
 
 /// Convert `Rename` and `Move` edges into execution units, staging pure cycles
@@ -770,20 +828,7 @@ fn build_transfer_units(
         }
 
         if chain.len() >= 2 && curr == start {
-            let mut temp_os = chain[0].as_os_str().to_os_string();
-            temp_os.push(".__euler_swap_tmp__");
-            let mut temp_path = PathBuf::from(temp_os);
-            let mut counter = 1usize;
-            while temp_path.symlink_metadata().is_ok()
-                || trash_info_path_for(&temp_path).is_some_and(|p| p.symlink_metadata().is_ok())
-                || reserved_paths.contains(&temp_path)
-            {
-                let mut next_os = chain[0].as_os_str().to_os_string();
-                next_os.push(format!(".__euler_swap_tmp_{}__", counter));
-                temp_path = PathBuf::from(next_os);
-                counter += 1;
-            }
-            reserved_paths.insert(temp_path.clone());
+            let temp_path = allocate_swap_temp_path(&chain[0], reserved_paths);
 
             let mut staged_actions = Vec::with_capacity(chain.len() + 1);
             staged_actions.push(make_transfer_action(chain[0].clone(), temp_path.clone()));

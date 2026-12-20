@@ -295,12 +295,48 @@ fn run_extract_command(
 }
 
 /// Extract `archive` into a new directory `dest_dir`, prompting interactively for a password
-/// if the archive is encrypted.
+/// if the archive is encrypted. When the archive contains only a single directory with the exact
+/// same name as `dest_dir`, that inner directory is moved directly to `dest_dir` to avoid nesting
+/// `foo/foo/`.
 pub fn extract_archive(
     archive: &Path,
     dest_dir: &Path,
     fmt: ArchiveFormat,
     terminal: Option<&mut Terminal>,
+) -> Result<()> {
+    extract_archive_inner(archive, dest_dir, fmt, terminal, true)
+}
+
+/// Return the single matching subdirectory inside `staging_dir` when it shares `dest_dir`'s name
+/// (excluding symlinks and files), so extraction avoids creating `foo/foo/`.
+fn find_matching_root_dir(staging_dir: &Path, dest_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(outer_name) = dest_dir.file_name() else {
+        return Ok(None);
+    };
+    let mut entries = fs::read_dir(staging_dir)?;
+    let Some(first_res) = entries.next() else {
+        return Ok(None);
+    };
+    let first = first_res?;
+    if entries.next().is_some() || first.file_name() != outer_name {
+        return Ok(None);
+    }
+    let first_path = first.path();
+    let meta = fs::symlink_metadata(&first_path)?;
+    if !meta.file_type().is_symlink() && meta.is_dir() {
+        Ok(Some(first_path))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Inner extraction helper allowing `convert_archive` to preserve the archive's exact layout.
+fn extract_archive_inner(
+    archive: &Path,
+    dest_dir: &Path,
+    fmt: ArchiveFormat,
+    terminal: Option<&mut Terminal>,
+    flatten_matching_dir: bool,
 ) -> Result<()> {
     if dest_dir.symlink_metadata().is_ok() {
         bail!(
@@ -327,10 +363,25 @@ pub fn extract_archive(
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(e.into());
     }
-    if let Err(e) = fs::rename(&staging_dir, dest_dir) {
+    let matched_inner = if flatten_matching_dir {
+        match find_matching_root_dir(&staging_dir, dest_dir) {
+            Ok(opt) => opt,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let move_src = matched_inner.as_deref().unwrap_or(&staging_dir);
+    if let Err(e) = fs::rename(move_src, dest_dir) {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(e)
             .with_context(|| format!("Failed to move extracted files to {:?}", dest_dir));
+    }
+    if matched_inner.is_some() {
+        let _ = fs::remove_dir_all(&staging_dir);
     }
     Ok(())
 }
@@ -578,7 +629,7 @@ pub fn convert_archive(
 
     let staging_extract = make_staging_path(to, "convert_extract");
     let res = (|| -> Result<()> {
-        extract_archive(from, &staging_extract, from_fmt, terminal)?;
+        extract_archive_inner(from, &staging_extract, from_fmt, terminal, false)?;
 
         let mut entry_names: Vec<OsString> = Vec::new();
         for entry in fs::read_dir(&staging_extract)? {
