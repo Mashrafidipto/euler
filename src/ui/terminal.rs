@@ -43,9 +43,9 @@ pub(crate) const HELP_LINES: &[&str] = &[
     " Live Filter (/), Flash (zk) & Recursive Finder",
     "   /pattern          Live filter active pane (e.g. *.md or name part)",
     "   Enter / Esc       Keep filter active in Normal / Cancel or clear filter",
-    "   zk                Flash jump across visible panes (<Enter>=1st, Esc=cancel)",
+    "   zk                Flash jump in active group (<Enter>=1st, Esc=cancel)",
     "   gf / gd / gs      Fuzzy find Files / Folders / All (:find [query])",
-    "   Finder Keys       Ctrl-n/p move, Tab/C-t type, Ctrl-h hidden, Ctrl-o open",
+    "   Finder Keys       Ctrl-n/p move, Tab/C-t filter, Ctrl-h ignore, Enter/C-o",
     "",
     " Editing, Clipboard & Global Undo",
     "   i / a / I / A     Insert before / after / start / end of filename",
@@ -54,18 +54,18 @@ pub(crate) const HELP_LINES: &[&str] = &[
     "   dd / D / x        Cut line (move/trash) / delete to end / delete char",
     "   yy / p / P        Yank line / paste below (or after) / paste above (before)",
     "   u / Ctrl-r        Global Undo / Redo across panes, edits & disk commits",
-    "   Insert Keys       Backspace, Del, Ctrl-w (word), Ctrl-u (clear), Esc",
+    "   Insert Keys       Backspace, Del, Enter (newline), Ctrl-w, Ctrl-u, Esc",
     "",
     " Visual (v / V) & Multicursor (Ctrl-v / MultiInsert)",
     "   v / V             Char-wise slice (single line) / Line-wise selection",
-    "   Visual Keys       h/l (in v), w/e/b/0/$/f/F/t/T/n/N, o swap, d/x/c/s/y",
+    "   Visual Keys       j/k/gg/G/C-d/u, h/l/w/e/b/0/$/f/F/t/T/n/N (v), o, C-v",
     "   Ctrl-v            Independent per-row cursors (j/k/gg/G, v sel, o swap)",
-    "   Multicursor Ops   w/e/b/0/$/h/l/f/t/n/N, i/a/I/A, dd/cc/d<m>/c<m>/r/x/D/C",
-    "   MultiInsert       Typed chars, Backspace, Del, Ctrl-w, Ctrl-u edit all rows",
+    "   Multicursor Ops   w/e/b/0/$/h/l/f/F/t/T/n/N, i/a/I/A, dd/cc/d/c/s/r/x/D/C",
+    "   MultiInsert       Chars/BS/Del/Ctrl-w/Ctrl-u edit all; Enter/Esc exits",
     "",
     " Openers, Archives & Subshells",
     "   m / gb / :bm      Toggle bookmark (dir/file) / Open separated Bookmark Menu",
-    "   g. / gi / gx / go Dotfiles / properties / xdg-open / prompt custom program",
+    "   g. / gi / gx / go Dotfiles / properties / system opener / custom program",
     "   gt / :sh / :shell Open interactive $SHELL in active dir (sets EULER_LEVEL)",
     "   :!<cmd> / :!      Run shell command in active dir / open interactive shell",
     "   Archives          Extract/compress/convert archives by ext ([1/2/r] modal)",
@@ -73,11 +73,11 @@ pub(crate) const HELP_LINES: &[&str] = &[
     " Commands (:) & Modals",
     "   :trash / :tr      Open XDG Trash (Trash/files) in a split workspace pane",
     "   :d / :diff        Preview pending filesystem plan (j/k scroll, w apply)",
-    "   :w / :write / :w! Apply edits (prompts on delete if confirm_diff; ! skips)",
+    "   :w / :write / :w! Apply edits (! skips delete confirm except Trash/arch)",
     "   :wq / :x          Save all dirty directories and quit",
     "   :q / :quit / :q!  Quit Euler (warns if dirty) / Force quit discarding edits",
     "   :set [no]cul      Toggle cursorline highlight (:set [no]cursorline)",
-    "   :h / :help        Open cheatsheet (j/k/Ctrl-d/u/g/G scroll, Esc/q close)",
+    "   :h / :help        Open cheatsheet (j/k/C-d/u/g/G scroll, Esc/q/Enter close)",
     "   Notes             Arrow keys disabled by default; '-' inert; '.' read-only",
 ];
 
@@ -544,9 +544,11 @@ impl Terminal {
                             .sum::<usize>()
                     })
                     .unwrap_or(0);
-                let max_col_x = active_col_x as usize
-                    + active_prefix_cols
-                    + active_max_text_cols.saturating_sub(1);
+                let max_col_x = if active_max_text_cols == 0 {
+                    active_col_x as usize + active_prefix_cols.saturating_sub(1)
+                } else {
+                    active_col_x as usize + active_prefix_cols + active_max_text_cols - 1
+                };
                 let cursor_x = (active_col_x as usize + active_prefix_cols + visible_chars)
                     .min(max_col_x)
                     .min(width.saturating_sub(1) as usize) as u16;
@@ -556,22 +558,28 @@ impl Terminal {
                 queue!(self.stdout, Show, MoveTo(cursor_x, cursor_y))?;
             }
             Mode::Command { input } => {
-                let cursor_x = (1 + str_display_width(input)).min(width.saturating_sub(1) as usize) as u16;
+                let clean = sanitize_display_str(input);
+                let cursor_x =
+                    (1 + str_display_width(&clean)).min(width.saturating_sub(1) as usize) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::Search { input } => {
-                let cursor_x = (1 + str_display_width(input)).min(width.saturating_sub(1) as usize) as u16;
+                let clean = sanitize_display_str(input);
+                let cursor_x =
+                    (1 + str_display_width(&clean)).min(width.saturating_sub(1) as usize) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::Flash { input, .. } => {
                 let prompt_len = "Flash: ".len();
-                let cursor_x = (prompt_len + str_display_width(input))
+                let clean = sanitize_display_str(input);
+                let cursor_x = (prompt_len + str_display_width(&clean))
                     .min(width.saturating_sub(1) as usize) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
             Mode::OpenWith { input } => {
                 let prompt_len = "Open with: ".len();
-                let cursor_x = (prompt_len + str_display_width(input))
+                let clean = sanitize_display_str(input);
+                let cursor_x = (prompt_len + str_display_width(&clean))
                     .min(width.saturating_sub(1) as usize) as u16;
                 queue!(self.stdout, Show, MoveTo(cursor_x, cmd_row))?;
             }
@@ -617,14 +625,14 @@ impl Terminal {
         let title = format!(" 📁 {}{}", clean_dir, dirty_str);
         let pane_info = if total_groups > 1 {
             format!(
-                "Group {}/{} · Pane {}/{} ",
+                "Group {}/{} · Column {}/{} ",
                 active_group + 1,
                 total_groups,
                 active_col + 1,
                 total_cols
             )
         } else {
-            format!("Pane {}/{} ", active_col + 1, total_cols)
+            format!("Column {}/{} ", active_col + 1, total_cols)
         };
 
         let w = width as usize;
@@ -927,6 +935,7 @@ impl Terminal {
                     is_active,
                     is_cursor_row,
                     apply_cursorline,
+                    self.cursorline,
                     self.theme.cursor_line_bg,
                     visual_sel,
                     visual_line_wise,
@@ -983,6 +992,7 @@ impl Terminal {
         is_active: bool,
         is_cursor_row: bool,
         apply_cursorline: bool,
+        cursorline_enabled: bool,
         cursor_line_bg: Color,
         visual_sel: Option<std::ops::Range<usize>>,
         visual_line_wise: bool,
@@ -995,7 +1005,7 @@ impl Terminal {
     ) -> Result<()> {
         let base_bg = if apply_cursorline {
             Some(cursor_line_bg)
-        } else if !is_active && is_cursor_row {
+        } else if !is_active && is_cursor_row && cursorline_enabled {
             Some(Color::AnsiValue(236))
         } else {
             None
@@ -1040,11 +1050,8 @@ impl Terminal {
                     };
                     (c_idx == badge_pos).then_some(lbl)
                 });
-                let ch_w = if label_here.is_some() {
-                    1
-                } else {
-                    char_display_width(ch)
-                };
+                let orig_w = char_display_width(ch);
+                let ch_w = if label_here.is_some() { 1 } else { orig_w };
                 if printed_cols + ch_w > max_text_cols {
                     break;
                 }
@@ -1085,7 +1092,7 @@ impl Terminal {
                         ch,
                         LineStyle {
                             fg: Some(Color::Cyan),
-                            bg: None,
+                            bg: base_bg,
                             bold: true,
                             underline: true,
                         },
@@ -1128,6 +1135,19 @@ impl Terminal {
 
                 writer.write_char_with_width(rendered_ch, ch_w, style)?;
                 printed_cols += ch_w;
+                if label_here.is_some() && orig_w > 1 && printed_cols < max_text_cols {
+                    let pad_w = (orig_w - 1).min(max_text_cols - printed_cols);
+                    writer.write_spaces(
+                        pad_w,
+                        LineStyle {
+                            fg: None,
+                            bg: base_bg,
+                            bold: false,
+                            underline: false,
+                        },
+                    )?;
+                    printed_cols += pad_w;
+                }
             }
 
             if !is_cursor_row
@@ -1316,7 +1336,8 @@ impl Terminal {
                         .iter()
                         .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
                         .count();
-                    format!("  ({} matches)", matched)
+                    let noun = if matched == 1 { "match" } else { "matches" };
+                    format!("  ({} {})", matched, noun)
                 } else {
                     String::new()
                 };
@@ -1342,7 +1363,12 @@ impl Terminal {
                 let raw_info = if input.is_empty() {
                     String::new()
                 } else {
-                    format!("  ({} matches)", matches.len())
+                    let noun = if matches.len() == 1 {
+                        "match"
+                    } else {
+                        "matches"
+                    };
+                    format!("  ({} {})", matches.len(), noun)
                 };
                 let shown_info = safe_truncate(&raw_info, w.saturating_sub(prompt_w + input_w));
                 queue!(
@@ -1397,9 +1423,10 @@ impl Terminal {
                         .iter()
                         .filter(|r| !active_buffer.lines[r.line_idx].is_current_dir)
                         .count();
+                    let noun = if matched == 1 { "match" } else { "matches" };
                     let hint = sanitize_display_str(&format!(
-                        "Filter: /{}  ({} matches, Esc to clear)",
-                        pat, matched
+                        "Filter: /{}  ({} {}, Esc to clear)",
+                        pat, matched, noun
                     ))
                     .into_owned();
                     let shown = safe_truncate(&hint, w);
@@ -1447,15 +1474,17 @@ impl Terminal {
         let title = safe_truncate(title_raw, box_w - 2);
 
         // Top Border
+        let border_color = if has_trash_warning {
+            Color::Red
+        } else {
+            self.theme.border_color
+        };
+
         queue!(
             self.stdout,
             MoveTo(start_x as u16, start_y as u16),
             SetBackgroundColor(Color::Black),
-            SetForegroundColor(if has_trash_warning {
-                Color::Red
-            } else {
-                self.theme.border_color
-            }),
+            SetForegroundColor(border_color),
             Print("┌"),
             Print(format!("{:─^width$}", title, width = box_w - 2)),
             Print("┐")
@@ -1470,7 +1499,7 @@ impl Terminal {
                 self.stdout,
                 MoveTo(start_x as u16, (start_y + 1) as u16),
                 SetBackgroundColor(Color::Black),
-                SetForegroundColor(self.theme.border_color),
+                SetForegroundColor(border_color),
                 Print("│"),
                 SetBackgroundColor(Color::DarkRed),
                 SetForegroundColor(Color::White),
@@ -1478,14 +1507,14 @@ impl Terminal {
                 Print(warn),
                 SetAttribute(Attribute::Reset),
                 SetBackgroundColor(Color::Black),
-                SetForegroundColor(self.theme.border_color),
+                SetForegroundColor(border_color),
                 Print("│")
             )?;
             if warning_rows == 2 {
                 queue!(
                     self.stdout,
                     MoveTo(start_x as u16, (start_y + 2) as u16),
-                    SetForegroundColor(self.theme.border_color),
+                    SetForegroundColor(border_color),
                     Print("├"),
                     Print("─".repeat(box_w - 2)),
                     Print("┤")
@@ -1523,26 +1552,27 @@ impl Terminal {
                         let suffix = if *is_dir { "/" } else { "" };
                         format!("- DELETE [PERM] {}{}", path.display(), suffix)
                     }
-                    other => format!("{} [PERMANENT REMOVE]", other.description()),
+                    other => format!("[PERM] {}", other.description()),
                 }
             } else {
                 action.description()
             };
 
+            let clean_desc = sanitize_display_str(&desc);
             let max_w = box_w.saturating_sub(4);
-            let truncated = if str_display_width(&desc) > max_w {
+            let truncated = if str_display_width(&clean_desc) > max_w {
                 safe_pad_truncate(
-                    &format!("{}...", safe_truncate(&desc, max_w.saturating_sub(3))),
+                    &format!("{}...", safe_truncate(&clean_desc, max_w.saturating_sub(3))),
                     max_w,
                 )
             } else {
-                safe_pad_truncate(&desc, max_w)
+                safe_pad_truncate(&clean_desc, max_w)
             };
 
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, row as u16),
-                SetForegroundColor(self.theme.border_color),
+                SetForegroundColor(border_color),
                 Print("│ "),
                 SetForegroundColor(if is_perm_trash {
                     self.theme.delete_color
@@ -1558,7 +1588,7 @@ impl Terminal {
                 Print(truncated),
                 SetAttribute(Attribute::Reset),
                 SetBackgroundColor(Color::Black),
-                SetForegroundColor(self.theme.border_color),
+                SetForegroundColor(border_color),
                 Print(" │")
             )?;
         }
@@ -1568,7 +1598,7 @@ impl Terminal {
             queue!(
                 self.stdout,
                 MoveTo(start_x as u16, row as u16),
-                SetForegroundColor(self.theme.border_color),
+                SetForegroundColor(border_color),
                 Print("│"),
                 Print(" ".repeat(box_w - 2)),
                 Print("│")
@@ -1578,7 +1608,7 @@ impl Terminal {
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 3) as u16),
-            SetForegroundColor(self.theme.border_color),
+            SetForegroundColor(border_color),
             Print("├"),
             Print("─".repeat(box_w - 2)),
             Print("┤")
@@ -1588,18 +1618,18 @@ impl Terminal {
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
-            SetForegroundColor(self.theme.border_color),
+            SetForegroundColor(border_color),
             Print("│"),
             SetForegroundColor(Color::White),
             Print(format!("{:^width$}", footer_text, width = box_w - 2)),
-            SetForegroundColor(self.theme.border_color),
+            SetForegroundColor(border_color),
             Print("│")
         )?;
 
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 1) as u16),
-            SetForegroundColor(self.theme.border_color),
+            SetForegroundColor(border_color),
             Print("└"),
             Print("─".repeat(box_w - 2)),
             Print("┘"),
@@ -1658,16 +1688,23 @@ impl Terminal {
             to_name,
             to_format.label()
         );
+        let marker = |idx: usize| if selected == idx { ">" } else { " " };
         let options = [
             format!(
-                " [1] Convert format (extract contents -> repack as {})",
+                " {} [1] Convert format (extract contents -> repack as {})",
+                marker(0),
                 to_format.label()
             ),
             format!(
-                " [2] Wrap archive (compress '{}' inside '{}')",
-                from_name, to_name
+                " {} [2] Wrap archive (compress '{}' inside '{}')",
+                marker(1),
+                from_name,
+                to_name
             ),
-            " [r] Plain rename/copy only (keep original archive bytes)".to_string(),
+            format!(
+                " {} [r] Plain rename/move/copy only (keep original bytes)",
+                marker(2)
+            ),
         ];
 
         let rows: Vec<(Color, String)> = vec![
@@ -1735,7 +1772,10 @@ impl Terminal {
             Print("┤")
         )?;
 
-        let footer = safe_truncate(" [1] Convert  [2] Wrap  [r] Rename  [n / Esc] Cancel ", inner_w);
+        let footer = safe_truncate(
+            " [1] Convert  [2] Wrap  [r] Rename  [j/k] Move  [Enter] Pick  [n/q/Esc] Cancel ",
+            inner_w,
+        );
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
@@ -1926,7 +1966,7 @@ impl Terminal {
         self.draw_selectable_modal(
             " Confirm Opening Non-Text File ",
             &body,
-            " [y/Enter] Open in editor   [o] System opener   [n/Esc] Cancel ",
+            " [y] Open in editor   [o] System opener   [j/k] Select  [Enter] Pick   [n/Esc] Cancel ",
             84,
             7,
             width,
@@ -2088,7 +2128,7 @@ impl Terminal {
         let footer_raw = if wrapped.len() > inner_h {
             let end_line = (clamped_scroll + inner_h).min(wrapped.len());
             format!(
-                " [j/k/g/G] Scroll ({}-{}/{})   [Esc / q / Enter] Close ",
+                " [j/k/C-d/u/g/G] Scroll ({}-{}/{})   [Esc / q / Enter] Close ",
                 clamped_scroll + 1,
                 end_line,
                 wrapped.len()
@@ -2220,9 +2260,10 @@ impl Terminal {
             Some(s) if s.truncated => " [capped]",
             _ => "",
         };
-        let root_str = find_session
+        let raw_root_str = find_session
             .map(|s| s.root.display().to_string())
             .unwrap_or_default();
+        let root_str = sanitize_display_str(&raw_root_str);
         let raw_title = format!(" Find [{}]{} — {} ", filter.label(), scan_tag, root_str);
         let title = safe_truncate(&raw_title, inner_w);
         let title_w = str_display_width(title);
@@ -2335,7 +2376,11 @@ impl Terminal {
                     if find_session.is_some_and(|s| s.scanning) {
                         "  (scanning directory...)"
                     } else {
-                        "  (no matching files or folders)"
+                        match filter {
+                            FindFilter::All => "  (no matching files or folders)",
+                            FindFilter::Files => "  (no matching files)",
+                            FindFilter::Folders => "  (no matching folders)",
+                        }
                     }
                 } else {
                     ""
@@ -2358,10 +2403,10 @@ impl Terminal {
                     FindEntryKind::Symlink { .. } => ("🔗 ", self.theme.symlink_color),
                     FindEntryKind::File => {
                         let name = entry.rel_path.rsplit('/').next().unwrap_or(&entry.rel_path);
-                        if strip_archive_extension(name).is_some() {
-                            ("📦 ", self.theme.archive_color)
-                        } else if name.starts_with('.') {
+                        if name.starts_with('.') {
                             ("📄 ", self.theme.hidden_color)
+                        } else if strip_archive_extension(name).is_some() {
+                            ("📦 ", self.theme.archive_color)
                         } else {
                             ("📄 ", self.theme.file_color)
                         }
@@ -2436,7 +2481,7 @@ impl Terminal {
             Print("┤")
         )?;
 
-        let footer = " Ctrl-n/p Move  Tab Filter  Ctrl-h +All  Enter Jump  C-o Open  Esc Close ";
+        let footer = " [Ctrl-n/p] Move  [Tab] Filter  [Ctrl-h] Ignore  [Enter] Jump  [Ctrl-o] Open  [Esc] Close ";
         queue!(
             self.stdout,
             MoveTo(start_x as u16, (start_y + box_h - 2) as u16),
@@ -2483,9 +2528,13 @@ impl Terminal {
         let inner_w = box_w - 2;
         let list_h = box_h - 6;
 
+        let bm_path_label = match std::env::var("XDG_CONFIG_HOME") {
+            Ok(xdg) if !xdg.trim().is_empty() => format!("{}/euler/bookmarks.yaml", xdg.trim()),
+            _ => "~/.config/euler/bookmarks.yaml".to_string(),
+        };
         let raw_title = match pending_prefix {
-            Some(ch) => format!(" Bookmarks ({}-) — ~/.config/euler/bookmarks.yaml ", ch),
-            None => " Bookmarks — ~/.config/euler/bookmarks.yaml ".to_string(),
+            Some(ch) => format!(" Bookmarks ({}-) — {} ", ch, bm_path_label),
+            None => format!(" Bookmarks — {} ", bm_path_label),
         };
         let title = safe_truncate(&raw_title, inner_w);
         let title_w = str_display_width(title);
@@ -2645,22 +2694,23 @@ impl Terminal {
                             ("⚠ ", Color::Red, true)
                         }
                     }
-                    Ok(_) => match tab {
-                        BookmarkTab::Folders => ("📁 ", self.theme.dir_color, false),
-                        BookmarkTab::Files => {
+                    Ok(meta) => {
+                        if meta.is_dir() {
+                            ("📁 ", self.theme.dir_color, false)
+                        } else {
                             let name = path
                                 .file_name()
-                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_string_lossy())
                                 .unwrap_or_default();
-                            if strip_archive_extension(name).is_some() {
-                                ("📦 ", self.theme.archive_color, false)
-                            } else if name.starts_with('.') {
+                            if name.starts_with('.') {
                                 ("📄 ", self.theme.hidden_color, false)
+                            } else if strip_archive_extension(&name).is_some() {
+                                ("📦 ", self.theme.archive_color, false)
                             } else {
                                 ("📄 ", self.theme.file_color, false)
                             }
                         }
-                    },
+                    }
                     Err(_) => ("⚠ ", Color::Red, true),
                 };
 
@@ -2681,9 +2731,9 @@ impl Terminal {
                 } else {
                     path.display().to_string()
                 };
-                let path_shown = safe_truncate(&raw_display, inner_w.saturating_sub(used_w));
-                let sanitized_path: String = path_shown.chars().map(sanitize_display_char).collect();
-                used_w += str_display_width(&sanitized_path);
+                let sanitized_full = sanitize_display_str(&raw_display);
+                let sanitized_path = safe_truncate(&sanitized_full, inner_w.saturating_sub(used_w));
+                used_w += str_display_width(sanitized_path);
 
                 queue!(
                     self.stdout,
@@ -2695,7 +2745,7 @@ impl Terminal {
                     } else {
                         item_fg
                     }),
-                    Print(&sanitized_path)
+                    Print(sanitized_path)
                 )?;
 
                 let pad = inner_w.saturating_sub(used_w);
@@ -2730,10 +2780,10 @@ impl Terminal {
 
         let footer = match tab {
             BookmarkTab::Folders => {
-                " [Tab/1/2] Folders|Files  [Enter/l] Open pane  [gx] xdg-open  [dd] Del  [q/Esc] Close "
+                " [Tab/1/2] Tabs  [Enter/l] Open  [gx] Sys open  [dd] Del  [q/Esc] Close "
             }
             BookmarkTab::Files => {
-                " [Tab/1/2] Folders|Files  [Enter] Parent dir  [gx] xdg-open  [l] $EDITOR  [dd] Del  [q/Esc] Close "
+                " [Tab/1/2] Tabs  [Enter] Parent  [gx] Open  [l] Edit  [dd] Del  [q/Esc] Close "
             }
         };
         queue!(
@@ -3883,6 +3933,50 @@ mod tests {
         assert!(tight_frame.contains("[o] Open with xdg-open"));
         assert!(tight_frame.contains("[n] Cancel"));
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_bookmark_sanitization_and_footer_widths() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_bm_ui_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let mut bm = crate::bookmarks::Bookmarks::default();
+        bm.files.push(temp_dir.join("a\x1b[31mbad\nname.txt"));
+        let buf = DirectoryBuffer::load(&temp_dir, true, true).unwrap();
+        let mut cols = vec![buf];
+        let mut groups = vec![RenderGroup {
+            columns: &mut cols,
+            active_col: 0,
+            view_offset: 0,
+            budget: 4,
+            is_active_group: true,
+        }];
+        let mut term = Terminal::headless_with_size(120, 28);
+        let mode = Mode::BookmarkModal {
+            tab: crate::bookmarks::BookmarkTab::Files,
+            selected: 0,
+            scroll: 0,
+            pending_prefix: None,
+        };
+        term.render(
+            &mut groups,
+            0,
+            &mode,
+            None,
+            None,
+            &bm,
+            temp_dir.as_path(),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        let frame = String::from_utf8_lossy(term.last_frame_bytes()).into_owned();
+        assert!(!frame.contains("\x1b[31m"));
+        assert!(frame.contains("[Enter] Parent"));
+        assert!(frame.contains("[q/Esc] Close"));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

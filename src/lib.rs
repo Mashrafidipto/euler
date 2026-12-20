@@ -27,38 +27,40 @@ Usage:
     euler -v, --version              Show version
 
 Keybindings (Normal Mode):
-    h                   Navigate to parent directory (..)
-    l                   Enter directory / open file in $EDITOR (confirms binary/PDF)
-    <Enter>             Enter directory / open file in xdg-open
-    j, k                Move cursor down / up (Arrow keys disabled)
+    h                   Focus left column (or load parent dir '..' at leftmost)
+    l                   Enter directory / open file in editor (no-op on '.')
+    <Enter>             Enter directory / open file or '.' with configured opener
+    Ctrl-h / Ctrl-l     Switch focus across visible panes (incl. :e split groups)
+    j, k                Move cursor down / up (Arrow keys disabled by default)
+    gg / G, Ctrl-d/u    First / last entry, move down / up 10 lines
     w, e, b             Jump word forward / end of word / backward
     0, $                Jump to start / end of filename
-    f/F/t/T<c>, n/N     Find / till character on line and repeat (most recent / or f/F)
+    f/F/t/T<c>, n/N     Find / till char on line and repeat (most recent / or f/F/t/T)
     /, n, N             Live active-pane filter (glob e.g. *.md or name part), next / prev, Esc clear
-    zk                  Flash jump labels across visible columns
+    zk                  Flash jump labels in active split group
     gf / gd / gs        Recursive fuzzy find files / folders / all (:find [q])
-    v, V, Ctrl-v        Visual mode / Visual Line / Multicursor (w/e/v/i/a/I/A/d/c/r/x/D/C)
+    v, V, Ctrl-v        Visual / Visual Line / Multicursor (h/l/w/e/b/0/$/f/F/t/T/n/N/v/o/i/a/I/A/d/c/s/r/x/D/C)
     i, a, I, A          Insert before / after / start / end of filename
     o, O                Insert line below / above (trailing / creates dir)
     dd, D, x            Delete line (move/trash) / to end of line / single char
     cw, C, cc, r        Change word / to end of line / whole line / replace char
     yy, p, P            Yank / paste below (after) / paste above (before)
     u, Ctrl-r           Undo / Redo buffer edits or FS transactions
-    m, gb, :bm          Toggle folder/file bookmark / Open Bookmark Menu
+    m, gb, :bm          Toggle folder/file bookmark / Open Bookmark Menu (:bookmark[s])
     g.                  Toggle hidden files (dotfiles, visible by default)
     gi                  Show file/folder properties modal
-    gx                  Open item with xdg-open
+    gx                  Open item with configured opener (default: xdg-open)
     go                  Open item in a user-specified program
     gt                  Open interactive shell in active directory
     Ctrl-q              Close active :e split group without quitting Euler
-    :!<cmd>, :sh        Run shell command / interactive shell
-    :e [folder]         Open folder (or cursor folder) in split pane group (up to 4)
+    :!<cmd>, :!, :sh    Run shell command / interactive shell (:shell)
+    :e [folder], :edit  Open folder (or cursor folder) in split pane group (up to 4)
     :trash, :tr         Open XDG Trash files directory in a split pane group
-    :close[!] [n], :bd  Close active or numbered split group (! force discard)
+    :close[!] [n], :bd  Close active or numbered split group (:clo[!] [n], ! discard)
     :d, :diff           Preview pending diff and changes without committing
-    :w, :w!, :wq, :x    Save changes (! skips confirm) / Save and quit
-    :h, :set [no]cul    Open scrollable cheatsheet / Toggle cursorline
-    :q, :q!             Quit / Force quit
+    :w, :w!, :wq, :x    Save (:write; ! skips confirm except Trash/archive) / Save & quit
+    :h, :set [no]cul    Open cheatsheet (:help) / Toggle cursorline (:set [no]cursorline)
+    :q, :q!             Quit (:quit) / Force quit
 "#;
 
 /// Parsed CLI action derived from command-line arguments.

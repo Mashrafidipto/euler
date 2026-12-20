@@ -58,7 +58,7 @@ pub enum FindEntryKind {
 pub struct FindEntry {
     /// Relative display path from the search root using `/` separators.
     pub rel_path: String,
-    /// Absolute path on disk.
+    /// Entry path on disk (absolute when `root` is absolute).
     pub abs_path: PathBuf,
     /// Entry classification used for icons and `[Files]`/`[Folders]` filtering.
     pub kind: FindEntryKind,
@@ -319,7 +319,10 @@ fn dir_entry_to_find_entry(
         return None;
     }
     let rel = dent.path().strip_prefix(walk_root).ok()?;
+    #[cfg(windows)]
     let rel_path = rel.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let rel_path = rel.to_string_lossy().into_owned();
     if rel_path.is_empty() {
         return None;
     }
@@ -366,11 +369,21 @@ fn spawn_finder_walk(
         let truncated = Arc::new(AtomicBool::new(false));
 
         // Canonicalize only when `root` itself is a symlinked directory so WalkBuilder descends
-        // while still keeping `follow_links(false)` inside the tree.
-        let walk_root = if fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
+        // while still keeping `follow_links(false)` inside the tree. Strip trailing slashes so
+        // `symlink_metadata` inspects the link itself on Unix.
+        let trimmed_root = {
+            let s = root.to_string_lossy();
+            let t = s.trim_end_matches('/');
+            if t.is_empty() {
+                root.clone()
+            } else {
+                PathBuf::from(t)
+            }
+        };
+        let walk_root = if fs::symlink_metadata(&trimmed_root).is_ok_and(|m| m.file_type().is_symlink())
             && root.is_dir()
         {
-            fs::canonicalize(&root).unwrap_or_else(|_| root.clone())
+            fs::canonicalize(&trimmed_root).unwrap_or_else(|_| root.clone())
         } else {
             root.clone()
         };
@@ -429,14 +442,13 @@ fn fold_lowercase_chars(s: &str) -> Vec<char> {
         .collect()
 }
 
-/// Fold `text` while keeping original character indices and case metadata for boundary scoring.
-fn fold_candidate_with_info(text: &str) -> Vec<(usize, char, bool)> {
+/// Fold `text` while keeping original character indices for boundary scoring.
+fn fold_candidate_with_info(text: &str) -> Vec<(usize, char)> {
     let mut out = Vec::new();
     for (orig_idx, ch) in text.chars().enumerate() {
-        let is_upper = ch.is_uppercase();
         for uc in ch.to_uppercase() {
             for lc in uc.to_lowercase() {
-                out.push((orig_idx, lc, is_upper));
+                out.push((orig_idx, lc));
             }
         }
     }
@@ -476,7 +488,7 @@ pub fn fuzzy_score_entry(tokens: &[Vec<char>], entry: &FindEntry) -> Option<(i64
 /// Find the highest-scoring subsequence alignment for `token` across `folded` candidate chars.
 fn score_single_token(
     token: &[char],
-    folded: &[(usize, char, bool)],
+    folded: &[(usize, char)],
     raw_chars: &[char],
     basename_start: usize,
 ) -> Option<(i64, Vec<usize>)> {
@@ -508,6 +520,7 @@ fn score_single_token(
             break;
         }
 
+        hit_orig.dedup();
         let mut score = 0i64;
         let mut prev_orig: Option<usize> = None;
         let mut streak = 0i64;
@@ -542,7 +555,6 @@ fn score_single_token(
             prev_orig = Some(orig);
         }
 
-        hit_orig.dedup();
         if hit_orig.len() == raw_chars.len().saturating_sub(basename_start)
             && hit_orig.first().copied() == Some(basename_start)
         {

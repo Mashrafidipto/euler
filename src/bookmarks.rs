@@ -1,4 +1,5 @@
-//! Separated folder and file bookmarks persisted in `~/.config/euler/bookmarks.yaml`.
+//! Separated folder and file bookmarks persisted in `$XDG_CONFIG_HOME/euler/bookmarks.yaml`
+//! (or `~/.config/euler/bookmarks.yaml`).
 
 use crate::buffer::dir_buffer::normalize_lexical_path;
 use crate::config::{deserialize_null_default, dirs_config_path, expand_tilde, resolve_home_dir};
@@ -31,7 +32,8 @@ impl BookmarkTab {
     }
 }
 
-/// Persisted folder and file bookmarks loaded from `~/.config/euler/bookmarks.yaml`.
+/// Persisted folder and file bookmarks loaded from `$XDG_CONFIG_HOME/euler/bookmarks.yaml`
+/// (or `~/.config/euler/bookmarks.yaml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bookmarks {

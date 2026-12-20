@@ -1,7 +1,9 @@
 //! Archive format detection, extraction, and compression helpers.
 
+use super::executor::canonicalize_parent_preserving_leaf;
 use crate::ui::Terminal;
 use anyhow::{bail, Context, Result};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -77,13 +79,18 @@ pub fn strip_archive_extension(name: &str) -> Option<(&str, ArchiveFormat)> {
     None
 }
 
+/// Return `true` when `path` is a dangling symlink (exists via `symlink_metadata` but target lookup fails).
+fn is_broken_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata(path).is_err()
+}
+
 /// Check if an archive extraction should be triggered for `(from, to, raw_text)`.
 /// Triggers when `from` is an existing non-dir archive and either:
 /// - `to` matches the archive name with its extension stripped,
 /// - `raw_text` explicitly ends with `/` (extracting into a named directory), or
 /// - `to` has no file extension (e.g. renaming `folder.zip` -> `folder_2`).
 pub fn is_extract_transition(from: &Path, to: &Path, raw_text: &str) -> Option<ArchiveFormat> {
-    if from.is_dir() {
+    if from.is_dir() || is_broken_symlink(from) {
         return None;
     }
     let from_name = from.file_name()?.to_str()?;
@@ -104,6 +111,9 @@ pub fn is_extract_transition(from: &Path, to: &Path, raw_text: &str) -> Option<A
 /// Check if archive compression should be triggered for `(from, to)`.
 /// Triggers when `to` has an archive extension and `from` is a directory or non-archive file.
 pub fn is_compress_transition(from: &Path, to: &Path) -> Option<ArchiveFormat> {
+    if is_broken_symlink(from) {
+        return None;
+    }
     let to_name = to.file_name()?.to_str()?;
     let (_, fmt) = strip_archive_extension(to_name)?;
     let from_name = from.file_name()?.to_str()?;
@@ -118,7 +128,7 @@ pub fn is_compress_transition(from: &Path, to: &Path) -> Option<ArchiveFormat> {
 /// Check if an existing archive file is being renamed/copied to a DIFFERENT archive format
 /// (e.g. `f1.tar.gz` -> `f1.zip`), so the user can choose to convert or wrap it.
 pub fn is_archive_format_mismatch(from: &Path, to: &Path) -> Option<(ArchiveFormat, ArchiveFormat)> {
-    if from.is_dir() {
+    if from.is_dir() || is_broken_symlink(from) {
         return None;
     }
     let from_name = from.file_name()?.to_str()?;
@@ -157,39 +167,26 @@ fn find_command_in_path(bin: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(bin)))
 }
 
-/// Resolve `path`'s parent directory canonically while preserving the final filename component.
-fn absolutize_preserving_leaf(path: &Path) -> PathBuf {
-    let Some(file_name) = path.file_name() else {
-        return path
-            .canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf());
-    };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(canon_parent) = parent.canonicalize() {
-        return canon_parent.join(file_name);
-    }
-    if path.is_relative()
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        return cwd.join(path);
-    }
-    path.to_path_buf()
-}
-
 /// Create a temporary staging path next to `target` for atomic archive operations.
 fn make_staging_path(target: &Path, suffix: &str) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let base = target
+    let base: OsString = target
         .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "archive".to_string());
-    let mut candidate = parent.join(format!(".{}.__euler_{}__", base, suffix));
+        .map(OsStr::to_os_string)
+        .unwrap_or_else(|| OsString::from("archive"));
+    let build = |extra: &str| {
+        let mut name = OsString::from(".");
+        name.push(&base);
+        name.push(".__euler_");
+        name.push(suffix);
+        name.push(extra);
+        name.push("__");
+        parent.join(name)
+    };
+    let mut candidate = build("");
     let mut idx = 1usize;
     while candidate.symlink_metadata().is_ok() {
-        candidate = parent.join(format!(".{}.__euler_{}_{}__", base, suffix, idx));
+        candidate = build(&format!("_{}", idx));
         idx += 1;
     }
     candidate
@@ -197,21 +194,38 @@ fn make_staging_path(target: &Path, suffix: &str) -> PathBuf {
 
 /// Detect whether a failed command output indicates an encrypted archive / password failure.
 fn output_looks_encrypted(fmt: ArchiveFormat, output: &Output) -> bool {
+    match fmt {
+        ArchiveFormat::Zip if output.status.code() == Some(82) => return true,
+        ArchiveFormat::Rar if output.status.code() == Some(11) => return true,
+        _ => {}
+    }
+
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout).to_lowercase(),
         String::from_utf8_lossy(&output.stderr).to_lowercase()
     );
 
-    if combined.contains("password") || combined.contains("encrypted") {
-        return true;
-    }
-
-    match fmt {
-        ArchiveFormat::Zip => output.status.code() == Some(82),
-        ArchiveFormat::Rar => output.status.code() == Some(11),
-        _ => false,
-    }
+    const MARKERS: &[&str] = &[
+        "incorrect password",
+        "wrong password",
+        "enter password",
+        "need a password",
+        "password required",
+        "missing password",
+        "no password",
+        "bad password",
+        "can not open encrypted",
+        "cannot open encrypted",
+        "data error in encrypted",
+        "is encrypted",
+        "file is encrypted",
+        "archive is encrypted",
+        "password-protected",
+        "skipping encrypted",
+        "decrypt",
+    ];
+    MARKERS.iter().any(|m| combined.contains(m))
 }
 
 /// Run an extraction command non-interactively first; if it fails due to encryption and an
@@ -219,8 +233,8 @@ fn output_looks_encrypted(fmt: ArchiveFormat, output: &Output) -> bool {
 fn run_extract_command(
     fmt: ArchiveFormat,
     non_interactive_bin: &str,
-    non_interactive_args: &[String],
-    interactive_args: &[String],
+    non_interactive_args: &[OsString],
+    interactive_args: &[OsString],
     terminal: Option<&mut Terminal>,
 ) -> Result<()> {
     let output = match Command::new(non_interactive_bin)
@@ -262,7 +276,7 @@ fn run_extract_command(
                 return Ok(());
             }
             bail!(
-                "Extraction failed (wrong password or cancelled) with {}",
+                "Interactive extraction failed (wrong password, cancelled, or error) with {}",
                 s
             );
         }
@@ -295,7 +309,7 @@ pub fn extract_archive(
         );
     }
 
-    let abs_archive = absolutize_preserving_leaf(archive);
+    let abs_archive = canonicalize_parent_preserving_leaf(archive);
     let staging_dir = make_staging_path(dest_dir, "extract");
     fs::create_dir_all(&staging_dir)
         .with_context(|| format!("Failed to create staging directory {:?}", staging_dir))?;
@@ -308,11 +322,16 @@ pub fn extract_archive(
 
     if let Some(parent) = dest_dir.parent()
         && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
     {
-        fs::create_dir_all(parent)?;
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e.into());
     }
-    fs::rename(&staging_dir, dest_dir)
-        .with_context(|| format!("Failed to move extracted files to {:?}", dest_dir))?;
+    if let Err(e) = fs::rename(&staging_dir, dest_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(e)
+            .with_context(|| format!("Failed to move extracted files to {:?}", dest_dir));
+    }
     Ok(())
 }
 
@@ -323,60 +342,66 @@ fn extract_into_dir(
     fmt: ArchiveFormat,
     terminal: Option<&mut Terminal>,
 ) -> Result<()> {
-    let arch_str = archive.to_string_lossy().to_string();
-    let dir_str = staging_dir.to_string_lossy().to_string();
+    let arch_os = archive.as_os_str().to_os_string();
+    let dir_os = staging_dir.as_os_str().to_os_string();
 
     match fmt {
         ArchiveFormat::Zip => {
             if find_command_in_path("unzip") {
                 let non_int = vec![
-                    "-P".to_string(),
-                    String::new(),
-                    "-o".to_string(),
-                    "-q".to_string(),
-                    arch_str.clone(),
-                    "-d".to_string(),
-                    dir_str.clone(),
+                    OsString::from("-P"),
+                    OsString::new(),
+                    OsString::from("-o"),
+                    OsString::from("-q"),
+                    arch_os.clone(),
+                    OsString::from("-d"),
+                    dir_os.clone(),
                 ];
                 let inter = vec![
-                    "-o".to_string(),
-                    arch_str,
-                    "-d".to_string(),
-                    dir_str,
+                    OsString::from("-o"),
+                    arch_os,
+                    OsString::from("-d"),
+                    dir_os,
                 ];
                 run_extract_command(fmt, "unzip", &non_int, &inter, terminal)
             } else if let Some(bin) = find_7z_binary() {
-                run_7z_extract(bin, &arch_str, &dir_str, fmt, terminal)
+                run_7z_extract(bin, &arch_os, &dir_os, fmt, terminal)
             } else {
-                bail!("Missing extraction tool: install 'unzip' or '7z' to extract .zip archives");
+                bail!(
+                    "Missing extraction tool: install 'unzip', '7z', or '7za' to extract .zip archives"
+                );
             }
         }
         ArchiveFormat::SevenZ => {
             let Some(bin) = find_7z_binary() else {
                 bail!("Missing extraction tool: install '7z' or '7za' to extract .7z archives");
             };
-            run_7z_extract(bin, &arch_str, &dir_str, fmt, terminal)
+            run_7z_extract(bin, &arch_os, &dir_os, fmt, terminal)
         }
         ArchiveFormat::Rar => {
             if find_command_in_path("unrar") {
+                let mut dir_with_slash = dir_os;
+                dir_with_slash.push("/");
                 let non_int = vec![
-                    "x".to_string(),
-                    "-o+".to_string(),
-                    "-p-".to_string(),
-                    arch_str.clone(),
-                    dir_str.clone(),
+                    OsString::from("x"),
+                    OsString::from("-o+"),
+                    OsString::from("-p-"),
+                    arch_os.clone(),
+                    dir_with_slash.clone(),
                 ];
                 let inter = vec![
-                    "x".to_string(),
-                    "-o+".to_string(),
-                    arch_str,
-                    dir_str,
+                    OsString::from("x"),
+                    OsString::from("-o+"),
+                    arch_os,
+                    dir_with_slash,
                 ];
                 run_extract_command(fmt, "unrar", &non_int, &inter, terminal)
             } else if let Some(bin) = find_7z_binary() {
-                run_7z_extract(bin, &arch_str, &dir_str, fmt, terminal)
+                run_7z_extract(bin, &arch_os, &dir_os, fmt, terminal)
             } else {
-                bail!("Missing extraction tool: install 'unrar' or '7z' to extract .rar archives");
+                bail!(
+                    "Missing extraction tool: install 'unrar', '7z', or '7za' to extract .rar archives"
+                );
             }
         }
         ArchiveFormat::Tar
@@ -384,24 +409,21 @@ fn extract_into_dir(
         | ArchiveFormat::TarXz
         | ArchiveFormat::TarBz2
         | ArchiveFormat::TarZst => {
-            let flag = match fmt {
-                ArchiveFormat::Tar => "-xf",
-                ArchiveFormat::TarGz => "-xzf",
-                ArchiveFormat::TarXz => "-xJf",
-                ArchiveFormat::TarBz2 => "-xjf",
-                ArchiveFormat::TarZst => "--zstd",
+            let mut args: Vec<OsString> = Vec::new();
+            match fmt {
+                ArchiveFormat::Tar => args.push(OsString::from("-xf")),
+                ArchiveFormat::TarGz => args.push(OsString::from("-xzf")),
+                ArchiveFormat::TarXz => args.push(OsString::from("-xJf")),
+                ArchiveFormat::TarBz2 => args.push(OsString::from("-xjf")),
+                ArchiveFormat::TarZst => {
+                    args.push(OsString::from("--zstd"));
+                    args.push(OsString::from("-xf"));
+                }
                 _ => unreachable!(),
-            };
-            let mut args = Vec::new();
-            if fmt == ArchiveFormat::TarZst {
-                args.push("--zstd".to_string());
-                args.push("-xf".to_string());
-            } else {
-                args.push(flag.to_string());
             }
-            args.push(arch_str);
-            args.push("-C".to_string());
-            args.push(dir_str);
+            args.push(arch_os);
+            args.push(OsString::from("-C"));
+            args.push(dir_os);
 
             run_simple_tool("tar", &args)
         }
@@ -462,24 +484,25 @@ fn find_7z_binary() -> Option<&'static str> {
 /// Extract an archive using `7z`/`7za`, suspending the TUI if an interactive password is needed.
 fn run_7z_extract(
     bin: &str,
-    arch_str: &str,
-    dir_str: &str,
+    arch_os: &OsStr,
+    dir_os: &OsStr,
     fmt: ArchiveFormat,
     terminal: Option<&mut Terminal>,
 ) -> Result<()> {
-    let out_flag = format!("-o{}", dir_str);
+    let mut out_flag = OsString::from("-o");
+    out_flag.push(dir_os);
     let non_int = vec![
-        "x".to_string(),
-        "-y".to_string(),
-        "-p".to_string(),
+        OsString::from("x"),
+        OsString::from("-y"),
+        OsString::from("-p"),
         out_flag.clone(),
-        arch_str.to_string(),
+        arch_os.to_os_string(),
     ];
     let inter = vec![
-        "x".to_string(),
-        "-y".to_string(),
+        OsString::from("x"),
+        OsString::from("-y"),
         out_flag,
-        arch_str.to_string(),
+        arch_os.to_os_string(),
     ];
     run_extract_command(fmt, bin, &non_int, &inter, terminal)
 }
@@ -506,10 +529,10 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
             );
         }
 
-        let mut entry_names: Vec<String> = fs::read_dir(&abs_source)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let mut entry_names: Vec<OsString> = Vec::new();
+        for entry in fs::read_dir(&abs_source)? {
+            entry_names.push(entry?.file_name());
+        }
         entry_names.sort();
 
         if entry_names.is_empty() {
@@ -521,7 +544,7 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
                     | ArchiveFormat::TarBz2
                     | ArchiveFormat::TarZst
             ) {
-                entry_names.push(".".to_string());
+                entry_names.push(OsString::from("."));
             } else {
                 bail!("Cannot compress empty directory {:?}", source);
             }
@@ -529,11 +552,11 @@ pub fn compress_to_archive(source: &Path, archive_path: &Path, fmt: ArchiveForma
 
         compress_entries_to_archive(&entry_names, &abs_source, archive_path, fmt)
     } else {
-        let abs_source = absolutize_preserving_leaf(source);
+        let abs_source = canonicalize_parent_preserving_leaf(source);
         let src_parent = abs_source.parent().unwrap_or_else(|| Path::new("."));
         let src_name = abs_source
             .file_name()
-            .map(|s| s.to_string_lossy().to_string())
+            .map(OsStr::to_os_string)
             .context("Invalid source path for compression")?;
 
         compress_entries_to_archive(&[src_name], src_parent, archive_path, fmt)
@@ -557,14 +580,25 @@ pub fn convert_archive(
     let res = (|| -> Result<()> {
         extract_archive(from, &staging_extract, from_fmt, terminal)?;
 
-        let mut entry_names: Vec<String> = fs::read_dir(&staging_extract)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let mut entry_names: Vec<OsString> = Vec::new();
+        for entry in fs::read_dir(&staging_extract)? {
+            entry_names.push(entry?.file_name());
+        }
         entry_names.sort();
 
         if entry_names.is_empty() {
-            bail!("Cannot convert empty archive {:?}", from);
+            if matches!(
+                to_fmt,
+                ArchiveFormat::Tar
+                    | ArchiveFormat::TarGz
+                    | ArchiveFormat::TarXz
+                    | ArchiveFormat::TarBz2
+                    | ArchiveFormat::TarZst
+            ) {
+                entry_names.push(OsString::from("."));
+            } else {
+                bail!("Cannot convert empty archive {:?}", from);
+            }
         }
 
         let abs_staging = staging_extract
@@ -579,7 +613,7 @@ pub fn convert_archive(
 
 /// Compress a list of entry names inside `src_dir` into a staging file and atomically rename to `archive_path`.
 fn compress_entries_to_archive(
-    entries: &[String],
+    entries: &[OsString],
     src_dir: &Path,
     archive_path: &Path,
     fmt: ArchiveFormat,
@@ -590,39 +624,35 @@ fn compress_entries_to_archive(
         fs::create_dir_all(parent)?;
     }
 
-    let parent_for_canon = archive_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let abs_parent = parent_for_canon
-        .canonicalize()
-        .unwrap_or_else(|_| parent_for_canon.to_path_buf());
-    let abs_archive_path = abs_parent.join(
-        archive_path
-            .file_name()
-            .context("Invalid archive destination name")?,
-    );
+    let abs_archive_path = canonicalize_parent_preserving_leaf(archive_path);
     let staging_archive = make_staging_path(&abs_archive_path, "compress");
-    let staging_str = staging_archive.to_string_lossy().to_string();
+    let staging_os = staging_archive.as_os_str().to_os_string();
 
     let res = match fmt {
         ArchiveFormat::Zip => {
             if find_command_in_path("zip") {
-                let mut args = vec!["-rq".to_string(), staging_str.clone(), "--".to_string()];
+                let mut args = vec![
+                    OsString::from("-rq"),
+                    OsString::from("-nw"),
+                    staging_os.clone(),
+                    OsString::from("--"),
+                ];
                 args.extend(entries.iter().cloned());
                 run_tool_in_dir("zip", &args, src_dir)
             } else if let Some(bin) = find_7z_binary() {
                 let mut args = vec![
-                    "a".to_string(),
-                    "-tzip".to_string(),
-                    "-y".to_string(),
-                    staging_str.clone(),
-                    "--".to_string(),
+                    OsString::from("a"),
+                    OsString::from("-tzip"),
+                    OsString::from("-y"),
+                    staging_os.clone(),
+                    OsString::from("--"),
                 ];
                 args.extend(entries.iter().cloned());
                 run_tool_in_dir(bin, &args, src_dir)
             } else {
-                bail!("Missing compression tool: install 'zip' or '7z' to create .zip archives");
+                bail!(
+                    "Missing compression tool: install 'zip', '7z', or '7za' to create .zip archives"
+                );
             }
         }
         ArchiveFormat::SevenZ => {
@@ -630,11 +660,11 @@ fn compress_entries_to_archive(
                 bail!("Missing compression tool: install '7z' or '7za' to create .7z archives");
             };
             let mut args = vec![
-                "a".to_string(),
-                "-t7z".to_string(),
-                "-y".to_string(),
-                staging_str.clone(),
-                "--".to_string(),
+                OsString::from("a"),
+                OsString::from("-t7z"),
+                OsString::from("-y"),
+                staging_os.clone(),
+                OsString::from("--"),
             ];
             args.extend(entries.iter().cloned());
             run_tool_in_dir(bin, &args, src_dir)
@@ -644,10 +674,10 @@ fn compress_entries_to_archive(
                 bail!("Missing compression tool 'rar': install 'rar' to create .rar archives");
             }
             let mut args = vec![
-                "a".to_string(),
-                "-inul".to_string(),
-                staging_str.clone(),
-                "--".to_string(),
+                OsString::from("a"),
+                OsString::from("-inul"),
+                staging_os.clone(),
+                OsString::from("--"),
             ];
             args.extend(entries.iter().cloned());
             run_tool_in_dir("rar", &args, src_dir)
@@ -657,22 +687,22 @@ fn compress_entries_to_archive(
         | ArchiveFormat::TarXz
         | ArchiveFormat::TarBz2
         | ArchiveFormat::TarZst => {
-            let mut args = Vec::new();
+            let mut args: Vec<OsString> = Vec::new();
             match fmt {
-                ArchiveFormat::Tar => args.push("-cf".to_string()),
-                ArchiveFormat::TarGz => args.push("-czf".to_string()),
-                ArchiveFormat::TarXz => args.push("-cJf".to_string()),
-                ArchiveFormat::TarBz2 => args.push("-cjf".to_string()),
+                ArchiveFormat::Tar => args.push(OsString::from("-cf")),
+                ArchiveFormat::TarGz => args.push(OsString::from("-czf")),
+                ArchiveFormat::TarXz => args.push(OsString::from("-cJf")),
+                ArchiveFormat::TarBz2 => args.push(OsString::from("-cjf")),
                 ArchiveFormat::TarZst => {
-                    args.push("--zstd".to_string());
-                    args.push("-cf".to_string());
+                    args.push(OsString::from("--zstd"));
+                    args.push(OsString::from("-cf"));
                 }
                 _ => unreachable!(),
             }
-            args.push(staging_str.clone());
-            args.push("-C".to_string());
-            args.push(src_dir.to_string_lossy().to_string());
-            args.push("--".to_string());
+            args.push(staging_os.clone());
+            args.push(OsString::from("-C"));
+            args.push(src_dir.as_os_str().to_os_string());
+            args.push(OsString::from("--"));
             args.extend(entries.iter().cloned());
             run_simple_tool("tar", &args)
         }
@@ -726,18 +756,21 @@ fn compress_entries_to_archive(
         return Err(e);
     }
 
-    fs::rename(&staging_archive, archive_path)
-        .with_context(|| format!("Failed to finalize archive {:?}", archive_path))?;
+    if let Err(e) = fs::rename(&staging_archive, &abs_archive_path) {
+        let _ = fs::remove_file(&staging_archive);
+        return Err(e)
+            .with_context(|| format!("Failed to finalize archive {:?}", abs_archive_path));
+    }
     Ok(())
 }
 
 /// Run an archive CLI tool in the current working directory and surface any failure details.
-fn run_simple_tool(bin: &str, args: &[String]) -> Result<()> {
+fn run_simple_tool(bin: &str, args: &[OsString]) -> Result<()> {
     run_tool_in_dir(bin, args, Path::new("."))
 }
 
 /// Run an archive CLI tool inside `cwd` with null stdin, returning a descriptive error on missing binary or non-zero exit.
-fn run_tool_in_dir(bin: &str, args: &[String], cwd: &Path) -> Result<()> {
+fn run_tool_in_dir(bin: &str, args: &[OsString], cwd: &Path) -> Result<()> {
     let output = match Command::new(bin)
         .args(args)
         .current_dir(cwd)
@@ -893,7 +926,7 @@ mod tests {
 
     #[test]
     fn test_archive_relative_dest_and_symlink_gz_name() {
-        let abs = absolutize_preserving_leaf(Path::new("rel.zip"));
+        let abs = canonicalize_parent_preserving_leaf(Path::new("rel.zip"));
         assert!(abs.is_absolute());
         assert_eq!(abs.file_name().unwrap(), "rel.zip");
 

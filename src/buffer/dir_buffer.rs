@@ -250,7 +250,8 @@ impl DirectoryBuffer {
             return true;
         }
 
-        // Check if any line was added, moved from elsewhere, or modified
+        // Check if any line was added, moved from elsewhere, duplicated, or modified
+        let mut seen_ids = std::collections::HashSet::new();
         for line in non_empty {
             let target_path = normalize_lexical_path(&self.current_dir.join(line.clean_name()));
             if let Some(ref src) = line.source_path
@@ -262,6 +263,9 @@ impl DirectoryBuffer {
             match line.entry_id {
                 None => return true, // Brand new line or pasted without local entry_id
                 Some(id) => {
+                    if !seen_ids.insert(id) {
+                        return true; // Duplicate entry_id
+                    }
                     if let Some((original_name, _)) = self.baseline.get(&id) {
                         let orig_path =
                             normalize_lexical_path(&self.current_dir.join(original_name));

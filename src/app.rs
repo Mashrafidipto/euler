@@ -101,7 +101,7 @@ pub struct App {
     /// Index of the currently focused column (0 <= active_col < columns.len()).
     pub active_col: usize,
 
-    /// Index of the leftmost visible column in the 4-column viewport.
+    /// Index of the leftmost visible column in the active group's pane viewport.
     pub view_offset: usize,
 
     pub config: Config,
@@ -258,8 +258,6 @@ impl App {
     fn stash_if_dirty(&mut self, buf: DirectoryBuffer) {
         if buf.is_dirty() {
             self.stashed_buffers.insert(buf.current_dir.clone(), buf);
-        } else {
-            self.stashed_buffers.remove(&buf.current_dir);
         }
     }
 
@@ -809,7 +807,7 @@ impl App {
                 }
                 // Global Redo: Ctrl-r
                 KeyCode::Char('r') => {
-                    self.redo()?;
+                    self.redo_with_terminal(Some(terminal))?;
                 }
                 _ => {}
             }
@@ -853,21 +851,30 @@ impl App {
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
 
-                        if let Ok(mut parent_buf) = self.load_or_unstash_buffer(&parent_path) {
-                            // Position cursor in parent onto the folder we just came from
-                            if let Some(pos) = parent_buf
-                                .lines
-                                .iter()
-                                .position(|l| l.clean_name() == current_folder_name)
-                            {
-                                parent_buf.cursor_row = pos;
-                                parent_buf.clamp_cursor_normal();
-                            }
+                        match self.load_or_unstash_buffer(&parent_path) {
+                            Ok(mut parent_buf) => {
+                                // Position cursor in parent onto the folder we just came from
+                                if let Some(pos) = parent_buf
+                                    .lines
+                                    .iter()
+                                    .position(|l| l.clean_name() == current_folder_name)
+                                {
+                                    parent_buf.cursor_row = pos;
+                                    parent_buf.clamp_cursor_normal();
+                                }
 
-                            self.active_filter = None;
-                            self.columns.insert(0, parent_buf);
-                            self.active_col = 0;
-                            self.view_offset = 0;
+                                self.active_filter = None;
+                                self.columns.insert(0, parent_buf);
+                                self.active_col = 0;
+                                self.view_offset = 0;
+                            }
+                            Err(e) => {
+                                self.set_status(format!(
+                                    "Error: cannot open parent '{}': {}",
+                                    parent_path.display(),
+                                    e
+                                ));
+                            }
                         }
                     } else {
                         self.set_status("Already at root directory.");
@@ -875,12 +882,12 @@ impl App {
                 }
             }
 
-            // Move to child column (right) or open file in $EDITOR
+            // Move to child column (right) or open file in configured editor (or opener if unset)
             KeyCode::Char('l') => {
                 self.open_selected_or_enter(true, terminal)?;
             }
 
-            // Move to child column (right) or open file with xdg-open
+            // Move to child column (right) or open file (or '.') with configured opener
             KeyCode::Enter => {
                 self.open_selected_or_enter(false, terminal)?;
             }
@@ -889,13 +896,19 @@ impl App {
             KeyCode::Char('-') => {}
 
             // Delete character under cursor: 'x'
-            KeyCode::Char('x') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char('x') => {
                 if self.reject_dot_mutation() {
                     return Ok(());
                 }
-                self.push_undo_snapshot();
-                self.active_buffer_mut().delete_char_under();
-                self.sync_cursor_to_filtered_view(false);
+                if self
+                    .active_buffer()
+                    .current_line()
+                    .is_some_and(|l| !l.text.is_empty())
+                {
+                    self.push_undo_snapshot();
+                    self.active_buffer_mut().delete_char_under();
+                    self.sync_cursor_to_filtered_view(false);
+                }
             }
 
             // 'g' prefix chords
@@ -1064,9 +1077,14 @@ impl App {
                 if self.reject_dot_mutation() {
                     return Ok(());
                 }
-                self.push_undo_snapshot();
-                self.active_buffer_mut().delete_to_end_of_line();
-                self.sync_cursor_to_filtered_view(false);
+                let has_tail = self.active_buffer().current_line().is_some_and(|l| {
+                    self.active_buffer().cursor_col < l.text.chars().count()
+                });
+                if has_tail {
+                    self.push_undo_snapshot();
+                    self.active_buffer_mut().delete_to_end_of_line();
+                    self.sync_cursor_to_filtered_view(false);
+                }
             }
 
             // Yank & Paste: 'yy', 'p', 'P'
@@ -1184,10 +1202,16 @@ impl App {
             KeyCode::Enter => {
                 self.active_buffer_mut().insert_line_below();
             }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.active_buffer_mut().delete_word_before();
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.active_buffer_mut().clear_to_start();
             }
             KeyCode::Char(c)
@@ -1240,13 +1264,19 @@ impl App {
                     *col = buf.delete_char_under_at(*r, *col);
                 }
             }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 let buf = self.active_buffer_mut();
                 for (r, col) in &mut cursors {
                     *col = buf.delete_word_before_at(*r, *col);
                 }
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 let buf = self.active_buffer_mut();
                 for (r, col) in &mut cursors {
                     *col = buf.clear_to_start_at(*r, *col);
@@ -1361,10 +1391,12 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
+                self.ensure_child_preview();
             }
             KeyCode::Char('v') => {
                 if !line_wise {
                     self.mode = Mode::Normal;
+                    self.ensure_child_preview();
                 } else {
                     self.mode = Mode::Visual {
                         start_row,
@@ -1376,6 +1408,7 @@ impl App {
             KeyCode::Char('V') => {
                 if line_wise {
                     self.mode = Mode::Normal;
+                    self.ensure_child_preview();
                 } else {
                     self.mode = Mode::Visual {
                         start_row,
@@ -1415,7 +1448,9 @@ impl App {
             | KeyCode::Char('t')
             | KeyCode::Char('T')
             | KeyCode::Char('n')
-            | KeyCode::Char('N')) => {
+            | KeyCode::Char('N'))
+                if !line_wise =>
+            {
                 self.apply_horizontal_motion(code);
             }
             op @ (KeyCode::Char('d')
@@ -1471,7 +1506,10 @@ impl App {
                 self.sync_cursor_to_filtered_view(false);
                 return Ok(());
             }
-            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('v')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.mode = Mode::Normal;
                 self.sync_cursor_to_filtered_view(false);
@@ -2135,6 +2173,11 @@ impl App {
                 self.active_buffer_mut().clamp_cursor_normal();
                 self.set_status(format!("Yanked {} chars", char_len));
                 self.mode = Mode::Normal;
+                self.ensure_child_preview();
+            } else if range.is_empty() && !is_change {
+                self.active_buffer_mut().clamp_cursor_normal();
+                self.mode = Mode::Normal;
+                self.ensure_child_preview();
             } else {
                 self.push_undo_snapshot();
                 let chars: Vec<char> = self.active_buffer().lines[low_row].text.chars().collect();
@@ -2160,6 +2203,7 @@ impl App {
         let Some(&first_row) = target_rows.first() else {
             self.set_status("Cannot modify or yank '.' entry");
             self.mode = Mode::Normal;
+            self.ensure_child_preview();
             return;
         };
 
@@ -2176,6 +2220,7 @@ impl App {
             self.active_buffer_mut().clamp_cursor_normal();
             self.set_status(format!("{} lines yanked", self.clipboard.len()));
             self.mode = Mode::Normal;
+            self.ensure_child_preview();
         } else {
             self.push_undo_snapshot();
             let deleted_items: Vec<ClipboardItem> = target_rows
@@ -2233,6 +2278,20 @@ impl App {
                     self.mode = Mode::Command { input };
                 }
             }
+            KeyCode::Char('w')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Self::pop_last_word(&mut input);
+                self.mode = Mode::Command { input };
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                input.clear();
+                self.mode = Mode::Command { input };
+            }
             KeyCode::Char(c)
                 if !key
                     .modifiers
@@ -2255,7 +2314,13 @@ impl App {
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
         for col in self.all_open_columns().chain(self.stashed_buffers.values()) {
-            if col.is_dirty() && seen_dirs.insert(col.current_dir.clone()) {
+            if col.is_dirty() {
+                if !seen_dirs.insert(col.current_dir.clone()) {
+                    anyhow::bail!(
+                        "Error: directory '{}' has conflicting unsaved edits in multiple open panes; save or discard one first",
+                        col.current_dir.display()
+                    );
+                }
                 let actions = compute_diff_actions(&col.current_dir, &col.baseline, &col.lines)?;
                 combined_actions.extend(actions);
             }
@@ -2318,8 +2383,13 @@ impl App {
             return Ok(());
         }
         if let Some(arg) = trimmed
-            .strip_prefix("e ")
-            .or_else(|| trimmed.strip_prefix("edit "))
+            .strip_prefix("e")
+            .filter(|r| r.starts_with(char::is_whitespace))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("edit")
+                    .filter(|r| r.starts_with(char::is_whitespace))
+            })
         {
             self.handle_edit_folder_command(Some(arg))?;
             return Ok(());
@@ -2329,7 +2399,13 @@ impl App {
             self.handle_trash_command()?;
             return Ok(());
         }
-        if trimmed.starts_with("trash ") || trimmed.starts_with("tr ") {
+        if trimmed
+            .strip_prefix("trash")
+            .is_some_and(|r| r.starts_with(char::is_whitespace))
+            || trimmed
+                .strip_prefix("tr")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+        {
             self.set_status("Error: usage :trash (or :tr)");
             self.mode = Mode::Normal;
             return Ok(());
@@ -2339,9 +2415,15 @@ impl App {
             self.open_bookmark_modal();
             return Ok(());
         }
-        if trimmed.starts_with("bm ")
-            || trimmed.starts_with("bookmarks ")
-            || trimmed.starts_with("bookmark ")
+        if trimmed
+            .strip_prefix("bm")
+            .is_some_and(|r| r.starts_with(char::is_whitespace))
+            || trimmed
+                .strip_prefix("bookmarks")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+            || trimmed
+                .strip_prefix("bookmark")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
         {
             self.set_status("Error: usage :bm");
             self.mode = Mode::Normal;
@@ -2378,7 +2460,10 @@ impl App {
             self.open_find_modal(FindFilter::All, String::new());
             return Ok(());
         }
-        if let Some(query_rest) = trimmed.strip_prefix("find ") {
+        if let Some(query_rest) = trimmed
+            .strip_prefix("find")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
             self.open_find_modal(FindFilter::All, query_rest.trim().to_string());
             return Ok(());
         }
@@ -2412,9 +2497,14 @@ impl App {
             "q" | "quit" => {
                 let dirty_count = self.dirty_dir_count();
                 if dirty_count > 0 {
+                    let noun = if dirty_count == 1 {
+                        "directory has"
+                    } else {
+                        "directories have"
+                    };
                     self.set_status(format!(
-                        "{} directories have unsaved edits! Use :w to save or :q! to force quit.",
-                        dirty_count
+                        "{} {} unsaved edits! Use :w to save or :q! to force quit.",
+                        dirty_count, noun
                     ));
                     self.mode = Mode::Normal;
                 } else {
@@ -2484,11 +2574,17 @@ impl App {
                 input.pop();
                 updated = true;
             }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 Self::pop_last_word(&mut input);
                 updated = true;
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 input.clear();
                 updated = true;
             }
@@ -2586,6 +2682,20 @@ impl App {
             }
             KeyCode::Backspace => {
                 input.pop();
+                self.mode = Mode::OpenWith { input };
+            }
+            KeyCode::Char('w')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Self::pop_last_word(&mut input);
+                self.mode = Mode::OpenWith { input };
+            }
+            KeyCode::Char('u')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                input.clear();
                 self.mode = Mode::OpenWith { input };
             }
             KeyCode::Char(c)
@@ -2752,11 +2862,22 @@ impl App {
         }
     }
 
-    /// Rows currently under active `Insert` / `MultiInsert` editing so they never vanish mid-typing.
+    /// Rows currently under active `Insert` / `MultiInsert` / `Multicursor` editing so they never vanish mid-editing.
     fn pinned_filter_rows(&self) -> Vec<usize> {
         match &self.mode {
             Mode::Insert => vec![self.active_buffer().cursor_row],
             Mode::MultiInsert { cursors, .. } => cursors.iter().map(|&(r, _)| r).collect(),
+            Mode::Multicursor {
+                anchor_row,
+                cursors,
+                ..
+            } => {
+                let mut rows: Vec<usize> = cursors.iter().map(|&(r, _, _)| r).collect();
+                if !rows.contains(anchor_row) {
+                    rows.push(*anchor_row);
+                }
+                rows
+            }
             _ => Vec::new(),
         }
     }
@@ -2938,6 +3059,9 @@ impl App {
                 .unwrap_or(*line_matches.last().unwrap())
         };
 
+        if chosen.0 != self.active_col {
+            self.active_filter = None;
+        }
         self.active_col = chosen.0;
         self.active_buffer_mut().cursor_row = chosen.1;
         self.active_buffer_mut().cursor_col = chosen.2;
@@ -2957,7 +3081,10 @@ impl App {
     ) -> Result<()> {
         let trash_dir = self.active_trash_files_dir();
         let has_trash_deletions = plan.has_trash_deletions(&trash_dir);
+        let has_perm_archive_removals =
+            plan.has_permanent_archive_removals(self.config.trash_deletes, &trash_dir);
         if plan.is_empty() {
+            self.quit_after_confirm = false;
             if quit_after {
                 self.should_quit = true;
             } else {
@@ -2972,12 +3099,15 @@ impl App {
                 force,
             };
         } else if has_trash_deletions
-            || (plan.has_deletions() && self.config.confirm_diff && !force)
+            || ((plan.has_deletions() || has_perm_archive_removals)
+                && self.config.confirm_diff
+                && !force)
         {
             self.pending_plan = Some(plan);
             self.quit_after_confirm = quit_after;
             self.mode = Mode::ConfirmModal { scroll: 0 };
         } else {
+            self.quit_after_confirm = false;
             self.apply_plan_with_terminal(plan, terminal)?;
             if quit_after {
                 self.should_quit = true;
@@ -2996,24 +3126,43 @@ impl App {
         force: bool,
         terminal: &mut Terminal,
     ) -> Result<()> {
-        if key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
         {
+            match key.code {
+                KeyCode::Char('n') => {
+                    self.mode = Mode::ArchiveChoiceModal {
+                        selected: (selected + 1) % 3,
+                        force,
+                    };
+                    return Ok(());
+                }
+                KeyCode::Char('p') => {
+                    let prev = if selected == 0 { 2 } else { selected - 1 };
+                    self.mode = Mode::ArchiveChoiceModal {
+                        selected: prev,
+                        force,
+                    };
+                    return Ok(());
+                }
+                _ => return Ok(()),
+            }
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
             return Ok(());
         }
         let choice_opt = match key.code {
             KeyCode::Char('1') => Some(ArchiveResolutionChoice::Convert),
             KeyCode::Char('2') => Some(ArchiveResolutionChoice::Wrap),
             KeyCode::Char('r') => Some(ArchiveResolutionChoice::PlainRename),
-            KeyCode::Char('j') => {
+            KeyCode::Char('j') | KeyCode::Down => {
                 self.mode = Mode::ArchiveChoiceModal {
                     selected: (selected + 1) % 3,
                     force,
                 };
                 return Ok(());
             }
-            KeyCode::Char('k') => {
+            KeyCode::Char('k') | KeyCode::Up => {
                 let prev = if selected == 0 { 2 } else { selected - 1 };
                 self.mode = Mode::ArchiveChoiceModal {
                     selected: prev,
@@ -3088,6 +3237,9 @@ impl App {
                 let arg = rest.trim();
                 if arg.is_empty() {
                     return Some(Ok((None, force)));
+                }
+                if !arg.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(Err(format!("Error: usage :{} [group_number]", cmd)));
                 }
                 return match arg.parse::<usize>() {
                     Ok(n) => Some(Ok((Some(n), force))),
@@ -3168,7 +3320,7 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
                 self.mode = Mode::Normal;
-                self.set_status("Cancelled opening folder");
+                self.set_status("Cancelled opening split");
             }
             _ => {}
         }
@@ -3270,15 +3422,19 @@ impl App {
     /// Resolve `:e [folder]` argument (or folder under cursor when omitted) to a canonical directory path.
     fn resolve_edit_folder_target(&mut self, arg: Option<&str>) -> Option<PathBuf> {
         if let Some(raw_arg) = arg {
-            let mut pat = raw_arg.trim();
-            if pat.len() >= 2
-                && ((pat.starts_with('"') && pat.ends_with('"'))
-                    || (pat.starts_with('\'') && pat.ends_with('\'')))
-            {
-                pat = &pat[1..pat.len() - 1];
-            }
-            if pat.is_empty() {
+            let raw_trimmed = raw_arg.trim();
+            if raw_trimmed.is_empty() {
                 return self.resolve_edit_folder_target(None);
+            }
+            let parsed_words = split_command_words(raw_trimmed);
+            let pat = if parsed_words.len() == 1 {
+                parsed_words[0].as_str()
+            } else {
+                raw_trimmed
+            };
+            if pat.is_empty() {
+                self.set_status("Error: folder path cannot be empty");
+                return None;
             }
             let home = resolve_home_dir();
             let expanded = expand_tilde(pat, home.as_deref());
@@ -3444,6 +3600,10 @@ impl App {
         dir: &Path,
         focus_entry: Option<&str>,
     ) -> Result<()> {
+        if focus_entry.is_some_and(|n| n.starts_with('.')) && !self.config.show_hidden {
+            self.config.show_hidden = true;
+            self.reload_clean_columns();
+        }
         let mut new_buf = self.load_or_unstash_buffer(dir)?;
         let missing_focus = focus_entry.filter(|name| !Self::focus_entry_in_buffer(&mut new_buf, name));
         self.stash_active_group();
@@ -3467,23 +3627,11 @@ impl App {
         Ok(())
     }
 
-    /// Park active group, remove `remove_idx`, and purge unshared stashed buffers from it.
+    /// Park active group and remove `remove_idx` without clobbering dirty stashed buffers
+    /// that may belong to another open group.
     fn remove_group_slot(&mut self, remove_idx: usize) {
         self.stash_active_group();
-        let closed = self.group_slots.remove(remove_idx);
-        let remaining_dirs: HashSet<PathBuf> = self
-            .group_slots
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .flat_map(|g| g.columns.iter().map(|c| c.current_dir.clone()))
-            .collect();
-        if let Some(removed) = closed {
-            for col in removed.columns {
-                if !remaining_dirs.contains(&col.current_dir) {
-                    self.stashed_buffers.remove(&col.current_dir);
-                }
-            }
-        }
+        let _ = self.group_slots.remove(remove_idx);
     }
 
     /// Close workspace group `target_idx` without quitting Euler (`Ctrl-q`, `:close[!]`, `:bd[!]`).
@@ -3528,7 +3676,9 @@ impl App {
             self.view_offset = next_group.view_offset;
         }
         self.active_group = next_active;
-        self.active_filter = None;
+        if target_idx == prev_active {
+            self.active_filter = None;
+        }
         self.rebalance_all_group_viewports();
         self.set_status(format!(
             "Closed group {} ({}/{} remaining)",
@@ -3548,11 +3698,20 @@ impl App {
         // Validate/load the target directory before mutating open groups so a load failure
         // (e.g., folder deleted or unreadable after confirmation opened) preserves all groups intact.
         let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let reveal_hidden = focus_entry.is_some_and(|n| n.starts_with('.')) && !self.config.show_hidden;
         let preloaded = if let Some(buf) = self.stashed_buffers.get(&canon).cloned() {
             buf
         } else {
-            DirectoryBuffer::load(&canon, self.config.show_hidden, self.config.natural_sort)?
+            DirectoryBuffer::load(
+                &canon,
+                self.config.show_hidden || reveal_hidden,
+                self.config.natural_sort,
+            )?
         };
+        if reveal_hidden {
+            self.config.show_hidden = true;
+            self.reload_clean_columns();
+        }
         self.stashed_buffers.remove(&canon);
 
         self.remove_group_slot(remove_idx);
@@ -3678,6 +3837,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
                 self.pending_plan = None;
+                self.quit_after_confirm = false;
                 self.mode = Mode::Normal;
             }
             KeyCode::Char('w') => {
@@ -3786,7 +3946,11 @@ impl App {
                 self.open_with_system_opener()?;
             }
             KeyCode::Char('o') => {
-                if self.active_buffer().current_line().is_some() {
+                if self
+                    .active_buffer()
+                    .current_line()
+                    .is_some_and(|l| l.is_current_dir || !l.clean_name().is_empty())
+                {
                     self.mode = Mode::OpenWith {
                         input: String::new(),
                     };
@@ -3837,12 +4001,14 @@ impl App {
             return;
         };
         let is_dir = std::fs::metadata(&target).map_or_else(|_| target.is_dir(), |m| m.is_dir());
+        let prev_bookmarks = self.bookmarks.clone();
         let (kind, added) = if is_dir {
             ("folder", self.bookmarks.toggle_folder(&target))
         } else {
             ("file", self.bookmarks.toggle_file(&target))
         };
         if !self.save_bookmarks() {
+            self.bookmarks = prev_bookmarks;
             return;
         }
         let action = if added {
@@ -3935,6 +4101,9 @@ impl App {
         let Some(raw) = self.bookmarks.files.get(selected).cloned() else {
             return Ok(());
         };
+        let Some(_resolved) = self.resolve_bookmark_disk_target(&raw) else {
+            return Ok(());
+        };
         let Some(parent) = raw
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -3965,10 +4134,6 @@ impl App {
             }
         }
         let file_name = raw.file_name().map(|n| n.to_string_lossy().into_owned());
-        if file_name.as_deref().is_some_and(|n| n.starts_with('.')) && !self.config.show_hidden {
-            self.config.show_hidden = true;
-            self.reload_clean_columns();
-        }
         let parent_canon = parent.canonicalize().unwrap_or(parent);
         self.open_dir_in_split_or_prompt_and_focus(parent_canon, file_name)
     }
@@ -4014,14 +4179,17 @@ impl App {
         scroll: usize,
         list_h: usize,
     ) {
-        if let Some(removed) = self.bookmarks.remove_at(tab, selected)
-            && self.save_bookmarks()
-        {
-            self.set_status(format!(
-                "Removed {} bookmark: {}",
-                tab.item_kind(),
-                removed.display()
-            ));
+        let prev_bookmarks = self.bookmarks.clone();
+        if let Some(removed) = self.bookmarks.remove_at(tab, selected) {
+            if self.save_bookmarks() {
+                self.set_status(format!(
+                    "Removed {} bookmark: {}",
+                    tab.item_kind(),
+                    removed.display()
+                ));
+            } else {
+                self.bookmarks = prev_bookmarks;
+            }
         }
         let len = self.bookmarks.list(tab).len();
         let (sel, sc) = Self::sync_bookmark_viewport(selected, scroll, len, list_h);
@@ -4459,7 +4627,11 @@ impl App {
                 if is_exec {
                     tags.push("executable");
                 }
-                if line.is_archive() {
+                let is_disk_archive = disk_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| crate::engine::archive::strip_archive_extension(name).is_some());
+                if is_disk_archive {
                     tags.push("archive");
                 }
                 if sym_meta.len() == 0 {
@@ -4705,7 +4877,13 @@ impl App {
         mut scroll: usize,
         terminal: &mut Terminal,
     ) -> Result<()> {
-        if let Some(session) = &mut self.find_session {
+        let is_confirm_key = matches!(key.code, KeyCode::Enter)
+            || (matches!(key.code, KeyCode::Char('o'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT));
+        if !is_confirm_key
+            && let Some(session) = &mut self.find_session
+        {
             session.drain_messages(&query, filter);
         }
 
@@ -4713,6 +4891,8 @@ impl App {
         let visible_h = terminal.find_modal_list_height();
 
         let mut refilter = false;
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
 
         match key.code {
             KeyCode::Esc => {
@@ -4725,7 +4905,7 @@ impl App {
                     return Ok(());
                 }
             }
-            KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('o') if has_ctrl => {
                 if self.confirm_find_selection(selected, true, terminal)? {
                     return Ok(());
                 }
@@ -4735,7 +4915,7 @@ impl App {
                     selected = (selected + 1).min(total_matches - 1);
                 }
             }
-            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('n') if has_ctrl => {
                 if total_matches > 0 {
                     selected = (selected + 1).min(total_matches - 1);
                 }
@@ -4743,18 +4923,18 @@ impl App {
             KeyCode::Up => {
                 selected = selected.saturating_sub(1);
             }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('p') if has_ctrl => {
                 selected = selected.saturating_sub(1);
             }
             KeyCode::Tab => {
                 filter = filter.next();
                 refilter = true;
             }
-            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('t') if has_ctrl => {
                 filter = filter.next();
                 refilter = true;
             }
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('h') if has_ctrl => {
                 include_ignored = !include_ignored;
                 let root = self
                     .find_session
@@ -4778,13 +4958,13 @@ impl App {
                     refilter = true;
                 }
             }
-            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('w') if has_ctrl => {
                 if !query.is_empty() {
                     Self::pop_last_word(&mut query);
                     refilter = true;
                 }
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('u') if has_ctrl => {
                 if !query.is_empty() {
                     query.clear();
                     refilter = true;
@@ -4848,13 +5028,50 @@ impl App {
             return false;
         }
 
-        self.active_filter = None;
+        let reveal_hidden = comps.iter().any(|c| c.starts_with('.')) && !self.config.show_hidden;
+        let show_hidden = self.config.show_hidden || reveal_hidden;
+        let natural_sort = self.config.natural_sort;
 
-        if comps.iter().any(|c| c.starts_with('.')) && !self.config.show_hidden {
+        // Pre-validate and load every intermediate column before mutating live state so a
+        // failed navigation leaves `show_hidden`, `active_filter`, and open panes intact.
+        let mut root_buf = self.columns[self.active_col].clone();
+        if reveal_hidden && !root_buf.is_dirty() {
+            let _ = root_buf.reload(show_hidden, natural_sort);
+        }
+        let mut loaded_chain: Vec<DirectoryBuffer> = vec![root_buf];
+        for (idx, comp) in comps.iter().enumerate() {
+            let Some(pos) = loaded_chain[idx]
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == comp)
+            else {
+                return false;
+            };
+            loaded_chain[idx].cursor_row = pos;
+            loaded_chain[idx].clamp_cursor_normal();
+
+            if idx + 1 < comps.len() {
+                let next_dir = loaded_chain[idx].current_dir.join(comp);
+                let canon = next_dir.canonicalize().unwrap_or_else(|_| next_dir.clone());
+                let mut next_buf = if let Some(buf) = self.stashed_buffers.get(&canon).cloned() {
+                    buf
+                } else if let Ok(buf) = DirectoryBuffer::load(&canon, show_hidden, natural_sort) {
+                    buf
+                } else {
+                    return false;
+                };
+                if reveal_hidden && !next_buf.is_dirty() {
+                    let _ = next_buf.reload(show_hidden, natural_sort);
+                }
+                loaded_chain.push(next_buf);
+            }
+        }
+
+        self.active_filter = None;
+        if reveal_hidden {
             self.config.show_hidden = true;
             self.reload_clean_columns();
         }
-
         if comps.len() > 1 && self.active_col + 1 < self.columns.len() {
             let removed: Vec<DirectoryBuffer> =
                 self.columns.drain((self.active_col + 1)..).collect();
@@ -4863,28 +5080,15 @@ impl App {
             }
         }
 
-        for (idx, comp) in comps.iter().enumerate() {
-            let cur_col = self.active_col;
-            let Some(pos) = self.columns[cur_col]
-                .lines
-                .iter()
-                .position(|l| l.clean_name() == comp)
-            else {
-                self.ensure_child_preview();
-                return false;
-            };
-            self.columns[cur_col].cursor_row = pos;
-            self.columns[cur_col].clamp_cursor_normal();
-
-            if idx + 1 < comps.len() {
-                let next_dir = self.columns[cur_col].current_dir.join(comp);
-                if let Ok(buf) = self.load_or_unstash_buffer(&next_dir) {
-                    self.columns.push(buf);
-                    self.active_col += 1;
-                } else {
-                    self.ensure_child_preview();
-                    return false;
-                }
+        let start_col = self.active_col;
+        for (idx, buf) in loaded_chain.into_iter().enumerate() {
+            let canon = buf.current_dir.clone();
+            if idx == 0 {
+                self.columns[start_col] = buf;
+            } else {
+                self.stashed_buffers.remove(&canon);
+                self.columns.push(buf);
+                self.active_col += 1;
             }
         }
 
@@ -4978,7 +5182,7 @@ impl App {
         Ok(())
     }
 
-    /// Reload clean panes in one group, pruning deleted child columns cleanly.
+    /// Reload clean panes in one group, truncating invalidated child columns and walking up if root vanished.
     fn reload_clean_group(
         cols: &mut Vec<DirectoryBuffer>,
         active_col: &mut usize,
@@ -4987,17 +5191,32 @@ impl App {
         show_hidden: bool,
         natural_sort: bool,
     ) {
-        let mut idx = 0usize;
-        while idx < cols.len() {
-            if !cols[idx].is_dirty() && cols[idx].reload(show_hidden, natural_sort).is_err() && idx > 0
-            {
-                cols.remove(idx);
-                continue;
+        let mut valid_len = cols.len();
+        for (idx, col) in cols.iter_mut().enumerate() {
+            if !col.is_dirty() && col.reload(show_hidden, natural_sort).is_err() {
+                valid_len = idx;
+                break;
             }
-            idx += 1;
         }
-        if !cols.is_empty() {
-            *active_col = (*active_col).min(cols.len() - 1);
+        if valid_len == 0 && !cols.is_empty() {
+            let mut probe = cols[0].current_dir.clone();
+            while !probe.exists() {
+                if let Some(parent) = probe.parent() {
+                    probe = parent.to_path_buf();
+                } else {
+                    probe = PathBuf::from("/");
+                    break;
+                }
+            }
+            if let Ok(fresh) = DirectoryBuffer::load(&probe, show_hidden, natural_sort) {
+                *cols = vec![fresh];
+                *active_col = 0;
+            }
+        } else {
+            cols.truncate(valid_len);
+            if !cols.is_empty() {
+                *active_col = (*active_col).min(cols.len() - 1);
+            }
         }
         *view_offset = Self::clamp_view_offset_in_place(cols.len(), *active_col, *view_offset, budget);
     }
@@ -5134,8 +5353,18 @@ impl App {
                 Ok(true)
             }
             Some(GlobalUndoEntry::FsCommit { actions }) => {
-                for action in actions.iter().rev() {
+                for (rev_idx, action) in actions.iter().enumerate().rev() {
                     if let Err(e) = action.revert() {
+                        let remaining = actions[..=rev_idx].to_vec();
+                        let reverted = actions[rev_idx + 1..].to_vec();
+                        if !remaining.is_empty() {
+                            self.undo_history
+                                .push(GlobalUndoEntry::FsCommit { actions: remaining });
+                        }
+                        if !reverted.is_empty() {
+                            self.redo_history
+                                .push(GlobalUndoEntry::FsCommit { actions: reverted });
+                        }
                         self.reload_columns_after_fs_change();
                         return Err(e);
                     }
@@ -5153,7 +5382,13 @@ impl App {
     }
 
     /// Global redo across all columns (buffer edits and committed filesystem changes).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn redo(&mut self) -> Result<bool> {
+        self.redo_with_terminal(None)
+    }
+
+    /// Global redo with optional interactive terminal access for encrypted archive redo.
+    fn redo_with_terminal(&mut self, mut terminal: Option<&mut Terminal>) -> Result<bool> {
         let prev_loc = self
             .columns
             .get(self.active_col)
@@ -5175,8 +5410,18 @@ impl App {
                 Ok(true)
             }
             Some(GlobalUndoEntry::FsCommit { actions }) => {
-                for action in &actions {
-                    if let Err(e) = action.reapply() {
+                for (idx, action) in actions.iter().enumerate() {
+                    if let Err(e) = action.reapply_with_terminal(terminal.as_deref_mut()) {
+                        let applied = actions[..idx].to_vec();
+                        let remaining = actions[idx..].to_vec();
+                        if !applied.is_empty() {
+                            self.undo_history
+                                .push(GlobalUndoEntry::FsCommit { actions: applied });
+                        }
+                        if !remaining.is_empty() {
+                            self.redo_history
+                                .push(GlobalUndoEntry::FsCommit { actions: remaining });
+                        }
                         self.reload_columns_after_fs_change();
                         return Err(e);
                     }
@@ -5216,13 +5461,15 @@ impl App {
             Ok(batch) => batch,
             Err(err) => {
                 if let Some(partial) = err.downcast_ref::<crate::engine::PartialExecutionError>()
-                    && !partial.remaining_undo.is_empty()
+                    && (!partial.remaining_undo.is_empty() || partial.had_permanent_removal)
                 {
                     self.undo_history
                         .retain(|e| matches!(e, GlobalUndoEntry::FsCommit { .. }));
-                    self.undo_history.push(GlobalUndoEntry::FsCommit {
-                        actions: partial.remaining_undo.clone(),
-                    });
+                    if !partial.remaining_undo.is_empty() {
+                        self.undo_history.push(GlobalUndoEntry::FsCommit {
+                            actions: partial.remaining_undo.clone(),
+                        });
+                    }
                     self.redo_history.clear();
                     self.stashed_buffers.clear();
                     self.reload_columns_after_fs_change();
@@ -5244,9 +5491,10 @@ impl App {
 
         self.stashed_buffers.clear();
         self.reload_columns_after_fs_change();
+        let noun = if count == 1 { "change" } else { "changes" };
         self.set_status(format!(
-            "Successfully applied {} changes across directories",
-            count
+            "Successfully applied {} {} across directories",
+            count, noun
         ));
         Ok(())
     }
@@ -5380,7 +5628,6 @@ impl App {
             return;
         }
 
-        self.push_undo_snapshot();
         let items = self.clipboard.clone();
         let min_before_idx = usize::from(
             self.active_buffer()
@@ -5393,6 +5640,11 @@ impl App {
             .cursor_row
             .max(min_before_idx)
             .min(self.active_buffer().lines.len());
+
+        let mut first_inserted_row: Option<usize> = None;
+        let mut consumed_cut_indices: Vec<usize> = Vec::new();
+        let mut skipped_msg: Option<String> = None;
+        let mut snapshot_taken = false;
 
         for (idx, item) in items.iter().enumerate() {
             let mut pasted_line = item.line.clone();
@@ -5408,37 +5660,38 @@ impl App {
             };
 
             if item.is_cut {
-                let source_exists = pasted_line
-                    .source_path
-                    .as_ref()
-                    .map(|p| p.symlink_metadata().is_ok())
-                    .unwrap_or(false);
+                if let Some(ref src) = pasted_line.source_path {
+                    let source_exists = src.symlink_metadata().is_ok();
+                    if !source_exists {
+                        consumed_cut_indices.push(idx);
+                        skipped_msg = Some(format!(
+                            "Error: cut item '{}' no longer exists on disk",
+                            pasted_line.clean_name()
+                        ));
+                        continue;
+                    }
 
-                if !source_exists {
-                    // Previously cut item no longer exists at source (already trashed/moved)
-                    pasted_line.entry_id = None;
-                    pasted_line.source_path = None;
-                } else {
-                    let is_same_dir = pasted_line
-                        .source_path
-                        .as_ref()
-                        .and_then(|p| p.parent())
+                    let is_same_dir = src
+                        .parent()
                         .map(|p| p == self.active_buffer().current_dir)
                         .unwrap_or(false);
 
-                    // Check if the current buffer already contains a line referencing this source
-                    let already_in_buf = pasted_line.source_path.as_ref().is_some_and(|src| {
-                        self.active_buffer()
-                            .lines
-                            .iter()
-                            .any(|l| l.source_path.as_ref() == Some(src))
-                    });
-
+                    // Skip re-inserting a disk item already present in this buffer
+                    let already_in_buf = self
+                        .active_buffer()
+                        .lines
+                        .iter()
+                        .any(|l| l.source_path.as_ref() == Some(src));
                     if already_in_buf {
-                        // File was already restored/present; treat extra paste as new entry
-                        pasted_line.entry_id = None;
-                        pasted_line.source_path = None;
-                    } else if !is_same_dir {
+                        consumed_cut_indices.push(idx);
+                        skipped_msg = Some(format!(
+                            "Item '{}' is already in this directory",
+                            pasted_line.clean_name()
+                        ));
+                        continue;
+                    }
+
+                    if !is_same_dir {
                         pasted_line.entry_id = None;
                     } else if let Some(id) = pasted_line.entry_id {
                         // Verify EntryId still matches the same file in baseline after reloads
@@ -5480,22 +5733,37 @@ impl App {
                     .or(pasted_line.copy_source);
             }
 
+            if !snapshot_taken {
+                self.push_undo_snapshot();
+                snapshot_taken = true;
+            }
             self.active_buffer_mut().lines.insert(insert_idx, pasted_line);
+            if first_inserted_row.is_none() {
+                first_inserted_row = Some(insert_idx);
+            }
             if after {
                 self.active_buffer_mut().cursor_row = insert_idx;
             } else {
                 before_insert_idx = insert_idx + 1;
             }
 
-            // Consume cut flag so pasting a second time doesn't issue duplicate moves;
+            // Consume cut items so pressing `p` again does not create phantom empty files;
             // yanked (`yy`) items retain their `source_path` for repeated pastes.
-            if let Some(orig) = self.clipboard.get_mut(idx)
-                && orig.is_cut
-            {
-                orig.is_cut = false;
-                orig.line.entry_id = None;
-                orig.line.source_path = None;
+            if item.is_cut {
+                consumed_cut_indices.push(idx);
             }
+        }
+
+        for idx in consumed_cut_indices.into_iter().rev() {
+            if idx < self.clipboard.len() {
+                self.clipboard.remove(idx);
+            }
+        }
+        if let Some(first_row) = first_inserted_row {
+            self.active_buffer_mut().cursor_row = first_row;
+        }
+        if let Some(msg) = skipped_msg {
+            self.set_status(msg);
         }
 
         self.sync_cursor_to_filtered_view(false);
@@ -5586,7 +5854,7 @@ impl App {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
-        let next_level = current_level + 1;
+        let next_level = current_level.saturating_add(1);
 
         let mut cmd = Command::new(&shell);
         cmd.current_dir(&cwd)
@@ -5653,7 +5921,7 @@ impl App {
                 ""
             };
             self.set_status(format!(
-                "Error: configured editor '{}'{} was not found (check default_editor / $EDITOR)",
+                "Error: configured editor '{}'{} was not found (check default_editor / $EDITOR / $VISUAL)",
                 bin, hint
             ));
             None
@@ -5669,7 +5937,7 @@ impl App {
             return Ok(());
         }
         let parts = split_command_words(&self.config.default_editor);
-        if parts.is_empty() {
+        if parts.is_empty() || parts[0].trim().is_empty() {
             self.open_path_with_system_opener(path);
             return Ok(());
         }
@@ -5760,7 +6028,22 @@ impl App {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
-        (!configured_editor.is_empty() && bin_name == configured_editor)
+        let is_known_gui = matches!(
+            bin_name.as_str(),
+            "code"
+                | "codium"
+                | "subl"
+                | "zed"
+                | "kate"
+                | "gedit"
+                | "gnome-text-editor"
+                | "mousepad"
+                | "geany"
+                | "gvim"
+                | "neovide"
+                | "emacs"
+        );
+        (!is_known_gui && !configured_editor.is_empty() && bin_name == configured_editor)
             || (configured_editor == "neovim" && bin_name == "nvim")
             || matches!(
                 bin_name.as_str(),
@@ -5790,9 +6073,19 @@ impl App {
         path: &Path,
         terminal: &mut Terminal,
     ) -> Result<()> {
+        let cwd = self.active_buffer().current_dir.clone();
+        let was_active = terminal.is_active();
+        let current_level: usize = std::env::var("EULER_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let next_level = current_level.saturating_add(1);
+
         terminal.suspend()?;
 
         let mut cmd = Command::new(bin);
+        cmd.current_dir(&cwd)
+            .env("EULER_LEVEL", next_level.to_string());
         cmd.args(args);
         cmd.arg(path);
         cmd.stdin(std::process::Stdio::inherit());
@@ -5801,7 +6094,9 @@ impl App {
 
         let status = cmd.status();
 
-        terminal.resume()?;
+        if was_active {
+            terminal.resume()?;
+        }
 
         match status {
             Ok(s) if !s.success() => {
@@ -5810,10 +6105,9 @@ impl App {
             Err(e) => {
                 self.set_status(format!("Error: failed to run '{}': {}", bin, e));
             }
-            _ => {
-                self.reload_clean_columns();
-            }
+            _ => {}
         }
+        self.reload_clean_columns();
 
         Ok(())
     }
@@ -5822,9 +6116,16 @@ impl App {
     fn launch_detached_from_cmd(&mut self, cmd_str: &str, default_bin: &str, target: &Path) {
         let parts = split_command_words(cmd_str);
         let home = resolve_home_dir();
+        let path_env = std::env::var_os("PATH");
         let (bin, args): (String, &[String]) = match parts.split_first() {
-            Some((b, a)) => (expand_tilde(b, home.as_deref()), a),
-            None => (default_bin.to_string(), &[][..]),
+            Some((b, a)) if !b.trim().is_empty() => {
+                let expanded = expand_tilde(b, home.as_deref());
+                let resolved =
+                    resolve_command_bin(&expanded, home.as_deref(), path_env.as_deref())
+                        .unwrap_or(expanded);
+                (resolved, a)
+            }
+            _ => (default_bin.to_string(), &[][..]),
         };
 
         self.spawn_detached_program(&bin, args, target);
@@ -5832,7 +6133,9 @@ impl App {
 
     /// Spawn a program detached in background and report stderr/non-zero failures asynchronously.
     fn spawn_detached_program(&mut self, bin: &str, args: &[String], target: &Path) {
+        let cwd = self.active_buffer().current_dir.clone();
         let res = Command::new(bin)
+            .current_dir(&cwd)
             .args(args)
             .arg(target)
             .stdin(std::process::Stdio::null())
@@ -5848,7 +6151,11 @@ impl App {
                 std::thread::spawn(move || match child.wait_with_output() {
                     Ok(output) if !output.status.success() => {
                         let stderr = String::from_utf8_lossy(&output.stderr);
-                        let detail = stderr.lines().next().unwrap_or("").trim();
+                        let detail = stderr
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim();
                         let msg = if detail.is_empty() {
                             format!("Error: {} exited with {}", bin_name, output.status)
                         } else {
@@ -6001,11 +6308,11 @@ fn lookup_etc_id_name(path: &str, target_id: u32) -> Option<String> {
             continue;
         }
         let mut parts = line.split(':');
-        let name = parts.next()?;
-        let _pw = parts.next()?;
-        if let Some(id_str) = parts.next()
-            && id_str.trim().parse::<u32>().ok() == Some(target_id)
-        {
+        let (Some(name), Some(_pw), Some(id_str)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if id_str.trim().parse::<u32>().ok() == Some(target_id) {
             return Some(name.to_string());
         }
     }
@@ -7009,13 +7316,19 @@ mod tests {
         let mut app = App::new(&temp_dir, config).unwrap();
         let mut term = Terminal::headless();
 
-        // Successful shell command creates a file in active dir, sets EULER_LEVEL, and reloads buffer
+        // Successful shell command creates a file in active dir, increments EULER_LEVEL, and reloads buffer
+        let expected_level = std::env::var("EULER_LEVEL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .saturating_add(1)
+            .to_string();
         app.execute_colon_command("!touch created_by_shell.txt; echo $EULER_LEVEL > level.txt", &mut term)
             .unwrap();
         assert!(temp_dir.join("created_by_shell.txt").exists());
         assert_eq!(
             fs::read_to_string(temp_dir.join("level.txt")).unwrap().trim(),
-            "1"
+            expected_level
         );
         assert!(app
             .active_buffer()
@@ -7181,10 +7494,12 @@ mod tests {
             "hello archive"
         );
 
-        // 3. Undo restores removed tar? Wait: when trash_deletes=false it's permanently unlinked;
-        // CreatedDir undo removes extracted dir cleanly.
+        // 3. When trash_deletes=false the original archive was permanently removed, so undo must
+        // NOT delete the sole remaining extracted directory (only plan1's copy+extract was undoable).
         assert!(app.undo().unwrap());
-        assert!(!src_dir.join("bundle").exists());
+        assert!(src_dir.join("bundle").exists());
+        assert!(!app.undo().unwrap());
+        assert!(src_dir.join("bundle").exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -7319,7 +7634,7 @@ mod tests {
         app.execute_colon_command("w", &mut term).unwrap();
         assert!(matches!(app.mode, Mode::ArchiveChoiceModal { .. }));
 
-        // Choose '1' (Convert): extracts f1.tar.gz contents and repacks into f1.zip
+        // Choose '1' (Convert): because trash_deletes=false and confirm_diff=true, ConfirmModal warns first
         app.handle_archive_choice_modal(
             KeyEvent::from(KeyCode::Char('1')),
             0,
@@ -7327,6 +7642,9 @@ mod tests {
             &mut term,
         )
         .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { .. }));
+        app.handle_confirm_modal(KeyEvent::from(KeyCode::Char('y')), 0, &mut term)
+            .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert!(!tar_path.exists(), "Original f1.tar.gz should be removed after rename->convert");
         assert!(temp_dir.join("f1.zip").exists());
@@ -7362,6 +7680,9 @@ mod tests {
             &mut term,
         )
         .unwrap();
+        assert!(matches!(app.mode, Mode::ConfirmModal { .. }));
+        app.handle_confirm_modal(KeyEvent::from(KeyCode::Char('y')), 0, &mut term)
+            .unwrap();
         assert_eq!(app.mode, Mode::Normal);
         assert!(temp_dir.join("f1.7z").exists());
 
@@ -10744,6 +11065,150 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.text == "unsaved_stashed.txt"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_app_consistency_regressions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_app_consistency_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let dir_a = temp_dir.join("dir_a");
+        let dir_b = temp_dir.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("foo1.txt"), "1").unwrap();
+        fs::write(dir_a.join("bar.txt"), "bar").unwrap();
+        fs::write(dir_a.join("foo2.txt"), "2").unwrap();
+        fs::write(dir_a.join("foo3.txt"), "3").unwrap();
+        fs::write(dir_b.join("only.txt"), "only").unwrap();
+
+        let mut app = App::new(&dir_a, Config::default()).unwrap();
+        let mut term = Terminal::headless();
+
+        // 1. Multicursor rows stay pinned during active '/' filter so hidden 'bar.txt' is untouched
+        app.active_filter = Some("foo".to_string());
+        app.active_buffer_mut().cursor_row = 1; // bar.txt is row 1? Find foo1.txt dynamically
+        let foo1 = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "foo1.txt")
+            .unwrap();
+        let foo2 = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "foo2.txt")
+            .unwrap();
+        app.active_buffer_mut().cursor_row = foo1;
+        app.mode = Mode::Multicursor {
+            anchor_row: foo1,
+            cursors: vec![(foo1, 0, None), (foo2, 0, None)],
+            primary_idx: 1,
+            dollar_end: false,
+            target_col: 0,
+        };
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')), &mut term)
+            .unwrap();
+        assert_eq!(app.active_buffer().lines[foo1].text, "oo1.txt");
+        assert_eq!(app.active_buffer().lines[foo2].text, "oo2.txt");
+        assert!(app.pinned_filter_rows().contains(&foo1));
+        assert!(app.pinned_filter_rows().contains(&foo2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')), &mut term)
+            .unwrap();
+        if let Mode::Multicursor { cursors, .. } = &app.mode {
+            let bar_idx = app
+                .active_buffer()
+                .lines
+                .iter()
+                .position(|l| l.clean_name() == "bar.txt")
+                .unwrap();
+            assert!(
+                cursors.iter().all(|&(r, _, _)| r != bar_idx),
+                "hidden non-matching row 'bar.txt' must not receive a multicursor"
+            );
+        } else {
+            panic!("expected Multicursor mode");
+        }
+        app.mode = Mode::Normal;
+        app.active_filter = None;
+
+        // 2. Closing a clean group displaying dir_a must NOT wipe another group's dirty stashed dir_a
+        let mut app2 = App::new(&dir_a, Config::default()).unwrap();
+        app2.open_folder_in_new_group_and_focus(&dir_b, None).unwrap();
+        let mut dirty_a = DirectoryBuffer::load(&dir_a, true, true).unwrap();
+        let mut added = crate::buffer::BufferLine::new_empty();
+        added.text = "keep_stashed.txt".to_string();
+        dirty_a.lines.push(added);
+        let canon_a = dir_a.canonicalize().unwrap();
+        app2.stashed_buffers.insert(canon_a.clone(), dirty_a);
+        app2.close_group_at(0, false);
+        assert!(app2.stashed_buffers.contains_key(&canon_a));
+
+        // 3. Conflicting dirty edits for the same directory across two open groups error instead of dropping one
+        let mut app3 = App::new_with_dirs(&[dir_a.clone(), dir_a.clone()], Config::default()).unwrap();
+        app3.columns[0].lines[1].text = "edit_in_group1.txt".to_string();
+        app3.group_slots[1].as_mut().unwrap().columns[0].lines[1].text =
+            "edit_in_group2.txt".to_string();
+        assert!(app3.collect_all_diffs().is_err());
+
+        // 4. Double paste after cut does NOT create a phantom empty file; missing cut source skips with error
+        let mut app4 = App::new(&dir_b, Config::default()).unwrap();
+        let cut_line = app4.active_buffer().lines[1].clone();
+        app4.clipboard = vec![ClipboardItem {
+            line: cut_line,
+            is_cut: true,
+        }];
+        let _ = app4.active_buffer_mut().delete_line();
+        app4.paste_clipboard(true);
+        assert_eq!(app4.active_buffer().lines.len(), 2);
+        app4.paste_clipboard(true);
+        assert_eq!(app4.active_buffer().lines.len(), 2);
+
+        let mut missing_line = crate::buffer::BufferLine::new_empty();
+        missing_line.text = "gone.txt".to_string();
+        missing_line.source_path = Some(dir_b.join("does_not_exist.txt"));
+        app4.clipboard = vec![ClipboardItem {
+            line: missing_line,
+            is_cut: true,
+        }];
+        app4.paste_clipboard(true);
+        assert_eq!(app4.active_buffer().lines.len(), 2);
+        assert!(app4
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.starts_with("Error:")));
+
+        // 5. Undo/redo retains FsCommit on mid-batch failure
+        let f1 = dir_b.join("u1.txt");
+        let f2 = dir_b.join("u2.txt");
+        let f3 = dir_b.join("u3.txt");
+        fs::write(&f1, "one").unwrap();
+        fs::write(&f2, "two").unwrap();
+        fs::write(&f3, "collide").unwrap();
+        app4.undo_history.clear();
+        app4.redo_history.clear();
+        app4.undo_history.push(GlobalUndoEntry::FsCommit {
+            actions: vec![
+                crate::engine::UndoAction::Renamed {
+                    from: f3.clone(), // occupied -> fails during reverse revert!
+                    to: f1.clone(),
+                    trash_info: None,
+                },
+                crate::engine::UndoAction::CreatedFile(f2.clone()),
+            ],
+        });
+        assert!(app4.undo().is_err());
+        assert_eq!(app4.undo_history.len(), 1);
+        assert_eq!(app4.redo_history.len(), 1);
+
+        // 6. Duplicate entry_id + deletion reports dirty
+        let mut dup_buf = DirectoryBuffer::load(&dir_a, true, true).unwrap();
+        let dup_line = dup_buf.lines[1].clone();
+        dup_buf.lines[2] = dup_line;
+        assert!(dup_buf.is_dirty());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

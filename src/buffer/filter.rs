@@ -343,7 +343,12 @@ pub fn compute_filtered_rows(
                     tier,
                     case_exact,
                     tail,
-                    is_folder: line.is_dir(),
+                    is_folder: line.is_dir()
+                        || (line.is_symlink()
+                            && line
+                                .source_path
+                                .as_ref()
+                                .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir()))),
                     full_name: clean.to_string(),
                 },
                 FilteredRow {

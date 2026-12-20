@@ -710,3 +710,186 @@ fn test_swap_with_archive_mismatch_collision_under_moved_dir_and_compress_reader
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_engine_consistency_regressions() {
+    use euler::engine::{
+        finalize_plan_actions, ArchiveFormat, FsPlan, PartialExecutionError, UndoAction,
+    };
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("euler_consistency_reg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    // 1. Self-copy onto a vacated path is rejected cleanly
+    let a = temp_dir.join("a.txt");
+    let b = temp_dir.join("b.txt");
+    fs::write(&a, "alpha").unwrap();
+    let self_copy = finalize_plan_actions(vec![
+        FsAction::Rename {
+            from: a.clone(),
+            to: b.clone(),
+        },
+        FsAction::Copy {
+            from: a.clone(),
+            to: a.clone(),
+            is_dir: false,
+        },
+    ]);
+    assert!(self_copy.is_err());
+
+    // 2. Copying or moving a directory into its own descendant is rejected
+    let parent_dir = temp_dir.join("parent");
+    fs::create_dir_all(&parent_dir).unwrap();
+    assert!(finalize_plan_actions(vec![FsAction::Copy {
+        from: parent_dir.clone(),
+        to: parent_dir.join("child"),
+        is_dir: true,
+    }])
+    .is_err());
+    assert!(finalize_plan_actions(vec![FsAction::Move {
+        from: parent_dir.clone(),
+        to: parent_dir.join("child"),
+    }])
+    .is_err());
+
+    // 3. Extract runs before child writes inside the destination directory
+    let payload_dir = temp_dir.join("payload");
+    fs::create_dir_all(&payload_dir).unwrap();
+    fs::write(payload_dir.join("from_zip.txt"), "zipped").unwrap();
+    let arc_zip = temp_dir.join("arc.zip");
+    execute_plan(
+        &FsPlan {
+            actions: vec![FsAction::Compress {
+                source: payload_dir.clone(),
+                archive: arc_zip.clone(),
+                format: ArchiveFormat::Zip,
+                remove_source: true,
+            }],
+        },
+        false,
+    )
+    .unwrap();
+    let extracted = temp_dir.join("extracted");
+    let extract_plus_child = finalize_plan_actions(vec![
+        FsAction::Extract {
+            archive: arc_zip,
+            dest_dir: extracted.clone(),
+            format: ArchiveFormat::Zip,
+            remove_source: false,
+        },
+        FsAction::CreateDir {
+            path: extracted.join("sub"),
+        },
+    ])
+    .unwrap();
+    assert!(matches!(extract_plus_child.actions[0], FsAction::Extract { .. }));
+    execute_plan(&extract_plus_child, false).unwrap();
+    assert!(extracted.join("from_zip.txt").exists());
+    assert!(extracted.join("sub").is_dir());
+
+    // 4. ArchiveMismatch with remove_source inside Trash/files flags permanent deletion
+    let trash_files = temp_dir.join("Trash/files");
+    fs::create_dir_all(&trash_files).unwrap();
+    let trashed_zip = trash_files.join("old.zip");
+    let mismatch = FsAction::ArchiveMismatch {
+        from: trashed_zip.clone(),
+        to: trash_files.join("old.tar.gz"),
+        from_format: ArchiveFormat::Zip,
+        to_format: ArchiveFormat::TarGz,
+        remove_source: true,
+    };
+    assert!(mismatch.is_permanent_trash_deletion(&trash_files));
+
+    // 5. Deleted symlink-to-dir does not vacate descendants of its target directory
+    #[cfg(unix)]
+    {
+        let real = temp_dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let target_file = real.join("keep.txt");
+        fs::write(&target_file, "safe").unwrap();
+        let sym_dir = temp_dir.join("sym_dir");
+        std::os::unix::fs::symlink(&real, &sym_dir).unwrap();
+        let res = finalize_plan_actions(vec![
+            FsAction::Delete {
+                path: sym_dir.clone(),
+                is_dir: false,
+            },
+            FsAction::CreateFile {
+                path: sym_dir.join("keep.txt"),
+            },
+        ]);
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "safe");
+    }
+
+    // 6. Compress { remove_source: true } waits for child CreateFile inside source
+    let src_folder = temp_dir.join("to_pack");
+    fs::create_dir_all(&src_folder).unwrap();
+    fs::write(src_folder.join("orig.txt"), "1").unwrap();
+    let out_tar = temp_dir.join("to_pack.tar.gz");
+    let compress_with_child = finalize_plan_actions(vec![
+        FsAction::Compress {
+            source: src_folder.clone(),
+            archive: out_tar.clone(),
+            format: ArchiveFormat::TarGz,
+            remove_source: true,
+        },
+        FsAction::CreateFile {
+            path: src_folder.join("added.txt"),
+        },
+    ])
+    .unwrap();
+    assert!(matches!(
+        compress_with_child.actions[0],
+        FsAction::CreateFile { .. }
+    ));
+    execute_plan(&compress_with_child, false).unwrap();
+    assert!(!src_folder.exists());
+    let verify_tar = temp_dir.join("verify_tar");
+    euler::engine::archive::extract_archive(&out_tar, &verify_tar, ArchiveFormat::TarGz, None)
+        .unwrap();
+    assert!(verify_tar.join("added.txt").exists());
+
+    // 7. Permanent deletion followed by failure returns PartialExecutionError with had_permanent_removal
+    let victim = temp_dir.join("victim.txt");
+    fs::write(&victim, "bye").unwrap();
+    let partial_err = execute_plan(
+        &FsPlan {
+            actions: vec![
+                FsAction::Delete {
+                    path: victim.clone(),
+                    is_dir: false,
+                },
+                FsAction::Rename {
+                    from: temp_dir.join("does_not_exist"),
+                    to: temp_dir.join("never"),
+                },
+            ],
+        },
+        false,
+    )
+    .unwrap_err();
+    let partial = partial_err
+        .downcast_ref::<PartialExecutionError>()
+        .expect("expected PartialExecutionError after permanent delete + failure");
+    assert!(partial.had_permanent_removal);
+    assert!(!victim.exists());
+
+    // 8. UndoAction::revert refuses to overwrite an existing file at `from`
+    let f_from = temp_dir.join("from.txt");
+    let f_to = temp_dir.join("to.txt");
+    fs::write(&f_from, "new_at_from").unwrap();
+    fs::write(&f_to, "moved_to").unwrap();
+    let undo_ren = UndoAction::Renamed {
+        from: f_from.clone(),
+        to: f_to.clone(),
+        trash_info: None,
+    };
+    assert!(undo_ren.revert().is_err());
+    assert_eq!(fs::read_to_string(&f_from).unwrap(), "new_at_from");
+    assert_eq!(fs::read_to_string(&f_to).unwrap(), "moved_to");
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

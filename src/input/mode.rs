@@ -82,7 +82,7 @@ pub enum Mode {
     /// Command Mode: bottom command bar for `:w`, `:q`, etc.
     Command { input: String },
 
-    /// Search Mode: bottom search prompt for `/pattern` across the visible screen.
+    /// Search Mode: bottom search prompt for live active-pane `/pattern` filtering.
     Search { input: String },
 
     /// Flash Mode (`zk`): incremental screen-wide jump labels (like flash.nvim).

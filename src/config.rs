@@ -103,7 +103,7 @@ pub struct Config {
     /// Whether deleted files are moved to system trash (true) or permanently deleted (false).
     pub trash_deletes: bool,
 
-    /// Whether to sort filenames using natural sorting (e.g. "2.txt" before "10.txt").
+    /// Whether to sort filenames naturally within files-before-folders groups (e.g. "2.txt" before "10.txt").
     pub natural_sort: bool,
 
     /// Default command for opening files in terminal (e.g. "nvim", "neovim", "vim", "nano").
@@ -111,7 +111,7 @@ pub struct Config {
     #[serde(alias = "editor", deserialize_with = "deserialize_null_default")]
     pub default_editor: String,
 
-    /// System opener command for `gx` (e.g. "xdg-open", "open").
+    /// System opener command for `<Enter>`, `gx`, and empty `default_editor` fallback (e.g. "xdg-open").
     #[serde(deserialize_with = "deserialize_null_opener")]
     pub opener: String,
 
@@ -172,17 +172,17 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Load config from `$XDG_CONFIG_HOME/euler/config.yaml` (or `~/.config/euler/config.yaml`),
-    /// returning the config plus an optional error/warning message if the file could not be parsed.
+    /// Load config from `$XDG_CONFIG_HOME/euler/config.yaml` (or `config.yml`, falling back to
+    /// `~/.config/euler/`), returning the config plus an optional warning if parsing failed.
     pub fn load_with_warning() -> (Self, Option<String>) {
         if let Some(config_root) = dirs_config_path() {
             let euler_dir = config_root.join("euler");
             let yaml_path = euler_dir.join("config.yaml");
             let yml_path = euler_dir.join("config.yml");
 
-            let target = if yaml_path.exists() {
+            let target = if yaml_path.symlink_metadata().is_ok() {
                 Some(yaml_path)
-            } else if yml_path.exists() {
+            } else if yml_path.symlink_metadata().is_ok() {
                 Some(yml_path)
             } else {
                 None
@@ -198,7 +198,7 @@ impl Config {
         (Self::default(), None)
     }
 
-    /// Load config from `$HOME/.config/euler/config.yaml`, or return default.
+    /// Load config from `$XDG_CONFIG_HOME/euler/config.{yaml,yml}` (or `~/.config/euler/`), or return default.
     pub fn load_or_default() -> Self {
         Self::load_with_warning().0
     }
@@ -226,7 +226,7 @@ pub(crate) fn expand_tilde(token: &str, home_dir: Option<&Path>) -> String {
 /// Return the user's home directory from `$HOME` when set and non-empty.
 pub(crate) fn resolve_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
+        .filter(|h| !h.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
 }
 
@@ -365,6 +365,15 @@ mod tests {
 
         fs::write(&cfg_path, "default_editor: hx\neditor: [nvim]\n").unwrap();
         assert!(Config::load_from_path(&cfg_path).is_err());
+
+        // Broken symlink config file returns an error via load_from_path
+        #[cfg(unix)]
+        {
+            let broken_cfg = temp_dir.join("broken_config.yaml");
+            std::os::unix::fs::symlink(temp_dir.join("missing.yaml"), &broken_cfg).unwrap();
+            assert!(broken_cfg.symlink_metadata().is_ok());
+            assert!(Config::load_from_path(&broken_cfg).is_err());
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

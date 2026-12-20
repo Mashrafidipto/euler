@@ -3,7 +3,7 @@
 use super::archive::{
     is_archive_format_mismatch, is_compress_transition, is_extract_transition, ArchiveFormat,
 };
-use super::executor::is_inside_trash_files_dir;
+use super::executor::{is_inside_trash_files_dir, trash_info_path_for};
 use crate::buffer::{dir_buffer::normalize_lexical_path, BufferLine, EntryId, ItemMeta};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -115,7 +115,7 @@ impl FsAction {
         }
     }
 
-    /// Format a human-readable, color-badge summary line for diff and confirmation modals.
+    /// Format a plain-text summary line for diff and confirmation modals.
     pub fn description(&self) -> String {
         match self {
             FsAction::CreateFile { path } => {
@@ -216,6 +216,11 @@ impl FsAction {
                 from,
                 remove_source: true,
                 ..
+            }
+            | FsAction::ArchiveMismatch {
+                from,
+                remove_source: true,
+                ..
             } => is_inside_trash_files_dir(from, trash_files_dir),
             _ => false,
         }
@@ -242,6 +247,33 @@ impl FsPlan {
     /// Whether this plan contains any file or directory deletion actions.
     pub fn has_deletions(&self) -> bool {
         self.actions.iter().any(|a| matches!(a, FsAction::Delete { .. }))
+    }
+
+    /// Whether this plan contains any archive action that permanently removes its source
+    /// (because `trash_deletes` is disabled or the source lives inside `trash_files_dir`).
+    pub fn has_permanent_archive_removals(
+        &self,
+        trash_deletes: bool,
+        trash_files_dir: &Path,
+    ) -> bool {
+        self.actions.iter().any(|a| match a {
+            FsAction::Extract {
+                archive,
+                remove_source: true,
+                ..
+            } => !trash_deletes || is_inside_trash_files_dir(archive, trash_files_dir),
+            FsAction::Compress {
+                source,
+                remove_source: true,
+                ..
+            } => !trash_deletes || is_inside_trash_files_dir(source, trash_files_dir),
+            FsAction::ConvertArchive {
+                from,
+                remove_source: true,
+                ..
+            } => !trash_deletes || is_inside_trash_files_dir(from, trash_files_dir),
+            _ => false,
+        })
     }
 
     /// Whether this plan permanently deletes any entry inside `trash_files_dir`.
@@ -303,20 +335,23 @@ impl FsPlan {
                             to,
                             is_dir: false,
                         }
-                    } else if from.parent() == to.parent() {
-                        FsAction::Rename { from, to }
                     } else {
-                        FsAction::Move { from, to }
+                        make_transfer_action(from, to)
                     }
                 }
             },
             _ => return Ok(false),
         };
 
-        self.actions[idx] = replacement;
-        if !self.has_archive_mismatches() {
-            let current = std::mem::take(&mut self.actions);
-            self.actions = finalize_plan_actions(current)?.actions;
+        let mut next_actions = self.actions.clone();
+        next_actions[idx] = replacement;
+        let still_has_mismatches = next_actions
+            .iter()
+            .any(|a| matches!(a, FsAction::ArchiveMismatch { .. }));
+        if !still_has_mismatches {
+            self.actions = finalize_plan_actions(next_actions)?.actions;
+        } else {
+            self.actions = next_actions;
         }
         Ok(true)
     }
@@ -361,10 +396,8 @@ fn classify_transfer_action(from: PathBuf, to: PathBuf, raw_text: &str, is_copy:
             .map(|m| m.is_dir())
             .unwrap_or(false);
         FsAction::Copy { from, to, is_dir }
-    } else if from.parent() == to.parent() {
-        FsAction::Rename { from, to }
     } else {
-        FsAction::Move { from, to }
+        make_transfer_action(from, to)
     }
 }
 
@@ -387,11 +420,11 @@ pub fn compute_diff_actions(
     let active_sources: HashSet<PathBuf> = lines
         .iter()
         .filter(|l| !l.is_current_dir && !l.clean_name().is_empty())
-        .filter_map(|l| l.source_path.clone())
+        .filter_map(|l| l.source_path.as_deref().map(normalize_lexical_path))
         .collect();
 
     for (id, (name, meta)) in baseline {
-        let orig_path = current_dir.join(name);
+        let orig_path = normalize_lexical_path(&current_dir.join(name));
         if !active_ids.contains(id) && !active_sources.contains(&orig_path) {
             deletes.push(FsAction::Delete {
                 path: orig_path,
@@ -413,15 +446,16 @@ pub fn compute_diff_actions(
         let target_path = normalize_lexical_path(&current_dir.join(text));
         let action_opt = if let Some(ref copy_from) = line.copy_source {
             Some(classify_transfer_action(
-                copy_from.clone(),
+                normalize_lexical_path(copy_from),
                 target_path,
                 &line.text,
                 true,
             ))
         } else if let Some(ref from) = line.source_path {
-            if normalize_lexical_path(from) != target_path {
+            let norm_from = normalize_lexical_path(from);
+            if norm_from != target_path {
                 Some(classify_transfer_action(
-                    from.clone(),
+                    norm_from,
                     target_path,
                     &line.text,
                     false,
@@ -490,6 +524,7 @@ struct PlanUnit {
     deletes: Vec<PathBuf>,
     transfer_edges: Vec<(PathBuf, PathBuf)>,
     is_create_dir: bool,
+    is_extract: bool,
     rank: u8,
     orig_idx: usize,
 }
@@ -515,6 +550,7 @@ impl PlanUnit {
             _ => Vec::new(),
         };
         let is_create_dir = matches!(action, FsAction::CreateDir { .. });
+        let is_extract = matches!(action, FsAction::Extract { .. });
         let rank = action_rank(&action);
 
         Self {
@@ -525,6 +561,7 @@ impl PlanUnit {
             deletes,
             transfer_edges,
             is_create_dir,
+            is_extract,
             rank,
             orig_idx,
         }
@@ -565,24 +602,69 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     let deleted_paths: Vec<PathBuf> = actions
         .iter()
         .filter_map(|a| match a {
-            FsAction::Delete { path, .. } => Some(normalize_lexical_path(path)),
+            FsAction::Delete { path, is_dir: true } => Some(normalize_lexical_path(path)),
             _ => None,
         })
         .collect();
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
+    let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
     for action in &actions {
+        if let Some(src) = action.read_source() {
+            reserved_paths.insert(normalize_lexical_path(src));
+        }
         if let Some(target) = action.target_path() {
             let norm_target = normalize_lexical_path(target);
+            reserved_paths.insert(norm_target.clone());
+            if let FsAction::Copy { from, .. } = action {
+                let norm_from = normalize_lexical_path(from);
+                if norm_from == norm_target {
+                    bail!("Cannot copy {:?} onto itself", from);
+                }
+            }
+            if let FsAction::Copy { from, is_dir, .. } = action
+                && (*is_dir || from.symlink_metadata().is_ok_and(|m| m.is_dir()))
+            {
+                let norm_from = normalize_lexical_path(from);
+                if norm_target != norm_from && norm_target.starts_with(&norm_from) {
+                    bail!(
+                        "Cannot copy directory {:?} into its own descendant {:?}",
+                        from,
+                        target
+                    );
+                }
+            }
+            if let FsAction::Rename { from, .. } | FsAction::Move { from, .. } = action
+                && from.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                let norm_from = normalize_lexical_path(from);
+                if norm_target != norm_from && norm_target.starts_with(&norm_from) {
+                    bail!(
+                        "Cannot move directory {:?} into its own descendant {:?}",
+                        from,
+                        target
+                    );
+                }
+            }
             if !seen_targets.insert(norm_target.clone()) {
                 bail!(
                     "Collision detected: Multiple entries target the same destination: {:?}",
                     target
                 );
             }
-            // Only exact vacated paths (or descendants of deleted directories) will be cleared before
+            let reads_under_deleted_dir = action.read_source().is_some_and(|src| {
+                let norm_src = normalize_lexical_path(src);
+                deleted_paths
+                    .iter()
+                    .any(|d| norm_target != *d && norm_target.starts_with(d) && norm_src.starts_with(d))
+            });
+            // Only exact vacated paths (or descendants of deleted directories, unless reading
+            // from inside the same deleted directory before deletion) will be cleared before
             // a fresh write; writes inside a renamed/moved directory run BEFORE that directory moves.
             let is_vacated = vacated_paths.contains(&norm_target)
-                || deleted_paths.iter().any(|d| norm_target.starts_with(d));
+                || (!reads_under_deleted_dir
+                    && deleted_paths
+                        .iter()
+                        .any(|d| norm_target != *d && norm_target.starts_with(d)));
             if target.symlink_metadata().is_ok() && !is_vacated {
                 bail!(
                     "Collision detected: Destination already exists: {:?}",
@@ -602,14 +684,19 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
     for (idx, action) in actions.into_iter().enumerate() {
         match &action {
             FsAction::Rename { from, to } | FsAction::Move { from, to } if !has_mismatches => {
-                transfers.push((idx, from.clone(), to.clone(), action));
+                transfers.push((
+                    idx,
+                    normalize_lexical_path(from),
+                    normalize_lexical_path(to),
+                    action,
+                ));
             }
             _ => units.push(PlanUnit::from_single(action, idx)),
         }
     }
 
     if !has_mismatches {
-        units.extend(build_transfer_units(transfers));
+        units.extend(build_transfer_units(transfers, &mut reserved_paths));
     }
 
     let ordered = topological_order_units(units);
@@ -618,7 +705,10 @@ pub fn finalize_plan_actions(actions: Vec<FsAction>) -> Result<FsPlan> {
 
 /// Convert `Rename` and `Move` edges into execution units, staging pure cycles
 /// (such as `A -> B` and `B -> A`, including cross-directory moves) through a unique temporary path.
-fn build_transfer_units(transfers: Vec<(usize, PathBuf, PathBuf, FsAction)>) -> Vec<PlanUnit> {
+fn build_transfer_units(
+    transfers: Vec<(usize, PathBuf, PathBuf, FsAction)>,
+    reserved_paths: &mut HashSet<PathBuf>,
+) -> Vec<PlanUnit> {
     let mut units = Vec::new();
     let mut transfer_map: BTreeMap<PathBuf, (PathBuf, usize, FsAction)> = BTreeMap::new();
     let mut in_degree: HashMap<PathBuf, usize> = HashMap::new();
@@ -680,17 +770,20 @@ fn build_transfer_units(transfers: Vec<(usize, PathBuf, PathBuf, FsAction)>) -> 
         }
 
         if chain.len() >= 2 && curr == start {
-            let mut temp_path =
-                PathBuf::from(format!("{}.__euler_swap_tmp__", chain[0].display()));
+            let mut temp_os = chain[0].as_os_str().to_os_string();
+            temp_os.push(".__euler_swap_tmp__");
+            let mut temp_path = PathBuf::from(temp_os);
             let mut counter = 1usize;
-            while temp_path.symlink_metadata().is_ok() {
-                temp_path = PathBuf::from(format!(
-                    "{}.__euler_swap_tmp_{}",
-                    chain[0].display(),
-                    counter
-                ));
+            while temp_path.symlink_metadata().is_ok()
+                || trash_info_path_for(&temp_path).is_some_and(|p| p.symlink_metadata().is_ok())
+                || reserved_paths.contains(&temp_path)
+            {
+                let mut next_os = chain[0].as_os_str().to_os_string();
+                next_os.push(format!(".__euler_swap_tmp_{}__", counter));
+                temp_path = PathBuf::from(next_os);
                 counter += 1;
             }
+            reserved_paths.insert(temp_path.clone());
 
             let mut staged_actions = Vec::with_capacity(chain.len() + 1);
             staged_actions.push(make_transfer_action(chain[0].clone(), temp_path.clone()));
@@ -718,6 +811,7 @@ fn build_transfer_units(transfers: Vec<(usize, PathBuf, PathBuf, FsAction)>) -> 
                 deletes: Vec::new(),
                 transfer_edges,
                 is_create_dir: false,
+                is_extract: false,
                 rank: if has_move { 3 } else { 2 },
                 orig_idx: min_idx,
             });
@@ -810,8 +904,22 @@ fn topological_order_units(units: Vec<PlanUnit>) -> Vec<FsAction> {
                 }
             }
 
-            // 4. Parent CreateDir must run before writes strictly inside it
-            if units[i].is_create_dir {
+            // 3b. Operations strictly inside a non-delete vacated source (e.g. Compress with
+            //     remove_source: true) must finish before that source is archived and removed.
+            for vac in &units[j].vacates {
+                if !units[j].deletes.contains(vac)
+                    && !units[i]
+                        .vacates
+                        .iter()
+                        .any(|v| v == vac || vac.starts_with(v))
+                    && units[i].all_paths().any(|p| p != vac && p.starts_with(vac))
+                {
+                    add_edge(i, j);
+                }
+            }
+
+            // 4. Parent CreateDir / Extract must run before writes strictly inside it
+            if units[i].is_create_dir || units[i].is_extract {
                 for dir in &units[i].writes {
                     if units[j].writes.iter().any(|w| w != dir && w.starts_with(dir)) {
                         add_edge(i, j);

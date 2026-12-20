@@ -111,7 +111,7 @@ pub enum CharFindKind {
 }
 
 impl CharFindKind {
-    /// Return the opposite search direction (used by `,` to reverse `;`).
+    /// Return the opposite search direction (used by `N` to reverse `n`).
     pub fn reversed(self) -> Self {
         match self {
             CharFindKind::Forward => CharFindKind::Backward,
@@ -122,7 +122,7 @@ impl CharFindKind {
     }
 }
 
-/// Stored inline character-find motion for repeating with `;` and `,`.
+/// Stored inline character-find motion for repeating with `n` and `N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CharFind {
     pub kind: CharFindKind,
