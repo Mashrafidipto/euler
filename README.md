@@ -69,8 +69,8 @@ Optional YAML config at `~/.config/euler/config.yaml` (or `$XDG_CONFIG_HOME/eule
 show_hidden: true
 confirm_diff: true
 trash_deletes: true
-natural_sort: true # files before folders, natural sort within each group
-default_editor: "nvim" # empty falls back to $EDITOR -> $VISUAL -> opener
+natural_sort: true   # natural order within always files-before-folders groups
+default_editor: ""   # empty falls back to $EDITOR -> $VISUAL -> opener (e.g. "nvim")
 opener: "xdg-open"
 disable_arrow_keys: true
 cursorline: true

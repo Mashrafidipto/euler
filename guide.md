@@ -24,7 +24,7 @@ At runtime, the program is a loop around three pieces:
   main.rs / bin/el.rs
           │
           ▼
-     lib.rs::run() ──► Config::load_with_warning() ──► Terminal::init() ──► App::new()
+     lib.rs::run() ──► Config::load_with_warning() ──► App::new_with_dirs() ──► Terminal::init()
                                                                                   │
           ┌───────────────────────────────────────────────────────────────────────┘
           ▼
@@ -61,8 +61,8 @@ Inside `euler::run()`:
    - Missing keys fall back to defaults via `#[serde(default)]`.
    - `default_editor` (also accepts YAML alias `editor`; empty/`null` values fall back to `$EDITOR`, then `$VISUAL`, then `""` where `l` uses `config.opener`, i.e., `xdg-open`).
    - Invalid YAML never crashes startup; instead `config_warning` is shown in the bottom status bar.
-4. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
-5. **Initial load (`App::new` / `App::new_with_dirs`):** Loads saved folder/file bookmarks (`Bookmarks::load_from_path` from `~/.config/euler/bookmarks.yaml`) and 1 to 4 target directories into workspace groups before entering raw mode, focuses group `0`, and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory, `columns[1]` opens automatically.
+4. **Initial load (`App::new` / `App::new_with_dirs`):** Loads saved folder/file bookmarks (`Bookmarks::load_from_path` from `$XDG_CONFIG_HOME/euler/bookmarks.yaml` or `~/.config/euler/bookmarks.yaml`) and 1 to 4 target directories into workspace groups before entering raw mode, focuses group `0`, and immediately calls `ensure_child_preview()` so if row `1` (the first real item below `.`) is a subdirectory, `columns[1]` opens automatically.
+5. **Raw terminal setup (`Terminal::init` in [src/ui/terminal.rs](src/ui/terminal.rs)):** Enables crossterm raw mode, enters the alternate screen, hides the cursor, and records `last_size`. `Terminal` implements `Drop` to call `Terminal::restore()`, ensuring your shell terminal is restored even on errors.
 
 ---
 
@@ -222,6 +222,7 @@ Euler keeps a single chronological stack (`undo_history` / `redo_history`) acros
 | [src/bookmarks.rs](src/bookmarks.rs) | Separated folder/file bookmarks (`~/.config/euler/bookmarks.yaml`) and `BookmarkTab` |
 | [src/app.rs](src/app.rs) | `App` controller, event loop, mode handlers, multi-column nav, global undo/redo, openers/subshells |
 | [src/buffer/line.rs](src/buffer/line.rs) | `EntryId`, `FileType`, `ItemMeta`, `BufferLine` |
+| [src/buffer/filter.rs](src/buffer/filter.rs) | Live `/` glob/substring active-pane filter and match-part ranking |
 | [src/buffer/dir_buffer.rs](src/buffer/dir_buffer.rs) | Disk loading (files before folders), natural sort, `is_dirty`, inline buffer mutations |
 | [src/input/mode.rs](src/input/mode.rs) | `Mode` enum (18 modes), `BookmarkTab`, `FileProperties`, and `FlashMatch` |
 | [src/input/motions.rs](src/input/motions.rs) | `w`/`e`/`b`/`cw`, `f`/`F`/`t`/`T`, Multicursor (`move_cursor_on_line`, `operator_motion_range`, `per_cursor_selection_range`), and Visual range helpers |

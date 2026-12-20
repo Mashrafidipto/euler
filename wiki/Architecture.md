@@ -24,7 +24,7 @@ Euler uses a decoupled **State–Action–View** design inspired by [oil.nvim](h
 src/
 ├── main.rs               # `euler` binary entrypoint -> euler::run()
 ├── bin/el.rs             # `el` short-name binary entrypoint -> euler::run()
-├── lib.rs                # CLI arg parsing (-h, -v, --new, [PATH]), Config/Terminal/App bootstrap
+├── lib.rs                # CLI arg parsing (-h/--help, -v/--version, --new, --, [PATH...]), Config/App/Terminal bootstrap
 ├── app.rs                # App controller: multi-column state, input dispatch, undo/redo, openers
 ├── bookmarks.rs          # Bookmarks struct, BookmarkTab, separated YAML persistence (bookmarks.yaml)
 ├── config.rs             # Config struct and YAML/XDG loader
@@ -48,6 +48,8 @@ src/
     ├── mod.rs
     ├── terminal.rs       # Terminal raw-mode lifecycle & synchronized atomic frame rendering engine
     └── theme.rs          # Theme color definitions
+tests/
+└── diff_test.rs          # Integration tests for diffing, cycles, collisions, and execution
 ```
 
 ---

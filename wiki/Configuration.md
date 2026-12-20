@@ -15,23 +15,23 @@ Partial configuration files, empty files, and comment-only files are supported: 
 # Show dotfiles (entries starting with '.') on launch (toggleable with g.)
 show_hidden: true
 
-# Prompt with ConfirmModal on :w / :wq when deletions are present
+# Prompt with ConfirmModal on :w / :wq / :x when deletions (or permanent archive removals) are present
 confirm_diff: true
 
 # Move deleted items to XDG Trash (true) or unlink permanently (false)
 trash_deletes: true
 
-# Put files before folders, using natural version ordering within each group (e.g. "2.txt" before "10.txt")
+# Natural version ordering within always files-before-folders groups (e.g. "2.txt" before "10.txt")
 natural_sort: true
 
-# Terminal editor command for `l` on files.
+# Terminal editor command for `l` on files (e.g. "nvim").
 # Default reads $EDITOR, then $VISUAL; if empty, falls back to `opener` (xdg-open).
-default_editor: "nvim"
+default_editor: ""
 
 # Detached system opener used by <Enter>, `gx`, and empty `default_editor` fallback
 opener: "xdg-open"
 
-# Ignore Up/Down/Left/Right arrow keys across all modes
+# Ignore Up/Down/Left/Right arrow keys in modal/finder menus that support them
 disable_arrow_keys: true
 
 # Highlight the active cursor line (toggleable at runtime with :set [no]cursorline)
@@ -47,7 +47,7 @@ When `config.yaml` omits `default_editor` (or leaves `default_editor` empty/`nul
 2. Falls back to `$VISUAL` (ignoring empty/whitespace-only values).
 3. Defaults to `""` (empty string) — **not** a hardcoded editor.
 
-When opening a file (or `.`) with `l`:
+When opening a file with `l` (`l` is a no-op on `.`):
 - If `default_editor` resolves to empty, Euler falls back to `config.opener` (`xdg-open`).
 - When an editor is configured, Euler expands leading `~/`, checks `$PATH` (plus `~/.local/share/bob/nvim-bin`, `~/.local/bin`, `~/.cargo/bin`), maps `"neovim"` to `"nvim"` if no `neovim` executable exists, and shows an explicit `Error:` status if the binary still cannot be found instead of silently opening `xdg-open`.
 
@@ -58,7 +58,7 @@ When opening a file (or `.`) with `l`:
 | Trigger | Effect |
 | :--- | :--- |
 | `g.` (Normal mode) | Toggles `show_hidden` and reloads all clean columns |
-| `m` (Normal mode) | Toggles the selected folder (or `.`) or file in `~/.config/euler/bookmarks.yaml` |
+| `m` (Normal mode) | Toggles the selected folder (or `.`) or file in `$XDG_CONFIG_HOME/euler/bookmarks.yaml` (or `~/.config/euler/bookmarks.yaml`) |
 | `:set cursorline` / `:set cul` | Enables active cursor line highlighting |
 | `:set nocursorline` / `:set nocul` | Disables active cursor line highlighting |
 
@@ -89,5 +89,5 @@ Defined in [src/ui/theme.rs](../src/ui/theme.rs):
 - Dotfiles: `DarkGrey`
 - Active cursor character: `Black` on `Yellow` (bold)
 - Cursorline background: `AnsiValue(240)`
-- Inactive column breadcrumb row: `AnsiValue(236)`
+- Inactive column breadcrumb row: `AnsiValue(236)` (hidden when `cursorline: false`)
 - Diff modal badges: `Green` (create), `Yellow` (rename), `Cyan` (move), `Red` (delete)

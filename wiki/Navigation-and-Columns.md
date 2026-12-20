@@ -56,4 +56,4 @@ When opening an item via `l`, `<Enter>`, `gx`, or `go`:
 - **`:!<cmd>`** runs `<cmd>` via `$SHELL -c` in the active directory, waits for `<Enter>` so you can inspect output, and reloads clean columns and child previews (`reload_clean_columns`) on return.
 - **Nesting guard:** Every subshell spawned from Euler receives `EULER_LEVEL` (incremented from `0` to `1`, `2`, etc.). Running `euler` or `el` inside that subshell refuses to nest and prints:
   `Already inside Euler (level 1). Press Ctrl-D or type 'exit' to resume (or pass --new to nest).`
-- Exiting the subshell (`Ctrl-D` or `exit`) immediately resumes the sleeping Euler instance and refreshes clean columns. Passing **`--new`** (`el --new [PATH]`) overrides the guard if you intentionally want a nested session.
+- Exiting the subshell (`Ctrl-D` or `exit`) immediately resumes the sleeping Euler instance and refreshes clean columns. Passing **`--new`** (`el --new [PATH...]`) overrides the guard if you intentionally want a nested session.

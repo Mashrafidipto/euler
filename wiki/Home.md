@@ -47,6 +47,6 @@ euler --version  # -v
 | **[Keybindings and Modes](./Keybindings-and-Modes.md)** | Complete reference for all 18 modes, Vim motions, editing, and colon commands |
 | **[Diff, Execution, and Undo](./Diff-Execution-and-Undo.md)** | `EntryId` tracking, multi-column diffs, cycle resolution, XDG Trash, and global undo/redo |
 | **[Configuration](./Configuration.md)** | `config.yaml` schema, `bookmarks.yaml` storage, environment fallbacks, runtime `:set` options, and UI theme |
-| **[Planned Features](./Planned-Features.md)** | Design history (`plan.md`) and planned-but-unimplemented keywords/settings (`planed_keywords.md`) |
+| **[Planned Features](./Planned-Features.md)** | Historical design notes (formerly `plan.md` / `planed_keywords.md`) and planned-but-unimplemented features |
 
 > **Code Walkthrough & API Docs:** See [guide.md](../guide.md) for a guided walkthrough of how Euler works internally, or generate API docs with `cargo doc --no-deps --open`.

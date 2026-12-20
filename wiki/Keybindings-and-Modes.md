@@ -4,7 +4,7 @@ Euler implements 18 interactive modes defined in `Mode` ([src/input/mode.rs](../
 `Normal`, `Insert`, `MultiInsert`, `Visual` (char-wise `v` & line-wise `V`), `Multicursor` (`Ctrl-v`), `Command`, `Search`, `Flash`, `OpenWith`, `ConfirmModal`, `ConfirmOpenModal`, `ConfirmCloseGroupModal`, `DiffModal`, `ArchiveChoiceModal`, `FindModal`, `HelpModal`, `InfoModal`, and `BookmarkModal`.
 
 > **Disabled Keys:**
-> - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default).
+> - **Arrow keys (`Up`, `Down`, `Left`, `Right`)** are ignored across all modes when `disable_arrow_keys: true` (default). When set to `false`, arrow keys navigate `ArchiveChoiceModal`, `ConfirmCloseGroupModal`, `ConfirmOpenModal`, `FindModal`, `BookmarkModal`, and `InfoModal` (Normal/Insert/Visual/Multicursor/`ConfirmModal`/`DiffModal`/`HelpModal` remain Vim-key only).
 > - **Hyphen (`-`)** is explicitly a no-op in Normal mode.
 > - **`<C-s>` and `<C-c><C-c>`** are not mapped for saving; saving and diff preview are triggered via `:w`, `:w!`, `:wq`, and `:d`.
 

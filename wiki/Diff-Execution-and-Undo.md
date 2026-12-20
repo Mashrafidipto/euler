@@ -38,7 +38,7 @@ When `:d`, `:w`, or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/ap
 2. **Renames & Moves:** Paths are normalized lexically (`..`/`.`).
    - Entries with `source_path` differing from `current_dir.join(clean_name)` become `Rename` (same parent) or `Move` (different parent).
    - Entries with `entry_id` and modified `clean_name()` become `Move` if `clean_name()` contains `/`, otherwise `Rename`. (Adding only a trailing `/` to an existing non-archive entry leaves `clean_name()` unchanged and produces no diff.)
-3. **Creations:** Lines with `entry_id: None` and no `source_path` become `CreateDir` (if `text.ends_with('/')`) or `CreateFile`.
+3. **Creations:** Lines with `entry_id: None`, `source_path: None`, and `copy_source: None` become `CreateDir` (if `text.ends_with('/')`) or `CreateFile`.
 4. **Collision Checks:** `compute_diff_actions` rejects duplicate destinations within a column, and `finalize_plan_actions` validates global destination uniqueness and existing-on-disk collisions across *all* columns' vacated paths (checked via `symlink_metadata`, so broken symlinks are caught and valid relative cross-column moves into vacated targets succeed).
 5. **Cycle Resolution & Topological Ordering (`finalize_plan_actions`):**
    - Groups both `Rename` and `Move` actions (including cross-column moves and `ArchiveMismatch` choices resolved to plain renames) into execution units, staging pure cycles (such as `A <-> B` or `dir_a/x <-> dir_b/x`) through a verified-unused temporary path (`<from>.__euler_swap_tmp__`).
@@ -56,7 +56,7 @@ When `:d`, `:w`, or `:wq` runs, `App::collect_all_diffs` ([src/app.rs](../src/ap
 - **Deletes:**
   - Uses `fs::symlink_metadata(path)` so broken symlinks are not skipped.
   - When `config.trash_deletes` is `true` (default), resolves `$XDG_DATA_HOME/Trash` (or `~/.local/share/Trash`, ignoring empty/whitespace env values), captures the canonicalized pre-move source path, moves items with collision-avoidance suffixes (`.1`, `.2`, ...), and writes an XDG-compliant `.trashinfo` file under `info/` with a percent-encoded `Path=` and `YYYY-MM-DDThh:mm:ss` timestamp.
-  - When committing changes inside XDG Trash `files/` (any `FsAction::Delete` or source-removing archive action under `Trash/files/`), `commit_or_prompt_plan` **always** opens `ConfirmModal` (even with `confirm_diff: false` or `:w!`), and both `:d` and `ConfirmModal` display a permanent-deletion warning banner (`[PERM]`) before removing items and their matching `.trashinfo` files permanently.
+  - When committing deletions inside XDG Trash `files/` (or source-removing archive actions under `Trash/files/`), `commit_or_prompt_plan` **always** opens `ConfirmModal` (even with `confirm_diff: false` or `:w!`), and both `:d` and `ConfirmModal` display a permanent-deletion warning banner (`[PERM]`) before removing items and their matching `.trashinfo` files permanently. Source-removing archive actions with `trash_deletes: false` also trigger `ConfirmModal` when `confirm_diff: true` and `!force`.
   - When `config.trash_deletes` is `false`, permanently deletes via `fs::remove_dir_all` / `fs::remove_file`.
 
 ---
