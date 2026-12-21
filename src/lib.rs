@@ -42,8 +42,8 @@ Keybindings (Normal Mode):
     v, V, Ctrl-v        Visual / Visual Line / Multicursor (h/l/w/e/b/0/$/f/F/t/T/n/N/v/o/i/a/I/A/d/c/s/r/x/D/C)
     i, a, I, A          Insert before / after / start / end of filename
     o, O                Insert line below / above (trailing / creates dir)
-    dd, D, x            Delete line (move/trash) / to end of line / single char
-    cw, C, cc, r        Change word / to end of line / whole line / replace char
+    dd, d<m>, D, x      Cut line / delete motion (dw, d$, ...) / to end / char
+    cc, c<m>, C, r      Change line / motion (cw, c$, ...) / to end / replace char
     yy, p, P            Yank / paste below (after) / paste above (before)
     u, Ctrl-r           Undo / Redo buffer edits or FS transactions
     m, gb, :bm          Toggle folder/file bookmark / Open Bookmark Menu (:bookmark[s])

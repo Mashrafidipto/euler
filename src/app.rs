@@ -16,7 +16,7 @@ use crate::engine::{
 };
 use crate::input::{
     move_cursor_on_line, operator_motion_range, per_cursor_selection_range,
-    visual_char_range_for_row, word_change_end, BookmarkTab, CharFind, CharFindKind,
+    visual_char_range_for_row, BookmarkTab, CharFind, CharFindKind,
     FileProperties, FlashMatch, LineMotion, Mode, PropertyRow, PropertyTone,
 };
 use crate::ui::{RenderGroup, Terminal};
@@ -1007,43 +1007,25 @@ impl App {
                 self.mode = Mode::Insert;
             }
 
-            // Change operations: 'c' prefix
+            // Change operations: 'c' prefix (`cc`, `cw`, `c$`, `c0`, `ce`, `cb`, `ch`, `cl`, `cf/F/t/T`, `cn/N`)
             KeyCode::Char('c') => {
                 if let Some(next) = Self::read_next_key_press()
                     && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 {
-                        match next.code {
-                            KeyCode::Char('w') => {
-                                if self.reject_dot_mutation() {
-                                    return Ok(());
-                                }
-                                self.push_undo_snapshot();
-                                let cursor_col = self.active_buffer().cursor_col;
-                                if let Some(line) = self.active_buffer_mut().current_line_mut() {
-                                    let chars: Vec<char> = line.text.chars().collect();
-                                    let start = cursor_col.min(chars.len());
-                                    let end = word_change_end(&line.text, start);
-                                    let mut new_chars = chars[..start].to_vec();
-                                    new_chars.extend_from_slice(&chars[end..]);
-                                    line.text = new_chars.into_iter().collect();
-                                    self.active_buffer_mut().cursor_col = start;
-                                }
-                                self.mode = Mode::Insert;
-                            }
-                            KeyCode::Char('c') => {
-                                if self.reject_dot_mutation() {
-                                    return Ok(());
-                                }
-                                self.push_undo_snapshot();
-                                if let Some(line) = self.active_buffer_mut().current_line_mut() {
-                                    line.text.clear();
-                                }
-                                self.active_buffer_mut().cursor_col = 0;
-                                self.mode = Mode::Insert;
-                            }
-                            _ => {}
+                    if next.code == KeyCode::Char('c') {
+                        if self.reject_dot_mutation() {
+                            return Ok(());
                         }
+                        self.push_undo_snapshot();
+                        if let Some(line) = self.active_buffer_mut().current_line_mut() {
+                            line.text.clear();
+                        }
+                        self.active_buffer_mut().cursor_col = 0;
+                        self.mode = Mode::Insert;
+                    } else if let Some(motion) = self.read_line_motion(next.code, true) {
+                        self.apply_normal_motion_operator(motion, true);
                     }
+                }
             }
             KeyCode::Char('C') => {
                 if self.reject_dot_mutation() {
@@ -1054,11 +1036,12 @@ impl App {
                 self.mode = Mode::Insert;
             }
 
-            // Deletions: 'dd', 'D'
+            // Deletions: 'dd', 'D', and 'd<motion>' (`dw`, `d$`, `d0`, `de`, `db`, `dh`, `dl`, `df/F/t/T`, `dn/N`)
             KeyCode::Char('d') => {
                 if let Some(next) = Self::read_next_key_press()
                     && !next.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && next.code == KeyCode::Char('d') {
+                {
+                    if next.code == KeyCode::Char('d') {
                         if self.reject_dot_mutation() {
                             return Ok(());
                         }
@@ -1071,7 +1054,10 @@ impl App {
                             self.text_clipboard = None;
                             self.sync_cursor_to_filtered_view(false);
                         }
+                    } else if let Some(motion) = self.read_line_motion(next.code, true) {
+                        self.apply_normal_motion_operator(motion, false);
                     }
+                }
             }
             KeyCode::Char('D') => {
                 if self.reject_dot_mutation() {
@@ -1978,6 +1964,47 @@ impl App {
                 dollar_end: false,
                 target_col: *target_col,
             };
+        }
+    }
+
+    /// Execute `d<motion>` or `c<motion>` on the active line in Normal mode,
+    /// storing any removed text in `text_clipboard` for inline `p`/`P`.
+    fn apply_normal_motion_operator(&mut self, motion: LineMotion, is_change: bool) {
+        if self.reject_dot_mutation() {
+            return;
+        }
+        let cursor_col = self.active_buffer().cursor_col;
+        let range = {
+            let Some(line) = self.active_buffer().current_line() else {
+                return;
+            };
+            operator_motion_range(&line.text, cursor_col, is_change, motion)
+        };
+        let Some((start, end)) = range else {
+            return;
+        };
+        if start == end {
+            if is_change {
+                self.mode = Mode::Insert;
+            }
+            return;
+        }
+
+        self.push_undo_snapshot();
+        if let Some(line) = self.active_buffer_mut().current_line_mut() {
+            let chars: Vec<char> = line.text.chars().collect();
+            let removed: String = chars[start..end].iter().collect();
+            let mut new_chars = chars[..start].to_vec();
+            new_chars.extend_from_slice(&chars[end..]);
+            line.text = new_chars.into_iter().collect();
+            self.text_clipboard = Some(removed);
+            self.active_buffer_mut().cursor_col = start;
+        }
+        if is_change {
+            self.mode = Mode::Insert;
+        } else {
+            self.active_buffer_mut().clamp_cursor_normal();
+            self.sync_cursor_to_filtered_view(false);
         }
     }
 
@@ -11264,6 +11291,135 @@ mod tests {
 
         assert_eq!(fs::read_to_string(outer.join("readme.txt")).unwrap(), "hello");
         assert!(!outer.join("bundle").exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_normal_mode_delete_and_change_motions() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("euler_normal_ops_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("foo bar.txt"), "hello").unwrap();
+
+        let mut app = App::new(&temp_dir, Config::default()).unwrap();
+        let row = app
+            .active_buffer()
+            .lines
+            .iter()
+            .position(|l| l.clean_name() == "foo bar.txt")
+            .unwrap();
+        app.active_buffer_mut().cursor_row = row;
+
+        // 1. dw removes keyword + trailing whitespace, saves to text_clipboard, stays in Normal
+        app.active_buffer_mut().cursor_col = 0;
+        app.apply_normal_motion_operator(LineMotion::WordForward, false);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_buffer().lines[row].text, "bar.txt");
+        assert_eq!(app.text_clipboard.as_deref(), Some("foo "));
+
+        // Inline P restores original filename
+        app.paste_clipboard(false);
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar.txt");
+
+        // 2. d$ deletes through end of line, clamps cursor, and inline p restores
+        app.active_buffer_mut().cursor_col = 3;
+        app.apply_normal_motion_operator(LineMotion::EndOfLine, false);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_buffer().lines[row].text, "foo");
+        assert_eq!(app.active_buffer().cursor_col, 2);
+        assert_eq!(app.text_clipboard.as_deref(), Some(" bar.txt"));
+        app.paste_clipboard(true);
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar.txt");
+
+        // 3. c$ deletes through end of line and enters Insert mode at deletion start
+        app.active_buffer_mut().cursor_col = 7;
+        app.apply_normal_motion_operator(LineMotion::EndOfLine, true);
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar");
+        assert_eq!(app.active_buffer().cursor_col, 7);
+        assert_eq!(app.text_clipboard.as_deref(), Some(".txt"));
+
+        // Undo restores "foo bar.txt"
+        app.mode = Mode::Normal;
+        assert!(app.undo().unwrap());
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar.txt");
+
+        // 4. cw keeps trailing whitespace (Vim cw behavior) and enters Insert
+        app.active_buffer_mut().cursor_col = 0;
+        app.apply_normal_motion_operator(LineMotion::WordForward, true);
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.active_buffer().lines[row].text, " bar.txt");
+        assert_eq!(app.text_clipboard.as_deref(), Some("foo"));
+
+        // 5. Undo then test de, d0, dt., df., db, dl, dh, and missing CharFind no-op
+        app.mode = Mode::Normal;
+        assert!(app.undo().unwrap());
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar.txt");
+
+        app.active_buffer_mut().cursor_col = 0;
+        app.apply_normal_motion_operator(LineMotion::WordEnd, false);
+        assert_eq!(app.active_buffer().lines[row].text, " bar.txt");
+        assert!(app.undo().unwrap());
+
+        app.active_buffer_mut().cursor_col = 4;
+        app.apply_normal_motion_operator(LineMotion::StartOfLine, false);
+        assert_eq!(app.active_buffer().lines[row].text, "bar.txt");
+        assert!(app.undo().unwrap());
+
+        app.active_buffer_mut().cursor_col = 4;
+        app.apply_normal_motion_operator(
+            LineMotion::CharFind(CharFind {
+                kind: CharFindKind::TillForward,
+                ch: '.',
+            }),
+            false,
+        );
+        assert_eq!(app.active_buffer().lines[row].text, "foo .txt");
+        assert!(app.undo().unwrap());
+
+        app.active_buffer_mut().cursor_col = 4;
+        app.apply_normal_motion_operator(
+            LineMotion::CharFind(CharFind {
+                kind: CharFindKind::Forward,
+                ch: '.',
+            }),
+            false,
+        );
+        assert_eq!(app.active_buffer().lines[row].text, "foo txt");
+        assert!(app.undo().unwrap());
+
+        // Missing target char is a no-op (no undo entry, stays in Normal even for c)
+        let undo_len_before = app.undo_history.len();
+        app.active_buffer_mut().cursor_col = 0;
+        app.apply_normal_motion_operator(
+            LineMotion::CharFind(CharFind {
+                kind: CharFindKind::Forward,
+                ch: 'z',
+            }),
+            true,
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.active_buffer().lines[row].text, "foo bar.txt");
+        assert_eq!(app.undo_history.len(), undo_len_before);
+
+        // d0 at col 0 is a no-op; c0 at col 0 enters Insert without pushing undo
+        app.apply_normal_motion_operator(LineMotion::StartOfLine, false);
+        assert_eq!(app.undo_history.len(), undo_len_before);
+        app.apply_normal_motion_operator(LineMotion::StartOfLine, true);
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.undo_history.len(), undo_len_before);
+
+        // '.' entry is protected
+        app.mode = Mode::Normal;
+        app.active_buffer_mut().cursor_row = 0;
+        app.apply_normal_motion_operator(LineMotion::EndOfLine, false);
+        assert_eq!(app.active_buffer().lines[0].text, ".");
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(s, _)| s.contains("'.'")));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

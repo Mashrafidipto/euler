@@ -34,11 +34,12 @@ Euler implements 18 interactive modes defined in `Mode` ([src/input/mode.rs](../
 | `i` / `a` | Enter Insert mode before / after cursor |
 | `I` / `A` | Jump to start / end of filename and enter Insert mode |
 | `o` / `O` | Insert blank line below / above and enter Insert mode (trailing `/` creates a directory) |
-| `cw` / `cc` | Change word / clear entire line and enter Insert mode |
+| `c<motion>` / `cc` | Change motion (`cw`, `c$`, `c0`, `ce`, `cb`, `ch`, `cl`, `cf`/`cF`/`ct`/`cT`, `cn`/`cN`) or clear entire line and enter Insert mode |
 | `C` | Clear from cursor to end of line and enter Insert mode |
 | `r<char>` | Replace character under cursor with `<char>` |
 | `x` | Delete character under cursor |
 | `dd` | Cut current line into internal clipboard (marks entry for move or deletion on `:w`) |
+| `d<motion>` | Delete motion (`dw`, `d$`, `d0`, `de`, `db`, `dh`, `dl`, `df`/`dF`/`dt`/`dT`, `dn`/`dN`) into inline text clipboard |
 | `D` | Delete from cursor to end of line |
 | `yy` | Yank (copy) current line into internal clipboard |
 | `p` / `P` | Paste line(s) below / above cursor, or paste inline text from char-wise Visual yank/delete after / before cursor |
